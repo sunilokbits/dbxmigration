@@ -560,6 +560,9 @@ async function convertSelected(){
     clearInterval(iv);prog.style.width='100%';
     setTimeout(()=>prog.style.width='0%',450);
     if(!d.success){G('codeOut').innerHTML='<div class="alert a-err" style="margin:14px;"><span class="a-ico">✕</span>'+(d.error||'Conversion failed')+'</div>';toast(d.error||'Conversion failed','terr');return;}
+    // Keep each object's source SQL with the conversion so the Deploy page's
+    // Validate step can compare against it even after a reload.
+    d.source_sql=Object.fromEntries(sel.map(o=>[o.key,o.code||'']));
     HELPER_RESULT=d;renderSeparateFiles(d);updDeployList();
     // Persist so the Deploy Notebooks page (and a "Push to DevOps"/"Deploy All"
     // click after switching tabs or reloading) still finds this conversion --
@@ -642,14 +645,16 @@ function updDeployList(){
     <div style="flex:1;"><div style="font-size:12.5px;font-weight:700;color:var(--blue-fg);">⚙ HelperFunction.py</div><div style="font-size:10.5px;color:var(--t3);">${HELPER_RESULT.udf_count||0} UDFs · ${HELPER_RESULT.helper_lines||0} lines</div></div>
   </div>`;
   }
-  files.forEach(f=>{const cls=f.object_type==='stored_procedure'?'bsp':f.object_type==='view'?'bvw':'budf';const lbl=f.object_type==='stored_procedure'?'SP':f.object_type==='view'?'VIEW':'UDF';h+=`<div style="display:flex;align-items:center;gap:8px;padding:6px 4px;"><span class="badge ${cls}">${lbl}</span><span style="font-size:12.5px;color:var(--t2);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${f.filename}</span><span style="font-size:10.5px;color:var(--t3);flex-shrink:0;">${f.lines} lines</span></div>`;});
+  files.forEach(f=>{const cls=f.object_type==='stored_procedure'?'bsp':f.object_type==='view'?'bvw':'budf';const lbl=f.object_type==='stored_procedure'?'SP':f.object_type==='view'?'VIEW':'UDF';h+=`<div style="display:flex;align-items:center;gap:8px;padding:6px 4px;"><span class="badge ${cls}">${lbl}</span><span style="font-size:12.5px;color:var(--t2);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${f.filename}</span><span style="font-size:10.5px;color:var(--t3);flex-shrink:0;">${f.lines} lines</span>${typeof valBadge==='function'?valBadge(f.name):''}</div>`;});
   G('deployList').innerHTML=h+'</div>';
+  if(typeof valRender==='function') valRender();
 }
 
 async function deployAll(){
   const host=G('dbHost').value.trim(),token=G('dbToken').value.trim(),path=G('depPath').value.trim()||'/Shared/Migrations';
   if(!host){toast('Enter Workspace Host in Settings.','terr');return;}
   if(!HELPER_RESULT){toast('Convert objects in Step 1 first.','tinfo');return;}
+  if(typeof valGate==='function' && !(await valGate('Deploy to Databricks'))) return;
   const btn=G('btnDeployAll'),lbl=G('depBtnTxt'),prog=G('depProg');
   btn.disabled=true;lbl.textContent='Deploying…';
   let pct=0;const iv=setInterval(()=>{pct=Math.min(pct+4,88);prog.style.width=pct+'%';},200);
@@ -688,6 +693,7 @@ async function nbPushToDevOps(mode){
 
   if(mode==='migrations'){
     if(!HELPER_RESULT){toast('Convert objects in Step 1 first.','terr');return;}
+    if(typeof valGate==='function' && !(await valGate('Push to DevOps'))) return;
     notebooks=[{name:'HelperFunction',code:HELPER_RESULT.helper_code},...(HELPER_RESULT.files||[]).map(f=>({name:f.name,code:f.code}))];
     folderPath='Notebooks/Migrations';
     defaultMsg='Deploy SP migration notebooks';

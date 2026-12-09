@@ -1,0 +1,949 @@
+"""Pre-deploy validation of converted PySpark notebooks against their source SQL.
+
+Used by the Deploy Notebooks page's **Validate** button. Three layers, cheapest
+first; each one only runs when the previous one gives it something to check:
+
+1. Static (always, no network): the notebook compiles, every proc parameter
+   is handled, every source table is read, SQL table aliases the converter
+   carried over (``F.col("e.Id")``) are actually defined on a DataFrame, no
+   T-SQL-only syntax is left inside Spark SQL strings, no undefined Python
+   names, and source writes (INSERT/UPDATE/MERGE...) are not silently lost.
+2. Catalog (SQL warehouse, read-only metadata): the tables the notebook reads
+   exist in the chosen target ``catalog.schema`` and carry the columns the
+   source query selects.
+3. Execution (opt-in): the source query runs on the source database inside a
+   transaction that is always rolled back, and the converted notebook runs as
+   a one-time serverless job through a harness that only computes
+   COUNT(*) / column list / SUM of numeric columns — the same
+   PASS/WARN/FAIL rules the per-table reconciliation task uses. Only objects
+   that the static layer proves read-only on both sides are executed.
+
+This module is pure Python (no Flask) so it can be unit-tested offline; the
+Flask routes live in ``routes/validate.py``.
+"""
+from __future__ import annotations
+
+import ast
+import base64
+import builtins
+import json
+import re
+
+PASS, WARN, FAIL, SKIP, INFO = "pass", "warn", "fail", "skip", "info"
+_RANK = {FAIL: 3, WARN: 2, PASS: 1, INFO: 0, SKIP: 0}
+
+# Names a Databricks notebook gets for free (no import needed).
+_NOTEBOOK_GLOBALS = {
+    "spark", "dbutils", "display", "displayHTML", "sc", "sqlContext",
+    "getArgument", "table", "sql", "udf", "__file__",
+}
+_BUILTINS = set(dir(builtins))
+
+_SQL_KEYWORDS = {
+    "select", "from", "where", "join", "inner", "left", "right", "full", "outer",
+    "cross", "on", "and", "or", "not", "group", "order", "by", "having", "as",
+    "with", "union", "all", "into", "values", "set", "top", "distinct", "case",
+    "when", "then", "else", "end", "is", "null", "in", "exists", "between",
+    "like", "apply", "pivot", "unpivot", "nolock", "option", "for", "output",
+    "update", "delete", "insert", "merge", "using", "matched", "begin", "if",
+}
+
+_WRITE_SQL = re.compile(
+    r"^\s*(INSERT|UPDATE|DELETE|MERGE|TRUNCATE|DROP|CREATE|ALTER|REPLACE|COPY|"
+    r"OPTIMIZE|VACUUM|GRANT|REVOKE|RESTORE)\b", re.I)
+
+# T-SQL constructs Spark SQL does not understand. Only searched inside Python
+# string literals (where SQL passed to spark.sql / F.expr / filter lives), so
+# comments and docstrings that merely mention them never trigger.
+_TSQL_LEFTOVERS = [
+    (re.compile(r"(?<![\w@])@@\w+"), "T-SQL system variable"),
+    (re.compile(r"(?<![\w@.])@[A-Za-z_]\w*"), "T-SQL @variable / parameter"),
+    (re.compile(r"\bGETDATE\s*\(", re.I), "GETDATE() (use current_timestamp())"),
+    (re.compile(r"\bGETUTCDATE\s*\(", re.I), "GETUTCDATE() (use current_timestamp())"),
+    (re.compile(r"\bISNULL\s*\([^()]*,", re.I), "two-argument ISNULL (use coalesce)"),
+    (re.compile(r"\bLEN\s*\(", re.I), "LEN() (use length())"),
+    (re.compile(r"\bCHARINDEX\s*\(", re.I), "CHARINDEX() (use instr/locate)"),
+    (re.compile(r"\bNEWID\s*\(", re.I), "NEWID() (use uuid())"),
+    (re.compile(r"\bSCOPE_IDENTITY\s*\(", re.I), "SCOPE_IDENTITY()"),
+    (re.compile(r"\bSELECT\s+TOP\s*\(?\s*\d+", re.I), "SELECT TOP n (use LIMIT)"),
+    (re.compile(r"\bNOLOCK\b", re.I), "NOLOCK table hint"),
+    (re.compile(r"\b(?:CROSS|OUTER)\s+APPLY\b", re.I), "CROSS/OUTER APPLY"),
+    (re.compile(r"\bBEGIN\s+TRAN", re.I), "explicit transaction"),
+    (re.compile(r"\bRAISERROR\b", re.I), "RAISERROR"),
+    (re.compile(r"\bEXEC(?:UTE)?\s+[\w\[]", re.I), "EXEC of another procedure"),
+    (re.compile(r"\[\w+\]\.\[?\w+"), "[bracketed] identifiers"),
+    (re.compile(r"(?:FROM|JOIN|INTO)\s+#\w+", re.I), "#temp table"),
+]
+
+_TODO = re.compile(r"\b(TODO|FIXME|MANUAL(?:\s+|_)REVIEW|NOT\s+SUPPORTED|UNSUPPORTED)\b", re.I)
+
+_NUMERIC_SPARK = re.compile(r"^(tinyint|smallint|int|bigint|float|double|decimal.*|long|short|byte)$", re.I)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Source SQL analysis
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _strip_sql_comments(sql: str) -> str:
+    sql = re.sub(r"/\*.*?\*/", " ", sql or "", flags=re.S)
+    return re.sub(r"--[^\n]*", " ", sql)
+
+
+def _clean_ident(name: str) -> str:
+    return re.sub(r"[\[\]`\"]", "", name or "").strip()
+
+
+def _last_part(name: str) -> str:
+    return _clean_ident(name).split(".")[-1]
+
+
+def _norm(name: str) -> str:
+    """Case/underscore-insensitive key: StartDate == start_date == STARTDATE."""
+    return re.sub(r"[\W_]", "", (name or "").lower())
+
+
+def _split_top_level(text: str, sep: str = ",") -> list[str]:
+    out, depth, cur, quote = [], 0, [], None
+    for ch in text:
+        if quote:
+            cur.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == sep and depth == 0:
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    if "".join(cur).strip():
+        out.append("".join(cur))
+    return out
+
+
+def parse_source_sql(sql: str, object_type: str = "") -> dict:
+    """Extract what validation needs from a T-SQL proc/view/function body."""
+    clean = _strip_sql_comments(sql)
+    otype = (object_type or "").lower()
+    if not otype:
+        m = re.search(r"\bCREATE\s+(?:OR\s+ALTER\s+)?(PROC(?:EDURE)?|VIEW|FUNCTION)\b", clean, re.I)
+        otype = {"proc": "stored_procedure", "procedure": "stored_procedure",
+                 "view": "view", "function": "udf"}.get((m.group(1) if m else "").lower(), "stored_procedure")
+
+    # ── header: name + parameters ─────────────────────────────────────────
+    params = []
+    head = re.search(
+        r"\bCREATE\s+(?:OR\s+ALTER\s+)?(?:PROC(?:EDURE)?|FUNCTION|VIEW)\s+([\w\.\[\]\"]+)\s*(.*?)\bAS\b",
+        clean, re.I | re.S)
+    obj_name = _clean_ident(head.group(1)) if head else ""
+    if head and otype != "view":
+        plist = head.group(2).strip()
+        plist = re.sub(r"(?is)\bRETURNS\b.*$", "", plist).strip()
+        if plist.startswith("(") and plist.endswith(")"):
+            plist = plist[1:-1]
+        for chunk in _split_top_level(plist):
+            pm = re.match(r"\s*@(\w+)\s+([\w]+(?:\s*\([^)]*\))?)\s*(?:=\s*(.+?))?\s*(OUT(?:PUT)?|READONLY)?\s*$",
+                          chunk, re.I | re.S)
+            if pm:
+                default = pm.group(3).strip() if pm.group(3) else None
+                params.append({"name": pm.group(1), "type": pm.group(2).upper(),
+                               "default": default, "output": bool(pm.group(4) and pm.group(4).upper().startswith("OUT"))})
+
+    body = clean[head.end():] if head else clean
+
+    # ── CTE names, temp tables, table variables ───────────────────────────
+    ctes = {m.group(1).lower() for m in re.finditer(r"(?:\bWITH|,)\s*(\w+)\s*(?:\([^)]*\))?\s+AS\s*\(", body, re.I)}
+    table_vars = {m.group(1).lower() for m in re.finditer(r"\bDECLARE\s+@(\w+)\s+TABLE\b", body, re.I)}
+    cursors = {m.group(1).lower() for m in re.finditer(r"\bDECLARE\s+(\w+)\s+(?:INSENSITIVE\s+|SCROLL\s+)?CURSOR\b", body, re.I)}
+    # Aliases of temp tables / table variables / CTEs: UPDATE l ... FROM #Landing l
+    temp_aliases = set()
+
+    # ── base tables + aliases ─────────────────────────────────────────────
+    tables, aliases = [], {}
+    ref_rx = re.compile(
+        r"\b(FROM|JOIN|INTO|UPDATE|MERGE(?:\s+INTO)?|USING)\s+((?:\[?[\w#@]+\]?\.){0,3}\[?[#@]?\w+\]?)"
+        r"(?:\s+(?:AS\s+)?(\[?\w+\]?))?", re.I)
+    for m in ref_rx.finditer(body):
+        raw = m.group(2)
+        nm = _clean_ident(raw)
+        short = nm.split(".")[-1]
+        al = _clean_ident(m.group(3) or "")
+        if not short or short.lower() in _SQL_KEYWORDS or raw.startswith("("):
+            continue
+        if short.startswith(("#", "@")) or short.lower() in ctes or short.lower() in table_vars:
+            if al and al.lower() not in _SQL_KEYWORDS:
+                temp_aliases.add(al.lower())
+            continue
+        if short.lower() in cursors or re.search(r"FETCH\s+(?:NEXT\s+|PRIOR\s+|FIRST\s+|LAST\s+)?$",
+                                                    body[max(0, m.start() - 20):m.start()], re.I):
+            continue
+        # FROM with a function call (FROM dbo.fn(@x)) or a derived table.
+        after = body[m.end(2):m.end(2) + 2].lstrip()
+        if after.startswith("("):
+            continue
+        # Dynamic SQL fragment: 'FROM dbo.' + @TableName
+        if body[m.end(2):m.end(2) + 1] in (".", "'", "+"):
+            continue
+        if nm not in tables:
+            tables.append(nm)
+        if al and al.lower() not in _SQL_KEYWORDS:
+            aliases[al.lower()] = nm
+    # "UPDATE e SET ..." / "DELETE l FROM ..." name an alias, not a table.
+    tables = [t for t in tables if "." in t or (t.lower() not in aliases and t.lower() not in temp_aliases)]
+
+    # ── writes against real (non-temp) tables ─────────────────────────────
+    writes = []
+    for m in re.finditer(
+            r"\b(INSERT\s+(?:INTO\s+)?|UPDATE\s+|DELETE\s+(?:FROM\s+)?|MERGE\s+(?:INTO\s+)?|TRUNCATE\s+TABLE\s+|DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?)"
+            r"((?:\[?\w+\]?\.){0,3}\[?[#@]?\w+\]?)", body, re.I):
+        tgt = _clean_ident(m.group(2))
+        short = tgt.split(".")[-1]
+        if short.startswith(("#", "@")) or short.lower() in ctes or short.lower() in table_vars \
+                or short.lower() in temp_aliases:
+            continue
+        if short.lower() in aliases:     # UPDATE e SET ... FROM Employees e
+            tgt = aliases[short.lower()]
+        kind = m.group(1).split()[0].upper()
+        writes.append({"op": kind, "table": tgt})
+    calls_other = bool(re.search(r"\bEXEC(?:UTE)?\s+(?!sp_executesql\b)[\w\[\]\.]+", body, re.I))
+    dynamic_sql = bool(re.search(r"\bsp_executesql\b|\bEXEC(?:UTE)?\s*\(", body, re.I))
+
+    return {
+        "object_name": obj_name,
+        "object_type": otype,
+        "params": params,
+        "tables": tables,
+        "aliases": aliases,
+        "ctes": sorted(ctes),
+        "writes": writes,
+        "calls_other_procs": calls_other,
+        "dynamic_sql": dynamic_sql,
+        "output_columns": _final_select_columns(body),
+        "read_only": not writes and not calls_other and not dynamic_sql,
+    }
+
+
+def _final_select_columns(body: str) -> list[str]:
+    """Output column names of the last top-level SELECT that returns rows
+    (not SELECT ... INTO, not variable assignment). [] when unknown / SELECT *."""
+    candidates = []
+    for m in re.finditer(r"\bSELECT\b", body, re.I):
+        depth = body[:m.start()].count("(") - body[:m.start()].count(")")
+        if depth == 0:
+            candidates.append(m.start())
+    for start in reversed(candidates):
+        seg = body[start + 6:]
+        fm = None
+        depth = 0
+        for i in range(len(seg)):
+            ch = seg[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif depth == 0 and re.match(r"\bFROM\b", seg[i:i + 5], re.I) and (i == 0 or not seg[i - 1].isalnum()):
+                fm = i
+                break
+        select_list = seg[:fm] if fm is not None else seg.split(";")[0]
+        if re.search(r"\bINTO\b", select_list, re.I):
+            continue
+        select_list = re.sub(r"(?i)^\s*(DISTINCT\s+)?(TOP\s*\(?\s*\d+\s*\)?\s*(PERCENT\s+)?)?", "", select_list)
+        cols = []
+        for item in _split_top_level(select_list):
+            item = item.strip()
+            if not item:
+                continue
+            if re.match(r"^@\w+\s*=", item):        # SELECT @x = ... assignment
+                cols = None
+                break
+            if item == "*" or item.endswith(".*"):
+                return []
+            am = re.search(r"(?i)\bAS\s+(\[[^\]]+\]|\"[^\"]+\"|'[^']+'|\w+)\s*$", item)
+            if am:
+                cols.append(_clean_ident(am.group(1)).strip("'"))
+                continue
+            eq = re.match(r"^(\[?\w+\]?)\s*=(?!=)", item)
+            if eq:
+                cols.append(_clean_ident(eq.group(1)))
+                continue
+            trail = re.search(r"\)\s+(\[?\w+\]?)\s*$", item) or re.search(r"[\w\]\)'\"]\s+(\[?\w+\]?)\s*$", item)
+            if trail and trail.group(1).lower() not in _SQL_KEYWORDS:
+                cols.append(_clean_ident(trail.group(1)))
+                continue
+            plain = re.match(r"^(?:\[?\w+\]?\.)*\[?(\w+)\]?$", item)
+            if plain:
+                cols.append(plain.group(1))
+        if cols is None:
+            continue
+        return cols
+    return []
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# PySpark analysis
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _strip_magics(code: str) -> str:
+    """Databricks %magic lines are not Python; blank them so line numbers hold."""
+    return "\n".join("" if ln.lstrip().startswith("%") else ln for ln in (code or "").splitlines())
+
+
+class _Names(ast.NodeVisitor):
+    def __init__(self):
+        self.bound, self.loaded = set(), {}
+
+    def _bind_target(self, t):
+        for n in ast.walk(t):
+            if isinstance(n, ast.Name):
+                self.bound.add(n.id)
+
+    def visit_Name(self, n):
+        if isinstance(n.ctx, ast.Load):
+            self.loaded.setdefault(n.id, n.lineno)
+        else:
+            self.bound.add(n.id)
+
+    def visit_Import(self, n):
+        for a in n.names:
+            self.bound.add((a.asname or a.name).split(".")[0])
+
+    visit_ImportFrom = visit_Import
+
+    def visit_FunctionDef(self, n):
+        self.bound.add(n.name)
+        a = n.args
+        for arg in a.posonlyargs + a.args + a.kwonlyargs:
+            self.bound.add(arg.arg)
+        if a.vararg:
+            self.bound.add(a.vararg.arg)
+        if a.kwarg:
+            self.bound.add(a.kwarg.arg)
+        self.generic_visit(n)
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Lambda(self, n):
+        a = n.args
+        for arg in a.posonlyargs + a.args + a.kwonlyargs:
+            self.bound.add(arg.arg)
+        self.generic_visit(n)
+
+    def visit_ClassDef(self, n):
+        self.bound.add(n.name)
+        self.generic_visit(n)
+
+    def visit_ExceptHandler(self, n):
+        if n.name:
+            self.bound.add(n.name)
+        self.generic_visit(n)
+
+    def visit_Global(self, n):
+        self.bound.update(n.names)
+
+
+def _string_literals(tree) -> list[str]:
+    out = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Constant) and isinstance(n.value, str):
+            out.append(n.value)
+        elif isinstance(n, ast.JoinedStr):
+            # f"...{x}..." -> keep literal parts, placeholder for expressions
+            parts = []
+            for v in n.values:
+                if isinstance(v, ast.Constant):
+                    parts.append(str(v.value))
+                else:
+                    parts.append("{}")
+            out.append("".join(parts))
+    return out
+
+
+def _docstring_ids(tree) -> set:
+    ids = set()
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.body:
+            first = n.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                ids.add(id(first.value))
+    return ids
+
+
+def analyze_pyspark(code: str, helper_code: str = "") -> dict:
+    src = _strip_magics(code)
+    res = {"syntax_ok": True, "syntax_error": "", "strings": [], "sql_strings": [],
+           "tables": [], "widgets": {}, "df_aliases": set(), "undefined": [],
+           "writes": [], "reads_data": False}
+    try:
+        tree = ast.parse(src)
+        compile(tree, "<notebook>", "exec")
+    except SyntaxError as e:
+        res["syntax_ok"] = False
+        res["syntax_error"] = f"line {e.lineno}: {e.msg}" + (f" → {e.text.strip()}" if e.text else "")
+        return res
+
+    doc_ids = _docstring_ids(tree)
+    strings = []
+    for n in ast.walk(tree):
+        if id(n) in doc_ids:
+            continue
+        if isinstance(n, ast.Constant) and isinstance(n.value, str):
+            strings.append(n.value)
+        elif isinstance(n, ast.JoinedStr):
+            strings.extend(_string_literals(ast.Module(body=[ast.Expr(n)], type_ignores=[])))
+    # JoinedStr children are also Constants; keep only unique, non-empty text.
+    res["strings"] = [s for s in dict.fromkeys(strings) if s.strip()]
+
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call):
+            continue
+        fn = n.func
+        attr = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+        first = n.args[0] if n.args else None
+        first_txt = None
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            first_txt = first.value
+        elif isinstance(first, ast.JoinedStr):
+            first_txt = _string_literals(ast.Module(body=[ast.Expr(first)], type_ignores=[]))[0]
+
+        if attr in ("table", "read_table") or (attr == "table" and isinstance(fn, ast.Attribute)):
+            if first_txt:
+                res["tables"].append(first_txt)
+                res["reads_data"] = True
+        elif attr == "sql" and first_txt is not None:
+            res["sql_strings"].append(first_txt)
+            res["reads_data"] = True
+            if _WRITE_SQL.match(first_txt):
+                res["writes"].append(f"spark.sql: {first_txt.strip()[:80]}")
+        elif attr in ("load", "csv", "parquet", "json", "jdbc", "createDataFrame", "range"):
+            res["reads_data"] = True
+        elif attr in ("saveAsTable", "insertInto", "save", "writeTo", "toTable"):
+            res["writes"].append(f".{attr}({(first_txt or '')[:60]})")
+        elif attr in ("merge", "delete", "update") and isinstance(fn, ast.Attribute) and "DeltaTable" in ast.unparse(fn.value):
+            res["writes"].append(f"DeltaTable.{attr}")
+        elif attr == "alias" and first_txt:
+            res["df_aliases"].add(first_txt.lower())
+        elif isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Attribute) \
+                and fn.value.attr == "widgets" and attr in ("text", "dropdown", "combobox", "multiselect") and first_txt:
+            default = None
+            if len(n.args) > 1 and isinstance(n.args[1], ast.Constant):
+                default = n.args[1].value
+            for kw in n.keywords:
+                if kw.arg in ("defaultValue", "default_value") and isinstance(kw.value, ast.Constant):
+                    default = kw.value.value
+            res["widgets"][first_txt.lower()] = {"name": first_txt, "default": default}
+    # DeltaTable.forName(spark, "x") also reads data
+    if "DeltaTable.forName" in src or "DeltaTable.forPath" in src:
+        res["reads_data"] = True
+
+    names = _Names()
+    names.visit(tree)
+    helper_bound = set()
+    if helper_code:
+        try:
+            hv = _Names()
+            hv.visit(ast.parse(_strip_magics(helper_code)))
+            helper_bound = hv.bound
+        except SyntaxError:
+            pass
+    res["identifiers"] = names.bound | set(names.loaded)
+    known = names.bound | helper_bound | _NOTEBOOK_GLOBALS | _BUILTINS
+    res["undefined"] = sorted(((nm, ln) for nm, ln in names.loaded.items() if nm not in known),
+                              key=lambda x: x[1])
+    return res
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Static validation
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _chk(cid, label, status, detail="", items=None):
+    d = {"id": cid, "label": label, "status": status, "detail": detail}
+    if items:
+        d["items"] = items[:25]
+    return d
+
+
+def overall(checks: list[dict]) -> str:
+    worst = max((_RANK.get(c["status"], 0) for c in checks), default=0)
+    return {3: FAIL, 2: WARN}.get(worst, PASS)
+
+
+def _table_key(name: str) -> str:
+    return _norm(_last_part(name))
+
+
+def _referenced_table_keys(an: dict) -> set:
+    keys = set()
+    for t in an["tables"]:
+        keys.add(_table_key(t.replace("{}", "x")))
+    for s in an["sql_strings"]:
+        for m in re.finditer(r"\b(?:FROM|JOIN|TABLE|INTO|UPDATE|USING)\s+([`\w\.\{\}]+)", s, re.I):
+            keys.add(_table_key(m.group(1).replace("`", "")))
+    return keys
+
+
+def static_validate(name: str, object_type: str, source_sql: str, pyspark_code: str,
+                    helper_code: str = "") -> dict:
+    """Run every offline check for one converted object."""
+    checks = []
+    src = parse_source_sql(source_sql, object_type) if (source_sql or "").strip() else None
+    an = analyze_pyspark(pyspark_code, helper_code)
+
+    # 1. compiles
+    if not an["syntax_ok"]:
+        checks.append(_chk("syntax", "Python syntax", FAIL, "Notebook does not compile — " + an["syntax_error"]))
+        return {"name": name, "object_type": object_type, "status": FAIL, "checks": checks,
+                "read_only": False, "source": src, "params": (src or {}).get("params", [])}
+    checks.append(_chk("syntax", "Python syntax", PASS, "Notebook compiles."))
+
+    if src is None:
+        checks.append(_chk("source", "Source SQL", WARN,
+                           "Original SQL was not available, so source-vs-PySpark checks were skipped. "
+                           "Re-run Convert to PySpark from a loaded source to enable them."))
+
+    # 2. undefined names
+    if an["undefined"]:
+        items = [f"{nm} (line {ln})" for nm, ln in an["undefined"]]
+        checks.append(_chk("names", "Undefined names", FAIL,
+                           f"{len(items)} name(s) are used but never defined — NameError at runtime.", items))
+    else:
+        checks.append(_chk("names", "Undefined names", PASS, "Every name used is defined or a notebook built-in."))
+
+    # 3. reads data at all
+    if not an["reads_data"] and (object_type or "").lower() != "udf":
+        checks.append(_chk("reads", "Reads source data", FAIL,
+                           "Notebook never reads a table (no spark.table / spark.sql / spark.read) — the logic was not converted."))
+
+    # 4. parameters
+    if src and src["params"]:
+        missing, lost_default = [], []
+        widgets = {_norm(k): w for k, w in an["widgets"].items()}
+        # Python variables only — "@MinSalary" left inside a SQL string is not handled.
+        idents = {_norm(t) for t in an.get("identifiers", ())}
+        for p in src["params"]:
+            key = _norm(p["name"])
+            w = widgets.get(key)
+            if not w and key not in idents:
+                missing.append(f"@{p['name']} {p['type']}")
+            elif w and p["default"] not in (None, "NULL", "null") and (w["default"] in (None, "")):
+                lost_default.append(f"@{p['name']} = {p['default']} (widget default is empty)")
+        if missing:
+            checks.append(_chk("params", "Parameters", FAIL,
+                               f"{len(missing)} source parameter(s) are not handled in the notebook.", missing))
+        elif lost_default:
+            checks.append(_chk("params", "Parameters", WARN,
+                               "All parameters are widgets, but source defaults were dropped — a run without "
+                               "explicit values gets an empty string instead.", lost_default))
+        else:
+            checks.append(_chk("params", "Parameters", PASS, f"All {len(src['params'])} parameter(s) mapped to widgets/variables."))
+    elif src:
+        checks.append(_chk("params", "Parameters", PASS, "Source has no parameters."))
+
+    # 5. tables
+    if src:
+        ref = _referenced_table_keys(an)
+        src_keys = {_table_key(t): t for t in src["tables"]}
+        not_read = [t for k, t in src_keys.items() if k not in ref]
+        if not src_keys:
+            checks.append(_chk("tables", "Source tables", INFO, "No base tables found in the source SQL."))
+        elif not_read:
+            checks.append(_chk("tables", "Source tables", WARN,
+                               f"{len(not_read)} of {len(src_keys)} source table(s) are not referenced in the notebook.",
+                               not_read))
+        else:
+            checks.append(_chk("tables", "Source tables", PASS,
+                               f"All {len(src_keys)} source table(s) are read: " + ", ".join(sorted(src_keys.values()))))
+
+    # 6. SQL aliases carried over without a DataFrame alias
+    if src and src["aliases"]:
+        bad = []
+        for s in an["strings"]:
+            # Aliases a Spark SQL string defines itself (MERGE INTO t AS w ...) are fine.
+            local = {a.lower() for a in re.findall(r"\bAS\s+(\w+)", s, re.I)}
+            local |= {a.lower() for a in re.findall(
+                r"\b(?:FROM|JOIN|INTO|USING|UPDATE)\s+[\w`.{}]+\s+(\w+)", s, re.I)}
+            for m in re.finditer(r"(?<![\w`.{])([A-Za-z_]\w*)\.([A-Za-z_]\w*)\b", s):
+                al = m.group(1).lower()
+                if al in src["aliases"] and al not in an["df_aliases"] and al not in local:
+                    ref = f"{m.group(1)}.{m.group(2)}"
+                    if ref not in bad:
+                        bad.append(ref)
+        if bad:
+            als = sorted({b.split(".")[0] for b in bad})
+            checks.append(_chk("aliases", "Table aliases", FAIL,
+                               f"Column references use SQL alias(es) {', '.join(als)} but no DataFrame is "
+                               f".alias()'d with that name — AnalysisException at runtime. "
+                               f"Add e.g. df.alias('{als[0]}') before the join.", bad))
+        else:
+            checks.append(_chk("aliases", "Table aliases", PASS, "Every alias-qualified column has a matching DataFrame alias."))
+
+    # 7. T-SQL leftovers inside Spark SQL strings
+    left = []
+    for s in an["strings"]:
+        if len(s) < 4 or not re.search(r"[A-Za-z]", s):
+            continue
+        for rx, why in _TSQL_LEFTOVERS:
+            m = rx.search(s)
+            if m:
+                snippet = s[max(0, m.start() - 15): m.end() + 15].replace("\n", " ").strip()
+                left.append(f"{why}: …{snippet}…")
+    left = list(dict.fromkeys(left))
+    if left:
+        checks.append(_chk("tsql", "T-SQL leftovers", WARN,
+                           f"{len(left)} T-SQL-only construct(s) remain inside Spark SQL strings.", left))
+    else:
+        checks.append(_chk("tsql", "T-SQL leftovers", PASS, "No T-SQL-only syntax left in Spark SQL strings."))
+
+    # 8. write parity
+    if src:
+        if src["writes"] and not an["writes"]:
+            checks.append(_chk("writes", "Data changes", WARN,
+                               "Source modifies data but the notebook never writes — those changes would be lost.",
+                               [f"{w['op']} {w['table']}" for w in src["writes"]]))
+        elif an["writes"] and not src["writes"]:
+            if (object_type or "").lower() == "view" and all(w.startswith((".saveAsTable", ".toTable")) for w in an["writes"]):
+                checks.append(_chk("writes", "Data changes", INFO,
+                                   "Notebook materializes the view as a table (execution check is skipped for writing notebooks).",
+                                   an["writes"]))
+            else:
+                checks.append(_chk("writes", "Data changes", WARN,
+                                   "Notebook writes data although the source object is read-only.", an["writes"]))
+        elif an["writes"]:
+            checks.append(_chk("writes", "Data changes", INFO,
+                               "Both sides write data; execution check is skipped for writing objects.",
+                               [f"{w['op']} {w['table']}" for w in src["writes"]] + an["writes"]))
+        if src["dynamic_sql"]:
+            checks.append(_chk("dynsql", "Dynamic SQL", WARN,
+                               "Source builds SQL dynamically (sp_executesql / EXEC(...)); verify the converted logic by hand."))
+        if src["calls_other_procs"]:
+            checks.append(_chk("calls", "Nested procedure calls", WARN,
+                               "Source EXECs other procedures; make sure their logic was converted and is invoked."))
+
+    # 9. output columns
+    if src and src["output_columns"] and not an["writes"]:
+        idents = {_norm(t) for t in re.findall(r"[A-Za-z_]\w*", pyspark_code)}
+        miss = [c for c in src["output_columns"] if _norm(c) not in idents]
+        if miss:
+            checks.append(_chk("columns", "Output columns", WARN,
+                               f"{len(miss)} of {len(src['output_columns'])} result column(s) of the source do not "
+                               f"appear in the notebook.", miss))
+        else:
+            checks.append(_chk("columns", "Output columns", PASS,
+                               f"All {len(src['output_columns'])} result column(s) appear in the notebook."))
+
+    # 10. TODO markers
+    todos = sorted({m.group(0).upper() for m in _TODO.finditer(pyspark_code)})
+    if todos:
+        checks.append(_chk("todo", "Manual-review markers", WARN,
+                           "Converter left markers that need a human: " + ", ".join(todos)))
+
+    read_only = bool(src and src["read_only"] and not an["writes"])
+    return {"name": name, "object_type": object_type, "status": overall(checks), "checks": checks,
+            "read_only": read_only, "params": (src or {}).get("params", []),
+            "tables": sorted(_referenced_table_keys(an)),
+            "source_tables": (src or {}).get("tables", []),
+            "output_columns": (src or {}).get("output_columns", [])}
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Catalog check (target tables / columns exist) — query_fn is injected
+# ═══════════════════════════════════════════════════════════════════════════
+
+_IDENT_OK = re.compile(r"^[A-Za-z0-9_\-]+$")
+
+
+def catalog_validate(static_result: dict, catalog: str, schema: str, query_fn) -> dict:
+    """Check the notebook's tables exist in catalog.schema with the source's
+    result columns. query_fn(sql) -> list[dict]; read-only metadata only."""
+    if not (_IDENT_OK.match(catalog or "") and _IDENT_OK.match(schema or "")):
+        return _chk("catalog", "Target tables", SKIP, "Set a valid target catalog and schema to check tables in Unity Catalog.")
+    keys = [k for k in static_result.get("tables", []) if re.match(r"^\w+$", k)]
+    if not keys:
+        return _chk("catalog", "Target tables", SKIP, "Notebook has no literal table names to look up.")
+    in_list = ", ".join("'" + k.replace("'", "") + "'" for k in keys)
+    sql = (f"SELECT lower(table_name) AS t, lower(column_name) AS c "
+           f"FROM `{catalog}`.information_schema.columns "
+           f"WHERE lower(table_schema) = '{schema.lower()}' AND lower(table_name) IN ({in_list})")
+    try:
+        rows = query_fn(sql)
+    except Exception as e:  # noqa: BLE001 — surfaced to the user as a skip
+        return _chk("catalog", "Target tables", SKIP, f"Could not query Unity Catalog: {str(e)[:200]}")
+    cols = {}
+    for r in rows:
+        cols.setdefault(r.get("t"), set()).add(r.get("c"))
+    missing = [k for k in keys if k not in cols]
+    if missing:
+        return _chk("catalog", "Target tables", FAIL,
+                    f"{len(missing)} table(s) the notebook reads do not exist in {catalog}.{schema} — "
+                    f"TABLE_OR_VIEW_NOT_FOUND at runtime (or set catalog/schema widgets to where the data was migrated).",
+                    [f"{catalog}.{schema}.{k}" for k in missing])
+    all_cols = set().union(*cols.values()) if cols else set()
+    # Result columns that are plain source columns (not computed aliases) should exist somewhere.
+    src_cols = [c for c in static_result.get("output_columns", []) if c.lower() not in all_cols]
+    detail = f"All {len(keys)} table(s) exist in {catalog}.{schema}."
+    if src_cols:
+        return _chk("catalog", "Target tables", INFO,
+                    detail + f" {len(src_cols)} result column(s) are not physical columns (computed/aliased — fine if derived).",
+                    src_cols)
+    return _chk("catalog", "Target tables", PASS, detail)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Execution check — harness notebook + comparison
+# ═══════════════════════════════════════════════════════════════════════════
+
+def build_harness(name: str, pyspark_code: str, helper_code: str = "") -> str:
+    """Notebook source that exec()s the converted code with writes blocked and
+    exits with JSON stats of its result DataFrame. Code travels base64-encoded
+    so no quoting in the converted notebook can break the harness."""
+    b64 = base64.b64encode((pyspark_code or "").encode("utf-8")).decode("ascii")
+    hb64 = base64.b64encode((helper_code or "").encode("utf-8")).decode("ascii")
+    return f'''# Databricks notebook source
+# Migration Studio — validation harness for {name!s}
+# Runs the converted notebook read-only and reports COUNT / columns / SUMs.
+# Safe to delete; the app removes it after reading the result.
+import base64, json, traceback
+from pyspark.sql import DataFrame, functions as F
+
+_CODE = base64.b64decode("{b64}").decode("utf-8")
+_HELPER = base64.b64decode("{hb64}").decode("utf-8")
+
+def _blocked(*a, **k):
+    raise PermissionError("Validation sandbox: writes are disabled")
+_patched = []
+for _modname in ("pyspark.sql.readwriter", "pyspark.sql.connect.readwriter"):
+    try:
+        _mod = __import__(_modname, fromlist=["DataFrameWriter"])
+        for _cls_name in ("DataFrameWriter", "DataFrameWriterV2"):
+            _cls = getattr(_mod, _cls_name, None)
+            if _cls is None:
+                continue
+            for _m in ("save", "saveAsTable", "insertInto", "create", "replace", "createOrReplace", "append", "overwrite", "overwritePartitions"):
+                if hasattr(_cls, _m):
+                    setattr(_cls, _m, _blocked)
+                    _patched.append(_cls_name + "." + _m)
+    except Exception:
+        pass
+
+_shown = []
+def _capture_display(obj=None, *a, **k):
+    if isinstance(obj, DataFrame):
+        _shown.append(obj)
+
+_ns = {{"__name__": "__validation__", "spark": spark, "dbutils": dbutils,
+        "display": _capture_display, "displayHTML": lambda *a, **k: None}}
+out = {{"executed": False, "error": None, "patched": len(_patched)}}
+try:
+    if _HELPER.strip():
+        exec(compile(_HELPER, "HelperFunction", "exec"), _ns)
+    exec(compile(_CODE, {name!r}, "exec"), _ns)
+    out["executed"] = True
+except Exception as e:
+    out["error"] = (type(e).__name__ + ": " + str(e))[:1500]
+    out["trace"] = traceback.format_exc()[-1500:]
+
+_df, _src = None, None
+for _k in ("result_df", "final_df", "output_df"):
+    if isinstance(_ns.get(_k), DataFrame):
+        _df, _src = _ns[_k], _k
+        break
+if _df is None and _shown:
+    _df, _src = _shown[-1], "display()"
+if _df is None:
+    _dfs = [k for k, v in _ns.items() if isinstance(v, DataFrame) and not k.startswith("_")]
+    if _dfs:
+        _df, _src = _ns[_dfs[-1]], _dfs[-1]
+
+if _df is not None and out["executed"]:
+    try:
+        _num = [c for c, t in _df.dtypes if t.split("(")[0] in ("tinyint", "smallint", "int", "bigint", "float", "double", "decimal")]
+        _row = _df.agg(F.count(F.lit(1)).alias("__n"), *[F.sum(F.col("`" + c + "`").cast("double")).alias("s" + str(i)) for i, c in enumerate(_num)]).collect()[0]
+        out.update({{"result_source": _src, "row_count": int(_row["__n"]),
+                    "columns": _df.columns, "dtypes": dict(_df.dtypes),
+                    "sums": {{c: (None if _row["s" + str(i)] is None else float(_row["s" + str(i)])) for i, c in enumerate(_num)}}}})
+    except Exception as e:
+        out["executed"] = False
+        out["error"] = ("Result evaluation failed — " + type(e).__name__ + ": " + str(e))[:1500]
+elif out["executed"]:
+    out["error"] = "Notebook ran but produced no DataFrame to compare (expected result_df or display(df))."
+
+dbutils.notebook.exit(json.dumps(out, default=str))
+'''
+
+
+def harness_params(static_result: dict, catalog: str, schema: str, param_values: dict) -> dict:
+    """Widget values for the harness run: target catalog/schema plus every
+    proc parameter (user value, else the source default, else blank)."""
+    p = {}
+    if catalog:
+        p["catalog"] = catalog
+    if schema:
+        p["schema"] = schema
+    vals = {k.lstrip("@").lower(): v for k, v in (param_values or {}).items()}
+    for prm in static_result.get("params", []):
+        v = vals.get(prm["name"].lower())
+        if v is None and prm.get("default") not in (None, "NULL", "null"):
+            v = str(prm["default"]).strip("'")
+        p[prm["name"]] = "" if v is None else str(v)
+    return p
+
+
+def missing_param_values(static_result: dict, param_values: dict) -> list[str]:
+    vals = {k.lstrip("@").lower() for k, v in (param_values or {}).items() if str(v).strip() != ""}
+    return [p["name"] for p in static_result.get("params", [])
+            if p["name"].lower() not in vals and p.get("default") in (None,) and not p.get("output")]
+
+
+def source_exec_statement(object_name: str, object_type: str, static_result: dict, param_values: dict):
+    """(sql, args) that returns the source object's result set, or (None, reason)."""
+    otype = (object_type or "").lower()
+    q = ".".join(f"[{p}]" for p in _clean_ident(object_name).split("."))
+    if otype == "view":
+        return f"SELECT * FROM {q}", []
+    vals = {k.lstrip("@").lower(): v for k, v in (param_values or {}).items()}
+    args, assigns = [], []
+    for prm in static_result.get("params", []):
+        if prm.get("output"):
+            continue
+        v = vals.get(prm["name"].lower())
+        if v is None or str(v).strip() == "":
+            continue                      # let the proc use its own default
+        assigns.append(f"@{prm['name']} = ?")
+        args.append(v)
+    if otype == "stored_procedure":
+        return f"EXEC {q} " + ", ".join(assigns), args
+    if otype == "udf":
+        return None, "Functions are validated through the objects that call them."
+    return None, f"Unsupported object type '{object_type}'."
+
+
+def profile_rows(columns: list[str], rows: list, capped: bool = False) -> dict:
+    """COUNT / columns / SUM of numeric columns for a fetched source result."""
+    sums = {}
+    for i, c in enumerate(columns):
+        tot, numeric = 0.0, False
+        for r in rows:
+            v = r[i]
+            if isinstance(v, bool) or v is None:
+                continue
+            try:
+                if isinstance(v, (int, float)) or type(v).__name__ == "Decimal":
+                    tot += float(v)
+                    numeric = True
+            except (TypeError, ValueError):
+                pass
+        if numeric:
+            sums[c] = tot
+    return {"row_count": len(rows), "columns": list(columns), "sums": sums, "capped": capped}
+
+
+def compare_profiles(src: dict, tgt: dict) -> dict:
+    """Reconciliation-style comparison of source vs converted result."""
+    checks = []
+    if not tgt.get("executed"):
+        checks.append(_chk("exec_run", "Notebook run", FAIL, tgt.get("error") or "Notebook failed."))
+        return {"status": FAIL, "checks": checks}
+    checks.append(_chk("exec_run", "Notebook run", PASS,
+                       f"Ran on serverless; compared {tgt.get('result_source') or 'result'}."))
+    if not src:
+        checks.append(_chk("exec_cmp", "Source comparison", SKIP, "Source result not available — only the Databricks side was executed."))
+        return {"status": overall(checks), "checks": checks}
+
+    sc, tc = src.get("row_count"), tgt.get("row_count")
+    if sc == tc:
+        checks.append(_chk("exec_count", "Row count", PASS, f"{sc:,} rows on both sides."))
+    elif src.get("capped") or tgt.get("result_source") == "display()":
+        checks.append(_chk("exec_count", "Row count", WARN,
+                           f"Source {sc:,} vs Databricks {tc:,} — one side was capped (fetch limit / display limit)."))
+    else:
+        diff = abs((sc or 0) - (tc or 0))
+        checks.append(_chk("exec_count", "Row count", FAIL, f"Source {sc:,} vs Databricks {tc:,} rows (Δ {diff:,})."))
+
+    s_cols = {c.lower(): c for c in src.get("columns", [])}
+    t_cols = {c.lower(): c for c in tgt.get("columns", [])}
+    miss = [s_cols[k] for k in s_cols if k not in t_cols]
+    extra = [t_cols[k] for k in t_cols if k not in s_cols]
+    if miss:
+        checks.append(_chk("exec_cols", "Result columns", FAIL,
+                           f"{len(miss)} source column(s) missing from the Databricks result.", miss + [f"+{e}" for e in extra]))
+    elif extra:
+        checks.append(_chk("exec_cols", "Result columns", WARN, f"Databricks result has {len(extra)} extra column(s).", extra))
+    else:
+        checks.append(_chk("exec_cols", "Result columns", PASS, f"Same {len(s_cols)} column(s)."))
+
+    t_sums = {k.lower(): v for k, v in (tgt.get("sums") or {}).items()}
+    bad, warn = [], []
+    n = 0
+    for c, s in (src.get("sums") or {}).items():
+        if c.lower() not in t_sums:
+            continue
+        n += 1
+        s = float(s or 0.0)
+        b = float(t_sums[c.lower()] or 0.0)
+        var = abs(s - b)
+        pct = (var / abs(s) * 100) if s != 0 else (0.0 if var < 0.01 else 100.0)
+        # Same thresholds as the per-table reconciliation task.
+        st = PASS if var < 0.01 else (WARN if pct < 0.01 else FAIL)
+        line = f"{c}: source {s:,.4f} vs Databricks {b:,.4f} (Δ {pct:.4f}%)"
+        if st == FAIL:
+            bad.append(line)
+        elif st == WARN:
+            warn.append(line)
+    if n:
+        if bad:
+            checks.append(_chk("exec_sums", "Numeric SUMs", FAIL, f"{len(bad)} of {n} numeric column total(s) differ.", bad + warn))
+        elif warn:
+            checks.append(_chk("exec_sums", "Numeric SUMs", WARN, "Totals differ by < 0.01% (rounding).", warn))
+        else:
+            checks.append(_chk("exec_sums", "Numeric SUMs", PASS, f"All {n} numeric column total(s) match."))
+    return {"status": overall(checks), "checks": checks}
+
+
+def parse_harness_output(notebook_result: str) -> dict:
+    try:
+        return json.loads(notebook_result or "")
+    except (TypeError, ValueError):
+        return {"executed": False, "error": "Harness returned no result: " + (notebook_result or "")[:300]}
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# AI review prompt
+# ═══════════════════════════════════════════════════════════════════════════
+
+AI_REVIEW_SYSTEM = """You review a T-SQL object and its PySpark conversion for Databricks.
+Find differences in LOGIC that would change results: filters, join types and keys,
+NULL handling, data types/precision, rounding, date math, ordering/TOP, grouping,
+parameter handling, missing branches, lost writes, and runtime errors.
+Ignore style. Respond ONLY with JSON:
+{"verdict":"pass|warn|fail","summary":"one sentence","issues":[{"severity":"fail|warn","issue":"...","fix":"..."}]}"""
+
+
+def ai_review_messages(name: str, source_sql: str, pyspark_code: str, static_result: dict | None = None) -> list[dict]:
+    known = ""
+    if static_result:
+        found = [f"- {c['label']}: {c['detail']}" for c in static_result.get("checks", []) if c["status"] in (FAIL, WARN)]
+        if found:
+            known = "\n\nStatic checks already found (do not repeat, add what they miss):\n" + "\n".join(found)
+    return [
+        {"role": "system", "content": AI_REVIEW_SYSTEM},
+        {"role": "user", "content": f"Object: {name}\n\n```sql\n{(source_sql or '')[:8000]}\n```\n\n"
+                                    f"```python\n{(pyspark_code or '')[:10000]}\n```{known}"},
+    ]
+
+
+def parse_ai_review(text: str) -> dict:
+    m = re.search(r"\{.*\}", text or "", re.S)
+    try:
+        d = json.loads(m.group(0)) if m else {}
+    except ValueError:
+        d = {}
+    verdict = str(d.get("verdict", "")).lower()
+    if verdict not in (PASS, WARN, FAIL):
+        return {"status": WARN, "summary": (text or "No response")[:500], "issues": []}
+    issues = [i for i in d.get("issues", []) if isinstance(i, dict)][:15]
+    return {"status": verdict, "summary": str(d.get("summary", ""))[:500], "issues": issues}
