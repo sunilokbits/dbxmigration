@@ -6,7 +6,7 @@
 <title>SQL → Databricks Migration Studio</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/main.css?v=53">
+<link rel="stylesheet" href="/static/main.css?v=54">
 <link rel="stylesheet" href="/static/supplementary.css?v=50">
 <style>
   /* Force light sidebar - overrides all cached CSS */
@@ -524,6 +524,22 @@
           </div>
           <div style="display:flex;flex-direction:column;gap:12px;">
             <div class="form-grp"><label class="form-lbl">Workspace Path</label><input id="depPath" class="form-inp" value="/Shared/Migrations"></div>
+            <div class="val-opts">
+              <div class="val-opts-hd">Validation target <span class="val-hint" title="Catalog / schema where the migrated tables live. Used to check the tables exist and as the notebook's catalog/schema widgets for the serverless run. Nothing is written there.">ⓘ</span></div>
+              <div class="val-opts-grid">
+                <input id="valCatalog" class="form-inp" placeholder="catalog (e.g. silver)">
+                <input id="valSchema" class="form-inp" placeholder="schema">
+              </div>
+              <div class="val-opts-chk">
+                <label title="Read-only Unity Catalog metadata lookup on the SQL warehouse"><input type="checkbox" id="valChkCatalog" checked> Check tables in UC</label>
+                <label title="Read-only objects only: source query in a rolled-back transaction + converted notebook on a one-time serverless run; compares row count, columns and numeric SUMs"><input type="checkbox" id="valChkExec"> Run &amp; compare</label>
+                <label title="Ask a Databricks-hosted Claude model to list logic differences"><input type="checkbox" id="valChkAi"> AI review</label>
+              </div>
+            </div>
+            <button class="btn btn-primary btn-full" id="btnValidate" onclick="validateAll()">
+              <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+              <span id="valBtnTxt">Validate</span>
+            </button>
             <button class="btn btn-success btn-full" id="btnDeployAll" onclick="deployAll()">
               <svg viewBox="0 0 24 24"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0018 9h-1.26A8 8 0 103 16.3"/></svg>
               <span id="depBtnTxt">Deploy All to Databricks</span>
@@ -551,6 +567,14 @@
             <div class="card-title">Workspace &amp; Clusters</div>
           </div>
           <div id="connInfo"><div class="empty"><div class="empty-ico">🔌</div><div class="empty-t">Not Connected</div><div class="empty-s">Enter credentials and click Test Connection.</div></div></div>
+        </div>
+        <div class="card" id="valCard" style="flex:1;overflow-y:auto;min-height:160px;">
+          <div class="card-hd">
+            <div class="card-ico"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg></div>
+            <div class="card-title">Validation Results</div>
+            <span class="sel-count" id="valSummary" style="margin-left:auto;">Not validated</span>
+          </div>
+          <div id="valResults"><div class="empty"><div class="empty-ico">🛡️</div><div class="empty-t">Not Validated Yet</div><div class="empty-s">Click <strong>Validate</strong> to check each converted notebook against its source SQL before deploying.</div></div></div>
         </div>
         <div class="card" style="flex:1;overflow-y:auto;">
           <div class="card-hd">
@@ -4401,7 +4425,7 @@
      ════════════════════════════════════════════════════════════════════════════ -->
 <script src="/api/v1/sources/registry.js"></script>
 <script src="/static/sources.js?v=1"></script>
-<script src="/static/main.js?v=11102026a"></script>
+<script src="/static/main.js?v=09122026v"></script>
 <script src="/static/discovery.js?v=34"></script>
 
 <!-- Post-diagnostic: runs AFTER the main script to verify & add fallback listeners -->
@@ -4444,6 +4468,7 @@
   </div>
 </div>
 <script src="/static/supplementary.js?v=39"></script>
+<script src="/static/validate.js?v=1"></script>
 <script src="/static/preflight.js?v=1"></script>
 <script src="/static/genie-mcp.js?v=2"></script>
 

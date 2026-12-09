@@ -63,12 +63,6 @@ def ai_convert(name: str, object_type: str, sql_code: str, model: str = "databri
 
     # Call serving endpoint
     try:
-        from config_cache import get_config, get_serving_endpoint_token
-        host = (get_config().get("databricks_host") or "").strip().rstrip("/")
-        # Serving endpoints declared as app.yml resources get CAN_QUERY
-        # granted to the app's own service principal, not to whatever PAT
-        # happens to be stored in secrets — use that SP token here.
-        token = get_serving_endpoint_token()
         payload = {
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
@@ -76,41 +70,7 @@ def ai_convert(name: str, object_type: str, sql_code: str, model: str = "databri
             ],
             "max_tokens": 6144
         }
-        if host and token:
-            # Databricks Apps always injects DATABRICKS_CLIENT_ID/SECRET, so
-            # WorkspaceClient(token=...) dies with "more than one authorization
-            # method configured: oauth and pat". Call the endpoint with the PAT
-            # directly instead (same approach as databricks_connector).
-            import requests as _rq
-            _r = _rq.post(
-                f"{host}/serving-endpoints/{model}/invocations",
-                headers={"Authorization": f"Bearer {token}",
-                         "Content-Type": "application/json"},
-                json=payload, timeout=300,
-            )
-            if _r.status_code != 200:
-                # raise_for_status() drops the response body, which is where
-                # Databricks actually explains a 403 (e.g. PERMISSION_DENIED
-                # vs FEATURE_DISABLED) — surface it instead of a bare "403
-                # Forbidden" so the real cause (usually a workspace/endpoint
-                # entitlement, not the app) is visible.
-                raise RuntimeError(f"{_r.status_code} {_r.reason} for {model}: {_r.text[:500]}")
-            resp = _r.json()
-        else:
-            w = WorkspaceClient()
-            raw = w.api_client.do("POST", f"/serving-endpoints/{model}/invocations", body=payload)
-            resp = json.loads(raw.content) if hasattr(raw, "content") else raw
-        choices = resp.get("choices", [])
-
-        # Handle array content (reasoning models)
-        raw_content = choices[0].get("message", {}).get("content", "") if choices else ""
-        if isinstance(raw_content, list):
-            response_text = "\n".join(
-                item.get("text", "") for item in raw_content
-                if isinstance(item, dict) and item.get("type") == "text"
-            ) or str(raw_content)
-        else:
-            response_text = raw_content or "No response"
+        response_text, resp = _invoke_chat(payload, model)
 
         # Extract code block from response
         pyspark_code = _extract_code(response_text)
@@ -139,6 +99,54 @@ def ai_convert(name: str, object_type: str, sql_code: str, model: str = "databri
         }
     except Exception as exc:
         return {"success": False, "error": str(exc), "name": name}
+
+
+def _invoke_chat(payload: dict, model: str):
+    """POST a chat payload to a Databricks serving endpoint; returns (text, raw_response).
+    Shared by ai_convert and the Deploy page's AI validation review."""
+    from config_cache import get_config, get_serving_endpoint_token
+    host = (get_config().get("databricks_host") or "").strip().rstrip("/")
+    # Serving endpoints declared as app.yml resources get CAN_QUERY
+    # granted to the app's own service principal, not to whatever PAT
+    # happens to be stored in secrets — use that SP token here.
+    token = get_serving_endpoint_token()
+    if host and token:
+        # Databricks Apps always injects DATABRICKS_CLIENT_ID/SECRET, so
+        # WorkspaceClient(token=...) dies with "more than one authorization
+        # method configured: oauth and pat". Call the endpoint with the PAT
+        # directly instead (same approach as databricks_connector).
+        import requests as _rq
+        _r = _rq.post(
+            f"{host}/serving-endpoints/{model}/invocations",
+            headers={"Authorization": f"Bearer {token}",
+                     "Content-Type": "application/json"},
+            json=payload, timeout=300,
+        )
+        if _r.status_code != 200:
+            # raise_for_status() drops the response body, which is where
+            # Databricks actually explains a 403 (e.g. PERMISSION_DENIED
+            # vs FEATURE_DISABLED) — surface it instead of a bare "403
+            # Forbidden" so the real cause (usually a workspace/endpoint
+            # entitlement, not the app) is visible.
+            raise RuntimeError(f"{_r.status_code} {_r.reason} for {model}: {_r.text[:500]}")
+        resp = _r.json()
+    else:
+        w = WorkspaceClient()
+        raw = w.api_client.do("POST", f"/serving-endpoints/{model}/invocations", body=payload)
+        resp = json.loads(raw.content) if hasattr(raw, "content") else raw
+    choices = resp.get("choices", [])
+
+    # Handle array content (reasoning models)
+    raw_content = choices[0].get("message", {}).get("content", "") if choices else ""
+    if isinstance(raw_content, list):
+        response_text = "\n".join(
+            item.get("text", "") for item in raw_content
+            if isinstance(item, dict) and item.get("type") == "text"
+        ) or str(raw_content)
+    else:
+        response_text = raw_content or "No response"
+
+    return response_text, resp
 
 
 def _extract_code(text: str) -> str:
