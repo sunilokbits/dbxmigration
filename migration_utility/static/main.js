@@ -87,6 +87,7 @@ const TAB_META={
   'wf-dq':{title:'Data Quality Dashboard',sub:'Validate completeness, accuracy, consistency & freshness across all migrated tables',step:5},
   'wf-schema':{title:'Schema Comparison',sub:'Compare source SQL Server & target Databricks schemas — column types, nullability & drift detection',step:5},
   'wf-recon':{title:'Reconciliation Report',sub:'Source vs Bronze aggregate reconciliation — row counts, numeric sums & variance analysis',step:5},
+  'wf-finops':{title:'FinOps — Migration Costs',sub:'Spend, DBUs, failed-run waste and forecast for migration workloads only',step:5},
   'wf-datamodel':{title:'Data Modeling',sub:'Auto-generate Star & Snowflake schemas with ER diagrams & Databricks DDL',step:5},
   'wf-settings':{title:'Settings',sub:'Configure Azure infrastructure, storage, connectors & Unity Catalog deployment',step:5},
   'wf-admin':{title:'User Management',sub:'Add, edit & remove users — assign role-based access (Admin only)',step:5},
@@ -111,6 +112,7 @@ const TAB_ICONS={
   'wf-dq':'<path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2h11"/>',
   'wf-schema':'<path d="M16 3h5v5"/><path d="M8 3H3v5"/><path d="M12 22v-8.5"/><path d="M20 9.5V12l-8 4.5L4 12V9.5"/><path d="M4 3l8 4.5L20 3"/>',
   'wf-recon':'<path d="M9 5H2v7l6.29 6.29c.94.94 2.48.94 3.42 0l4.58-4.58c.94-.94.94-2.48 0-3.42L9 5z"/><path d="M6 9h.01"/><path d="M22 5l-4.72 4.72"/>',
+  'wf-finops':'<circle cx="12" cy="12" r="9"/><path d="M15 9.5c-.5-1-1.6-1.5-3-1.5-1.7 0-3 .9-3 2s1 1.7 3 2 3 .9 3 2-1.3 2-3 2c-1.4 0-2.5-.5-3-1.5"/><line x1="12" y1="6" x2="12" y2="8"/><line x1="12" y1="16" x2="12" y2="18"/>',
   'wf-datamodel':'<circle cx="12" cy="5" r="3"/><line x1="12" y1="8" x2="12" y2="14"/><circle cx="6" cy="19" r="3"/><circle cx="18" cy="19" r="3"/><line x1="12" y1="14" x2="6" y2="16"/><line x1="12" y1="14" x2="18" y2="16"/>',
   'wf-discovery':'<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/>',
   genie:'<path d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"/>',
@@ -134,7 +136,7 @@ function switchTab(id,btn){
   if(id==='aiworkflow'){
     switchTab('wf-dashboard',G('nav-wf-dashboard'));return;
   }
-  const _wfIds=['wf-dashboard','wf-metadata','wf-pipelines','wf-jobs','wf-settings','wf-progress','wf-audit','wf-dq','wf-schema','wf-recon','wf-datamodel','wf-admin','wf-discovery'];
+  const _wfIds=['wf-dashboard','wf-metadata','wf-pipelines','wf-jobs','wf-settings','wf-progress','wf-audit','wf-dq','wf-schema','wf-recon','wf-datamodel','wf-finops','wf-admin','wf-discovery'];
   if(_wfIds.includes(id)){
     // Auto-sync hidden wfDbr* fields from Settings / deployconfig
     _wfSyncHiddenFields();
@@ -148,6 +150,8 @@ function switchTab(id,btn){
     if(id==='wf-schema' && typeof scRefresh==='function') scRefresh();
     if(id==='wf-recon' && typeof reconRefresh==='function') reconRefresh();
     if(id==='wf-datamodel' && typeof dmInit==='function') dmInit();
+    if(id==='wf-finops' && typeof foLoad==='function') foLoad();
+    if(id==='wf-dashboard' && typeof foDashMini==='function') foDashMini();
     if(id==='wf-discovery' && typeof discInit==='function') discInit();
   }
   const m=TAB_META[id];

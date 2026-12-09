@@ -51,6 +51,7 @@ from routes.preflight  import preflight_bp
 from routes.catalog_discovery import catalog_discovery_bp
 from routes.migration_infra import migration_infra_bp
 from routes.validate   import validate_bp
+from routes.finops     import finops_bp
 from persistence       import init_db
 from identity          import get_current_user
 from audit             import register_audit_hooks
@@ -86,6 +87,7 @@ app.register_blueprint(discovery_bp)
 app.register_blueprint(genie_bp)
 app.register_blueprint(preflight_bp)
 app.register_blueprint(validate_bp)
+app.register_blueprint(finops_bp)
 
 # ── Override fm_chat: Hybrid approach (Genie Space API + Claude fallback) ──
 # Per-workspace value — NEVER hardcode a Genie Space ID, it does not exist in

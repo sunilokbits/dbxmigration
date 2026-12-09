@@ -81,11 +81,11 @@ document.addEventListener('keydown',function(e){if(e.key==='Escape')closeAcceler
     Developer: [
       'nav-wf-dashboard','nav-wf-metadata','nav-wf-pipelines','nav-wf-jobs','nav-wf-scheduler',
       'nav-convert','nav-deploy','nav-uc',
-      'nav-wf-datamodel','nav-healer','nav-wf-settings'
+      'nav-wf-datamodel','nav-wf-finops','nav-healer','nav-wf-settings'
     ],
     Viewer: [
       'nav-wf-dashboard',
-      'nav-wf-reports','nav-wf-progress','nav-wf-schema','nav-wf-recon','nav-wf-dq',
+      'nav-wf-reports','nav-wf-progress','nav-wf-schema','nav-wf-recon','nav-wf-dq','nav-wf-finops',
       'nav-wf-audit'
     ]
   };
@@ -480,8 +480,11 @@ window.genieDownloadWelcomeImage=function(e){
 window.genieSendMessage=function(){
   var inp=$g('genieInput');
   // Allow send if we have a space OR an FM endpoint selected
-  if(!inp||(!_currentSpace&&!_selectedEndpoint)||_busy)return;
+  if(!inp||_busy)return;
   var text=(inp.value||'').trim();if(!text)return;
+  // FinOps cost questions don't need a Genie Space or endpoint.
+  var _isCostQ=typeof window.foIsCostQuestion==='function'&&window.foIsCostQuestion(text);
+  if(!_currentSpace&&!_selectedEndpoint&&!_isCostQ)return;
   _invalidateRequests();
   inp.value='';genieAutoResize(inp);
   _busy=true;_setInputEnabled(false);_setBusy(true);
@@ -494,6 +497,25 @@ window.genieSendMessage=function(){
   if($g('genieNewConvBtn'))$g('genieNewConvBtn').disabled=false;
   _appendBotPlaceholder(botId);
 
+  // FinOps: migration cost questions are answered from migration cost data
+  // (/api/v1/finops/ask); anything it doesn't handle continues normally.
+  if(_isCostQ){
+    _genieRequest('/api/v1/finops/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({question:text,endpoint:_selectedEndpoint||'',messages:_fmMessages.slice()},window.foAskParams?window.foAskParams():{}))},turn.generation,_GENIE_TIMEOUT_MS)
+      .then(function(d){
+        if(!_guardTurn(turn))return;
+        if(!d||!d.handled){_genieRoute();return;}
+        if(_selectedEndpoint)_fmMessages.push({role:'user',content:text},{role:'assistant',content:d.answer||''});
+        var kind=d.mode==='actual'?' · actual list-price cost (system.billing)':d.mode==='estimate'?' · estimated from run time':'';
+        var tag='<div style="font-size:9px;color:#059669;margin-top:6px;font-weight:700;">FinOps — migration workloads only'+kind+(d.model?' · '+d.model:'')+'</div>';
+        _renderBotText(botId,d.answer||'',tag);
+        _setDone(turn);
+      }).catch(function(){if(_guardTurn(turn))_genieRoute();});
+    return;
+  }
+  _genieRoute();
+
+  function _genieRoute(){
+  if(!_currentSpace&&!_selectedEndpoint){_failTurn(turn,'Select a Genie Space or model endpoint to ask this question.');return;}
   // Route to FM endpoint if selected
   if(_selectedEndpoint){
     _genieRequest('/api/v1/genie/fm/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({endpoint:_selectedEndpoint,content:text,messages:_fmMessages.slice(),optimize_tokens:_tokenOptimiserEnabled})},turn.generation,_GENIE_TIMEOUT_MS)
@@ -539,6 +561,7 @@ window.genieSendMessage=function(){
       if(cId)_conversationId=cId;
       _pollMessage(turn,spId,cId,mId,0,0);
     }).catch(function(e){if(_guardTurn(turn))_failTurn(turn,'Request failed: '+_errorMessage(e));});
+  }
 };
 
 /* Handle Enter / Shift+Enter in the Genie textarea */
