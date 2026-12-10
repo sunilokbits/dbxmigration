@@ -755,13 +755,36 @@ def _capture_display(obj=None, *a, **k):
     if isinstance(obj, DataFrame):
         _shown.append(obj)
 
-_ns = {{"__name__": "__validation__", "spark": spark, "dbutils": dbutils,
+class _EarlyExit(Exception):
+    pass
+
+class _NotebookProxy:
+    def __init__(self, real):
+        self._real = real
+    def exit(self, value=None):
+        raise _EarlyExit(value)
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+class _DbutilsProxy:
+    """dbutils with notebook.exit() turned into a normal end of the converted code,
+    so it cannot end the harness run before the result is reported."""
+    def __init__(self, real):
+        self._real = real
+        self.notebook = _NotebookProxy(real.notebook)
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+_ns = {{"__name__": "__validation__", "spark": spark, "dbutils": _DbutilsProxy(dbutils),
         "display": _capture_display, "displayHTML": lambda *a, **k: None}}
 out = {{"executed": False, "error": None, "patched": len(_patched)}}
 try:
     if _HELPER.strip():
         exec(compile(_HELPER, "HelperFunction", "exec"), _ns)
-    exec(compile(_CODE, {name!r}, "exec"), _ns)
+    try:
+        exec(compile(_CODE, {name!r}, "exec"), _ns)
+    except _EarlyExit:
+        pass
     out["executed"] = True
 except Exception as e:
     out["error"] = (type(e).__name__ + ": " + str(e))[:1500]
@@ -875,6 +898,15 @@ def compare_profiles(src: dict, tgt: dict) -> dict:
         return {"status": overall(checks), "checks": checks}
 
     sc, tc = src.get("row_count"), tgt.get("row_count")
+    if tc is None:
+        checks.append(_chk("exec_count", "Row count", FAIL,
+                           tgt.get("error") or "The notebook ran but produced no result DataFrame to compare "
+                                               "(assign the final rows to result_df or display(df))."))
+        return {"status": overall(checks), "checks": checks}
+    if sc is None:
+        checks.append(_chk("exec_cmp", "Source comparison", SKIP,
+                           src.get("error") or "Source result not available — only the Databricks side was executed."))
+        return {"status": overall(checks), "checks": checks}
     if sc == tc:
         checks.append(_chk("exec_count", "Row count", PASS, f"{sc:,} rows on both sides."))
     elif src.get("capped") or tgt.get("result_source") == "display()":
@@ -926,9 +958,14 @@ def compare_profiles(src: dict, tgt: dict) -> dict:
 
 def parse_harness_output(notebook_result: str) -> dict:
     try:
-        return json.loads(notebook_result or "")
+        d = json.loads(notebook_result or "")
     except (TypeError, ValueError):
-        return {"executed": False, "error": "Harness returned no result: " + (notebook_result or "")[:300]}
+        d = None
+    if isinstance(d, dict) and "executed" in d:
+        return d
+    return {"executed": False,
+            "error": "The harness did not return its result (the notebook may have ended the run itself). "
+                     "Output: " + (str(notebook_result) if notebook_result else "none")[:300]}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
