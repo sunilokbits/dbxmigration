@@ -750,9 +750,25 @@ for _modname in ("pyspark.sql.readwriter", "pyspark.sql.connect.readwriter"):
     except Exception:
         pass
 
+# Serverless runs Spark Connect, whose DataFrame is a different class from the
+# classic pyspark.sql.DataFrame — accept both (and anything DataFrame-shaped).
+_DF_TYPES = [DataFrame]
+try:
+    from pyspark.sql.connect.dataframe import DataFrame as _ConnectDataFrame
+    _DF_TYPES.append(_ConnectDataFrame)
+except Exception:
+    pass
+_DF_TYPES = tuple(_DF_TYPES)
+
+def _is_df(obj):
+    if isinstance(obj, _DF_TYPES):
+        return True
+    return (type(obj).__name__ == "DataFrame" and hasattr(obj, "agg")
+            and hasattr(obj, "dtypes") and hasattr(obj, "columns"))
+
 _shown = []
 def _capture_display(obj=None, *a, **k):
-    if isinstance(obj, DataFrame):
+    if _is_df(obj):
         _shown.append(obj)
 
 class _EarlyExit(Exception):
@@ -792,13 +808,13 @@ except Exception as e:
 
 _df, _src = None, None
 for _k in ("result_df", "final_df", "output_df"):
-    if isinstance(_ns.get(_k), DataFrame):
+    if _is_df(_ns.get(_k)):
         _df, _src = _ns[_k], _k
         break
 if _df is None and _shown:
     _df, _src = _shown[-1], "display()"
 if _df is None:
-    _dfs = [k for k, v in _ns.items() if isinstance(v, DataFrame) and not k.startswith("_")]
+    _dfs = [k for k, v in _ns.items() if _is_df(v) and not k.startswith("_")]
     if _dfs:
         _df, _src = _ns[_dfs[-1]], _dfs[-1]
 
@@ -817,6 +833,24 @@ elif out["executed"]:
 
 dbutils.notebook.exit(json.dumps(out, default=str))
 '''
+
+
+_BAD_NAME_CHARS = set(" ./@`\t\r\n")
+
+
+def target_name_error(catalog: str, schema: str) -> str:
+    """Why the validation target can't be used, or "" when it is fine. Converted
+    notebooks build unquoted names (f"{catalog}.{schema}.Table"), so a value like an
+    autofilled e-mail address turns into a parse error deep inside the run."""
+    for label, v in (("Catalog", catalog), ("Schema", schema)):
+        bad = sorted({c for c in (v or "") if c in _BAD_NAME_CHARS})
+        if bad:
+            shown = ", ".join("space" if c == " " else repr(c) for c in bad)
+            hint = " It looks like an e-mail address — the browser may have autofilled it." if "@" in v else ""
+            return f"{label} '{v}' is not a valid name (contains {shown}).{hint}"
+    if bool(catalog) != bool(schema):
+        return "Enter both a catalog and a schema for the validation target (or leave both blank)."
+    return ""
 
 
 def harness_params(static_result: dict, catalog: str, schema: str, param_values: dict) -> dict:
