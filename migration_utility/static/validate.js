@@ -41,14 +41,20 @@ function _valOpts(){
   return o;
 }
 
-/* Mirrors notebook_validator.target_name_error: notebooks build unquoted catalog.schema.table names. */
+/* Mirrors notebook_validator.target_name_error. Each box takes one name or a
+   comma-separated list; every schema is looked up in every catalog (first = default). */
 function _valTargetError(catalog, schema){
+  const split = v => (v||'').split(',').map(x => x.trim()).filter(Boolean);
   for(const [label, v] of [['Catalog', catalog], ['Schema', schema]]){
-    if(/[\s.\/@`]/.test(v||'')){
-      return `${label} '${v}' is not a valid name.` + (v.includes('@') ? ' It looks like an e-mail address — the browser may have autofilled it.' : '');
+    for(const part of split(v)){
+      if(/[\s.\/@`]/.test(part)){
+        return `${label} '${part}' is not a valid name.` + (part.includes('@') ? ' It looks like an e-mail address — the browser may have autofilled it.' : '');
+      }
     }
   }
-  if(!!catalog !== !!schema) return 'Enter both a catalog and a schema for the validation target (or leave both blank).';
+  const nc = new Set(split(catalog)).size, ns = new Set(split(schema)).size;
+  if(!!nc !== !!ns) return 'Enter both a catalog and a schema for the validation target (or leave both blank).';
+  if(nc * ns > 25) return 'Too many catalog × schema combinations (max 25).';
   return '';
 }
 

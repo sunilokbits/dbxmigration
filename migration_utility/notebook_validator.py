@@ -677,52 +677,104 @@ def static_validate(name: str, object_type: str, source_sql: str, pyspark_code: 
 _IDENT_OK = re.compile(r"^[A-Za-z0-9_\-]+$")
 
 
+def parse_targets(catalog: str, schema: str) -> list[tuple[str, str]]:
+    """Comma-separated catalogs × schemas, in the order typed (first = default).
+    "silver, gold" + "hr" → [("silver", "hr"), ("gold", "hr")]."""
+    def _split(v):
+        return list(dict.fromkeys(x.strip() for x in (v or "").split(",") if x.strip()))
+    return [(c, sch) for c in _split(catalog) for sch in _split(schema)]
+
+
+def _fmt_targets(targets) -> str:
+    return ", ".join(f"{c}.{sch}" for c, sch in targets)
+
+
+def locate_tables(keys: list[str], targets: list[tuple[str, str]], query_fn) -> dict:
+    """{table_key: {"target": (catalog, schema), "columns": set}} for the first
+    target (in typed order) holding each table. One metadata query per catalog."""
+    in_list = ", ".join("'" + k.replace("'", "") + "'" for k in keys)
+    found = {}
+    by_cat = {}
+    for c, sch in targets:
+        by_cat.setdefault(c, []).append(sch)
+    hits = {}
+    for c, schemas in by_cat.items():
+        sch_list = ", ".join("'" + x.lower().replace("'", "") + "'" for x in schemas)
+        rows = query_fn(f"SELECT lower(table_schema) AS s, lower(table_name) AS t, lower(column_name) AS c "
+                        f"FROM `{c}`.information_schema.columns "
+                        f"WHERE lower(table_schema) IN ({sch_list}) AND lower(table_name) IN ({in_list})")
+        for r in rows:
+            sch = r.get("s") or (schemas[0].lower() if len(schemas) == 1 else None)
+            hits.setdefault((c.lower(), sch), {}).setdefault(r.get("t"), set()).add(r.get("c"))
+    for c, sch in targets:
+        for t, cols in hits.get((c.lower(), sch.lower()), {}).items():
+            if t not in found:
+                found[t] = {"target": (c, sch), "columns": cols}
+    return found
+
+
 def catalog_validate(static_result: dict, catalog: str, schema: str, query_fn) -> dict:
-    """Check the notebook's tables exist in catalog.schema with the source's
-    result columns. query_fn(sql) -> list[dict]; read-only metadata only."""
-    if not (_IDENT_OK.match(catalog or "") and _IDENT_OK.match(schema or "")):
+    """Check the notebook's tables exist in the target catalog(s).schema(s) with the
+    source's result columns. catalog/schema may be comma-separated lists.
+    query_fn(sql) -> list[dict]; read-only metadata only."""
+    targets = parse_targets(catalog, schema)
+    if not targets or not all(_IDENT_OK.match(c) and _IDENT_OK.match(sch) for c, sch in targets):
         return _chk("catalog", "Target tables", SKIP, "Set a valid target catalog and schema to check tables in Unity Catalog.")
     keys = [k for k in static_result.get("tables", []) if re.match(r"^\w+$", k)]
     if not keys:
         return _chk("catalog", "Target tables", SKIP, "Notebook has no literal table names to look up.")
-    in_list = ", ".join("'" + k.replace("'", "") + "'" for k in keys)
-    sql = (f"SELECT lower(table_name) AS t, lower(column_name) AS c "
-           f"FROM `{catalog}`.information_schema.columns "
-           f"WHERE lower(table_schema) = '{schema.lower()}' AND lower(table_name) IN ({in_list})")
     try:
-        rows = query_fn(sql)
+        found = locate_tables(keys, targets, query_fn)
     except Exception as e:  # noqa: BLE001 — surfaced to the user as a skip
         return _chk("catalog", "Target tables", SKIP, f"Could not query Unity Catalog: {str(e)[:200]}")
-    cols = {}
-    for r in rows:
-        cols.setdefault(r.get("t"), set()).add(r.get("c"))
-    missing = [k for k in keys if k not in cols]
+    where = _fmt_targets(targets)
+    missing = [k for k in keys if k not in found]
     if missing:
+        items = ([f"{targets[0][0]}.{targets[0][1]}.{k}" for k in missing] if len(targets) == 1
+                 else [f"{k} (not in {where})" for k in missing])
         return _chk("catalog", "Target tables", FAIL,
-                    f"{len(missing)} table(s) the notebook reads do not exist in {catalog}.{schema} — "
+                    f"{len(missing)} table(s) the notebook reads do not exist in {where} — "
                     f"TABLE_OR_VIEW_NOT_FOUND at runtime (or set catalog/schema widgets to where the data was migrated).",
-                    [f"{catalog}.{schema}.{k}" for k in missing])
-    all_cols = set().union(*cols.values()) if cols else set()
+                    items)
+    all_cols = set().union(*(f["columns"] for f in found.values())) if found else set()
     # Result columns that are plain source columns (not computed aliases) should exist somewhere.
     src_cols = [c for c in static_result.get("output_columns", []) if c.lower() not in all_cols]
-    detail = f"All {len(keys)} table(s) exist in {catalog}.{schema}."
+    if len(targets) == 1:
+        detail, items = f"All {len(keys)} table(s) exist in {where}.", None
+    else:
+        detail = f"All {len(keys)} table(s) found across {where}."
+        items = [f"{k} → {found[k]['target'][0]}.{found[k]['target'][1]}" for k in keys]
     if src_cols:
         return _chk("catalog", "Target tables", INFO,
                     detail + f" {len(src_cols)} result column(s) are not physical columns (computed/aliased — fine if derived).",
                     src_cols)
-    return _chk("catalog", "Target tables", PASS, detail)
+    return _chk("catalog", "Target tables", PASS, detail, items)
+
+
+def harness_table_map(static_result: dict, catalog: str, schema: str, query_fn) -> dict:
+    """{table_key: "`cat`.`schema`.`table`"} so a run against several targets reads
+    each table from where it lives. Empty for a single target (widgets suffice)."""
+    targets = parse_targets(catalog, schema)
+    keys = [k for k in static_result.get("tables", []) if re.match(r"^\w+$", k)]
+    if len(targets) < 2 or not keys:
+        return {}
+    found = locate_tables(keys, targets, query_fn)
+    return {k: f"`{v['target'][0]}`.`{v['target'][1]}`.`{k}`" for k, v in found.items()}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Execution check — harness notebook + comparison
 # ═══════════════════════════════════════════════════════════════════════════
 
-def build_harness(name: str, pyspark_code: str, helper_code: str = "") -> str:
+def build_harness(name: str, pyspark_code: str, helper_code: str = "", table_map: dict | None = None) -> str:
     """Notebook source that exec()s the converted code with writes blocked and
     exits with JSON stats of its result DataFrame. Code travels base64-encoded
-    so no quoting in the converted notebook can break the harness."""
+    so no quoting in the converted notebook can break the harness. table_map
+    ({table_key: full name}) redirects spark.table / spark.read.table reads when
+    the tables are spread over several catalogs/schemas."""
     b64 = base64.b64encode((pyspark_code or "").encode("utf-8")).decode("ascii")
     hb64 = base64.b64encode((helper_code or "").encode("utf-8")).decode("ascii")
+    tmap = base64.b64encode(json.dumps(table_map or {}).encode("utf-8")).decode("ascii")
     return f'''# Databricks notebook source
 # Migration Studio — validation harness for {name!s}
 # Runs the converted notebook read-only and reports COUNT / columns / SUMs.
@@ -765,6 +817,27 @@ def _is_df(obj):
         return True
     return (type(obj).__name__ == "DataFrame" and hasattr(obj, "agg")
             and hasattr(obj, "dtypes") and hasattr(obj, "columns"))
+
+# Tables spread over several catalogs/schemas: read each from where it lives.
+_TABLE_MAP = json.loads(base64.b64decode("{tmap}").decode("utf-8"))
+_redirected = []
+def _resolve_table(name):
+    if not _TABLE_MAP or not isinstance(name, str):
+        return name
+    key = name.replace("`", "").split(".")[-1].strip().lower()
+    full = _TABLE_MAP.get(key)
+    if full:
+        _redirected.append(key)
+        return full
+    return name
+if _TABLE_MAP:
+    for _obj in (spark, spark.read):
+        _cls = type(_obj)
+        _orig = getattr(_cls, "table", None)
+        if _orig is not None:
+            def _table(self, tableName, *a, _orig=_orig, **k):
+                return _orig(self, _resolve_table(tableName), *a, **k)
+            _cls.table = _table
 
 _shown = []
 def _capture_display(obj=None, *a, **k):
@@ -831,25 +904,34 @@ if _df is not None and out["executed"]:
 elif out["executed"]:
     out["error"] = "Notebook ran but produced no DataFrame to compare (expected result_df or display(df))."
 
+if _redirected:
+    out["redirected"] = sorted(set(_redirected))
 dbutils.notebook.exit(json.dumps(out, default=str))
 '''
 
 
 _BAD_NAME_CHARS = set(" ./@`\t\r\n")
+_MAX_TARGETS = 25
 
 
 def target_name_error(catalog: str, schema: str) -> str:
-    """Why the validation target can't be used, or "" when it is fine. Converted
-    notebooks build unquoted names (f"{catalog}.{schema}.Table"), so a value like an
-    autofilled e-mail address turns into a parse error deep inside the run."""
+    """Why the validation target can't be used, or "" when it is fine. Each box takes
+    one name or a comma-separated list. Converted notebooks build unquoted names
+    (f"{catalog}.{schema}.Table"), so a value like an autofilled e-mail address
+    turns into a parse error deep inside the run."""
     for label, v in (("Catalog", catalog), ("Schema", schema)):
-        bad = sorted({c for c in (v or "") if c in _BAD_NAME_CHARS})
-        if bad:
-            shown = ", ".join("space" if c == " " else repr(c) for c in bad)
-            hint = " It looks like an e-mail address — the browser may have autofilled it." if "@" in v else ""
-            return f"{label} '{v}' is not a valid name (contains {shown}).{hint}"
-    if bool(catalog) != bool(schema):
+        for part in (x.strip() for x in (v or "").split(",")):
+            bad = sorted({c for c in part if c in _BAD_NAME_CHARS})
+            if bad:
+                shown = ", ".join("space" if c == " " else repr(c) for c in bad)
+                hint = " It looks like an e-mail address — the browser may have autofilled it." if "@" in part else ""
+                return f"{label} '{part}' is not a valid name (contains {shown}).{hint}"
+    cats = [x for x in (catalog or "").split(",") if x.strip()]
+    schs = [x for x in (schema or "").split(",") if x.strip()]
+    if bool(cats) != bool(schs):
         return "Enter both a catalog and a schema for the validation target (or leave both blank)."
+    if len(parse_targets(catalog, schema)) > _MAX_TARGETS:
+        return f"Too many catalog × schema combinations (max {_MAX_TARGETS})."
     return ""
 
 
@@ -857,10 +939,9 @@ def harness_params(static_result: dict, catalog: str, schema: str, param_values:
     """Widget values for the harness run: target catalog/schema plus every
     proc parameter (user value, else the source default, else blank)."""
     p = {}
-    if catalog:
-        p["catalog"] = catalog
-    if schema:
-        p["schema"] = schema
+    targets = parse_targets(catalog, schema)
+    if targets:  # several targets: the first is the notebook default, the table map does the rest
+        p["catalog"], p["schema"] = targets[0]
     vals = {k.lstrip("@").lower(): v for k, v in (param_values or {}).items()}
     for prm in static_result.get("params", []):
         v = vals.get(prm["name"].lower())

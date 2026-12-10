@@ -535,10 +535,10 @@
           <div style="display:flex;flex-direction:column;gap:12px;">
             <div class="form-grp"><label class="form-lbl">Workspace Path</label><input id="depPath" class="form-inp" value="/Shared/Migrations"></div>
             <div class="val-opts">
-              <div class="val-opts-hd">Validation target <span class="val-hint" title="Catalog / schema where the migrated tables live. Used to check the tables exist and as the notebook's catalog/schema widgets for the serverless run. Nothing is written there.">ⓘ</span></div>
+              <div class="val-opts-hd">Validation target <span class="val-hint" title="Catalog / schema where the migrated tables live. Each box takes one name or a comma-separated list (e.g. silver, gold) — every schema is searched in every catalog, the first pair is the notebook default. Used to check the tables exist and to point the serverless run at them. Nothing is written there.">ⓘ</span></div>
               <div class="val-opts-grid">
-                <input id="valCatalog" name="mig-val-catalog" class="form-inp" placeholder="catalog (e.g. silver)" autocomplete="off" spellcheck="false">
-                <input id="valSchema" name="mig-val-schema" class="form-inp" placeholder="schema" autocomplete="off" spellcheck="false">
+                <input id="valCatalog" name="mig-val-catalog" class="form-inp" placeholder="catalog(s), e.g. silver, gold" autocomplete="off" spellcheck="false">
+                <input id="valSchema" name="mig-val-schema" class="form-inp" placeholder="schema(s), e.g. hr, finance" autocomplete="off" spellcheck="false">
               </div>
               <div class="val-opts-chk">
                 <label title="Read-only Unity Catalog metadata lookup on the SQL warehouse"><input type="checkbox" id="valChkCatalog" checked> Check tables in UC</label>
@@ -4576,7 +4576,7 @@
   </div>
 </div>
 <script src="/static/supplementary.js?v=42"></script>
-<script src="/static/validate.js?v=3"></script>
+<script src="/static/validate.js?v=4"></script>
 <script src="/static/finops.js?v=1"></script>
 <script src="/static/preflight.js?v=1"></script>
 <script src="/static/genie-mcp.js?v=2"></script>
