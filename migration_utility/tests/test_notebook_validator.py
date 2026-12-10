@@ -4,6 +4,7 @@ Everything here is offline: the SQL warehouse, source database and Databricks
 Jobs API are replaced with fakes.
 """
 
+import importlib.util
 import json
 import os
 import sys
@@ -128,9 +129,9 @@ class TestStaticValidation(unittest.TestCase):
         self.assertEqual(_status(r, "source"), nv.WARN)
 
     def test_builtin_templates_do_not_fail(self):
-        """No false positives from the structural checks. The logic comparison is
-        excluded: several demo templates (views, ETL) deliberately differ from
-        their source SQL, which that check is meant to report."""
+        """No false positives from the structural checks on generated (non-template)
+        conversions. The logic comparison is excluded here: generic conversions are
+        rough drafts; the demo templates are held to the logic check below."""
         from stored_procedures import ALL_OBJECTS
         names = [k for k, o in ALL_OBJECTS.items() if o.get("object_type") in ("stored_procedure", "view")]
         conv = get_separate_pyspark_codes(names)
@@ -139,14 +140,32 @@ class TestStaticValidation(unittest.TestCase):
             structural = [c for c in r["checks"] if not c["id"].startswith("logic")]
             self.assertNotEqual(nv.overall(structural), nv.FAIL, f"{f['name']}: {json.dumps(structural, indent=1)}")
 
-    def test_faithful_proc_templates_match_source_logic(self):
+    def test_demo_templates_match_source_logic(self):
+        """Every built-in demo template (procedures and views) must pass the
+        source ⇄ target logic comparison and never FAIL validation."""
         from stored_procedures import ALL_OBJECTS
-        names = ["SP_SalesAggregation_Analytics", "SP_Customer_Segmentation_ML", "SP_Inventory_Management"]
+        from sp_converter import PYSPARK_TEMPLATES, PYSPARK_VIEWS
+        names = list(PYSPARK_TEMPLATES) + list(PYSPARK_VIEWS)
+        conv = get_separate_pyspark_codes(names)
+        self.assertEqual(sorted(f["name"] for f in conv["files"]), sorted(names))
+        for f in conv["files"]:
+            src = ALL_OBJECTS[f["name"]]
+            r = nv.static_validate(f["name"], f["object_type"], src["code"], f["code"], conv["helper_code"])
+            self.assertNotEqual(r["status"], nv.FAIL, f["name"])
+            self.assertTrue(r["logic"], f["name"])
+            self.assertEqual([m for m in r["logic"] if m["status"] != nv.PASS], [], f["name"])
+            self.assertNotIn("SparkSession.builder", f["code"], f["name"])  # spark is predefined
+
+    def test_read_only_sources_give_read_only_templates(self):
+        """Views and the SELECT-only GL report must not write, so Run & compare can execute them."""
+        from stored_procedures import ALL_OBJECTS
+        names = ["VW_CustomerOrderSummary", "VW_ProductInventoryStatus", "VW_FinancialPeriodSummary",
+                 "SP_Financial_Reporting_GL"]
         conv = get_separate_pyspark_codes(names)
         for f in conv["files"]:
             r = nv.static_validate(f["name"], f["object_type"], ALL_OBJECTS[f["name"]]["code"], f["code"], conv["helper_code"])
-            self.assertTrue(r["logic"], f["name"])
-            self.assertEqual([m for m in r["logic"] if m["status"] != nv.PASS], [], f["name"])
+            self.assertTrue(r["read_only"], f["name"])
+            self.assertIn("result_df", f["code"], f["name"])
 
 
 class TestCatalogCheck(unittest.TestCase):
@@ -204,6 +223,46 @@ class TestExecutionCheck(unittest.TestCase):
         self.assertEqual(res["status"], nv.FAIL)
         self.assertEqual({c["id"]: c["status"] for c in res["checks"]}["exec_sums"], nv.FAIL)
         self.assertEqual(nv.compare_profiles(src, {"executed": False, "error": "boom"})["status"], nv.FAIL)
+
+    def test_compare_handles_missing_row_counts(self):
+        """Regression: a run without a result DataFrame used to crash with
+        "unsupported format string passed to NoneType.__format__"."""
+        src = nv.profile_rows(["Id"], [(1,), (2,)])
+        no_df = {"executed": True, "error": "Notebook ran but produced no DataFrame to compare."}
+        res = nv.compare_profiles(src, no_df)
+        self.assertEqual(res["status"], nv.FAIL)
+        self.assertIn("no DataFrame", res["checks"][-1]["detail"])
+        tgt = {"executed": True, "row_count": 2, "columns": ["id"], "sums": {"id": 3.0}}
+        res = nv.compare_profiles({"error": "source unavailable"}, tgt)
+        self.assertEqual(res["checks"][-1]["status"], nv.SKIP)
+        self.assertNotEqual(res["status"], nv.FAIL)
+
+    def test_parse_harness_output_rejects_non_result(self):
+        for raw in ("0", "", None, "[1, 2]", '{"other": 1}'):
+            d = nv.parse_harness_output(raw)
+            self.assertFalse(d["executed"], raw)
+            self.assertIn("did not return its result", d["error"])
+        self.assertTrue(nv.parse_harness_output('{"executed": true, "row_count": 1}')["executed"])
+
+    @unittest.skipUnless(importlib.util.find_spec("pyspark"), "pyspark not installed")
+    def test_harness_survives_notebook_exit_in_converted_code(self):
+        """dbutils.notebook.exit() inside the converted code ends that code, not the harness."""
+        exits = []
+
+        class _Nb:
+            def exit(self, value=None):
+                exits.append(value)
+                raise SystemExit
+
+        dbutils = MagicMock()
+        dbutils.notebook = _Nb()
+        h = nv.build_harness("x", 'x = 1\ndbutils.notebook.exit("done")\nraise RuntimeError("not reached")\n')
+        with self.assertRaises(SystemExit):
+            exec(compile(h, "harness", "exec"), {"spark": MagicMock(), "dbutils": dbutils})
+        self.assertEqual(len(exits), 1)
+        out = json.loads(exits[0])
+        self.assertTrue(out["executed"])
+        self.assertIn("no DataFrame", out["error"])
 
     def test_ai_review_parsing(self):
         r = nv.parse_ai_review('noise {"verdict":"warn","summary":"s","issues":[{"severity":"warn","issue":"i","fix":"f"}]}')

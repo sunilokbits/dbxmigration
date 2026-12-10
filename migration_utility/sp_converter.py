@@ -36,12 +36,9 @@ catalog      = dbutils.widgets.get("catalog")
 schema       = dbutils.widgets.get("schema")
 
 # ── Imports ───────────────────────────────────────────────────────────────────
-from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 from datetime import datetime
-
-spark = SparkSession.builder.appName("SP_SalesAggregation_Analytics").getOrCreate()
 
 print(f"[INFO] Starting SP_SalesAggregation_Analytics | {datetime.now()}")
 print(f"[INFO] Date Range  : {start_date} -> {end_date}")
@@ -170,7 +167,6 @@ from pyspark.sql.window import Window
 from datetime import datetime
 import uuid
 
-spark = SparkSession.builder.appName("SP_Inventory_Management").getOrCreate()
 print(f"[INFO] SP_Inventory_Management | Warehouse={warehouse_id} | DryRun={dry_run}")
 
 # ── Read Tables ───────────────────────────────────────────────────────────────
@@ -284,7 +280,6 @@ from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 from datetime import date, datetime
 
-spark = SparkSession.builder.appName("SP_Customer_Segmentation_ML").getOrCreate()
 
 analysis_date    = dbutils.widgets.get("analysis_date") or str(date.today())
 min_transactions = int(dbutils.widgets.get("min_transactions"))
@@ -413,8 +408,6 @@ dbutils.widgets.text("schema",         "finance", "Schema Name")
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 
-spark = SparkSession.builder.appName("SP_Financial_Reporting_GL").getOrCreate()
-
 fiscal_year   = int(dbutils.widgets.get("fiscal_year"))
 fiscal_period = dbutils.widgets.get("fiscal_period")
 entity_id     = dbutils.widgets.get("entity_id")
@@ -514,158 +507,189 @@ pnl_df = (
     .withColumn("generated_at",   F.current_timestamp())
 )
 
-# ── Step 6 : Write Results ────────────────────────────────────────────────────
-output_table = f"`{catalog}`.`{schema}`.financial_report_gl"
-pnl_df.orderBy("account_type", "account_code") \
-    .write.format("delta").mode("overwrite") \
-    .option("overwriteSchema", "true").saveAsTable(output_table)
-
-print(f"[SUCCESS] Financial report written to {output_table}")
-display(spark.table(output_table))
+# ── Step 6 : Result (the procedure returns this result set; it writes nothing) ──
+result_df = pnl_df.orderBy("account_type", "account_code")
+display(result_df)
 """,
 
     # ── 5. ETL Pipeline ───────────────────────────────────────────────────────
     "SP_ETL_DataPipeline_Staging": """
-# =============================================================================
-# Databricks PySpark Notebook
-# Converted From : SP_ETL_DataPipeline_Staging
-# Cursor/Dynamic SQL → Structured Streaming + Delta MERGE
-# SCD Type 2 fully implemented in PySpark
-# Catalog        : main   |  Schema: etl_staging
-# =============================================================================
+# SCD Type 2 staging load: extract -> validate -> MERGE into target -> watermark -> batch log.
+# Delta has no multi-table transaction: each write below is atomic on its own, and a
+# failure is logged to ETL_BatchLog / ErrorLog before it is re-raised (as the CATCH block does).
 
-dbutils.widgets.text("batch_id",       "",            "Batch ID (blank=auto)")
-dbutils.widgets.text("source_system",  "SALES_CRM",   "Source System")
-dbutils.widgets.text("target_table",   "dim_customer", "Target Table")
-dbutils.widgets.text("load_mode",      "INCREMENTAL", "Load Mode (FULL/INCREMENTAL/CDC)")
-dbutils.widgets.text("watermark_date", "",            "Watermark Date (blank=auto)")
-dbutils.widgets.text("catalog",        "main",        "Unity Catalog Name")
-dbutils.widgets.text("schema",         "etl_staging", "Schema Name")
-
-from pyspark.sql import functions as F
-from pyspark.sql.window import Window
-from datetime import datetime
 import uuid
+from datetime import datetime
 
-spark = SparkSession.builder.appName("SP_ETL_DataPipeline_Staging").getOrCreate()
+from delta.tables import DeltaTable
+from pyspark.sql import functions as F
 
-batch_id       = dbutils.widgets.get("batch_id") or str(uuid.uuid4())
-source_system  = dbutils.widgets.get("source_system")
-target_table   = dbutils.widgets.get("target_table")
-load_mode      = dbutils.widgets.get("load_mode").upper()
-watermark_date = dbutils.widgets.get("watermark_date")
-catalog        = dbutils.widgets.get("catalog")
-schema         = dbutils.widgets.get("schema")
-start_time     = datetime.now()
+# Parameters
+dbutils.widgets.text("catalog", "main", "Catalog")
+dbutils.widgets.text("schema", "default", "Schema")
+dbutils.widgets.text("BatchID", "", "Batch ID (blank = new)")
+dbutils.widgets.text("SourceSystem", "", "Source system")
+dbutils.widgets.text("TargetTable", "", "Target table")
+dbutils.widgets.dropdown("LoadMode", "INCREMENTAL", ["FULL", "INCREMENTAL", "CDC"], "Load mode")
+dbutils.widgets.text("WatermarkDate", "", "Watermark (blank = 1900-01-01)")
+catalog = dbutils.widgets.get("catalog")
+schema = dbutils.widgets.get("schema")
+batch_id = dbutils.widgets.get("BatchID").strip() or str(uuid.uuid4())
+source_system = dbutils.widgets.get("SourceSystem")
+target_table = dbutils.widgets.get("TargetTable")
+load_mode = dbutils.widgets.get("LoadMode").upper()
+watermark_date = dbutils.widgets.get("WatermarkDate").strip() or None
 
-print(f"[INFO] ETL Pipeline Start | BatchID={batch_id} | Source={source_system} | Mode={load_mode}")
+start_time = datetime.now()
 
-# ── Step 1: Log Batch Start (replaces INSERT INTO ETL_BatchLog) ───────────────
-batch_log_entry = spark.createDataFrame([{
-    "batch_id": batch_id, "source_system": source_system,
-    "target_table": target_table, "load_mode": load_mode,
-    "start_time": str(start_time), "status": "RUNNING",
-    "rows_read": 0, "rows_inserted": 0, "rows_updated": 0, "rows_rejected": 0
-}])
-batch_log_entry.write.format("delta").mode("append") \
-    .saveAsTable(f"`{catalog}`.`{schema}`.etl_batch_log")
+# Batch log: start
+spark.createDataFrame(
+    [(batch_id, source_system, target_table, load_mode, start_time, "RUNNING")],
+    "BatchID string, SourceSystem string, TargetTable string, LoadMode string, StartTime timestamp, Status string",
+).write.mode("append").saveAsTable(f"{catalog}.{schema}.ETL_BatchLog")
 
-# ── Step 2: Extract from Source ───────────────────────────────────────────────
-source_df = spark.table(f"`{catalog}`.`{schema}`.source_data") \
-    .filter(F.col("source_system") == source_system)
+try:
+    # Stage 1: extract to landing (RawData = the source row as JSON)
+    source_data = spark.table(f"{catalog}.{schema}.SourceData")
+    extract = source_data.filter(F.col("SourceSystem") == source_system)
+    if load_mode != "FULL":
+        watermark = F.coalesce(F.to_timestamp(F.lit(watermark_date)), F.to_timestamp(F.lit("1900-01-01")))
+        extract = extract.filter(F.col("ModifiedAt") >= watermark)
+    landing = extract.select(
+        F.monotonically_increasing_id().alias("RowID"),
+        F.to_json(F.struct(*[F.col(c) for c in source_data.columns])).alias("RawData"),
+        F.col("NaturalKey").alias("SourceKey"),
+        F.current_timestamp().alias("ExtractedAt"),
+    ).cache()
+    rows_read = landing.count()
 
-if load_mode == "INCREMENTAL" and watermark_date:
-    source_df = source_df.filter(F.col("modified_at") >= watermark_date)
-
-rows_read = source_df.count()
-print(f"[INFO] Rows extracted: {rows_read:,}")
-
-# ── Step 3: Data Quality Validation ──────────────────────────────────────────
-validated_df = (
-    source_df
-    .withColumn(
-        "validation_status",
-        F.when(F.col("natural_key").isNull() | (F.length(F.trim(F.col("natural_key").cast("string"))) == 0),
-               F.lit("FAILED:missing_key"))
-         .when(F.length(F.col("raw_data").cast("string")) > 65000,
-               F.lit("FAILED:size_exceeded"))
-         .otherwise(F.lit("PASSED"))
+    # Stage 2: data quality validation
+    mandatory_rules = spark.table(f"{catalog}.{schema}.MandatoryFieldRules").filter(F.col("SourceSystem") == source_system)
+    missing_mandatory_ids = (
+        landing.alias("l")
+        .crossJoin(mandatory_rules.alias("mf"))
+        .filter(F.expr("get_json_object(l.RawData, mf.JsonPath) IS NULL"))
+        .select("l.RowID")
+        .distinct()
     )
-)
+    landing = landing.join(missing_mandatory_ids, "RowID", "left_semi").withColumn(
+        "MissingMandatory", F.lit(True)
+    ).unionByName(
+        landing.join(missing_mandatory_ids, "RowID", "left_anti").withColumn("MissingMandatory", F.lit(False))
+    )
 
-rejected_df = validated_df.filter(F.col("validation_status").startswith("FAILED"))
-passed_df   = validated_df.filter(F.col("validation_status") == "PASSED")
-rows_rejected = rejected_df.count()
+    key_missing = F.col("SourceKey").isNull() | (F.length(F.trim(F.coalesce(F.col("SourceKey"), F.lit("")))) == 0)
+    too_large = F.length("RawData") > 65000
+    failed = key_missing | too_large
+    landing = landing.withColumn(
+        "ValidationStatus", F.when(failed, "FAILED").otherwise("PASSED")
+    ).withColumn(
+        "ValidationMsg",
+        F.when(
+            failed,
+            F.when(key_missing, "Missing source key")
+            .when(too_large, "Record exceeds size limit")
+            .when(F.col("MissingMandatory"), "Missing mandatory field")
+            .otherwise("UNKNOWN"),
+        ),
+    ).cache()
+    rows_rejected = landing.filter(F.col("ValidationStatus") == "FAILED").count()
 
-if rows_rejected > 0:
-    rejected_df.select("natural_key", "raw_data", "validation_status") \
-        .withColumn("batch_id", F.lit(batch_id)) \
-        .withColumn("rejected_at", F.current_timestamp()) \
-        .write.format("delta").mode("append") \
-        .saveAsTable(f"`{catalog}`.`{schema}`.etl_rejected_records")
-    print(f"[WARN] Rejected rows: {rows_rejected:,} — written to etl_rejected_records")
+    # Stage 3: SCD Type 2 merge into the target table
+    staged = landing.filter(F.col("ValidationStatus") == "PASSED").select(
+        "SourceKey",
+        F.get_json_object("RawData", "$.BusinessKey").alias("BusinessKey"),
+        F.get_json_object("RawData", "$.Attributes").alias("Attributes"),
+        F.get_json_object("RawData", "$.RecordHash").cast("string").alias("RecordHash"),
+        "ExtractedAt",
+    )
+    target = DeltaTable.forName(spark, f"{catalog}.{schema}.{target_table}")
+    (
+        target.alias("tgt")
+        .merge(staged.alias("src"), "tgt.BusinessKey = src.BusinessKey AND tgt.IsCurrent = 1")
+        .whenMatchedUpdate(
+            condition="tgt.RecordHash <> src.RecordHash",
+            set={"IsCurrent": F.lit(0), "EffectiveEnd": F.col("src.ExtractedAt")},
+        )
+        .whenNotMatchedInsert(
+            values={
+                "SourceKey": F.col("src.SourceKey"),
+                "BusinessKey": F.col("src.BusinessKey"),
+                "Attributes": F.col("src.Attributes"),
+                "RecordHash": F.col("src.RecordHash"),
+                "IsCurrent": F.lit(1),
+                "EffectiveStart": F.col("src.ExtractedAt"),
+                "EffectiveEnd": F.lit("9999-12-31").cast("timestamp"),
+                "BatchID": F.lit(batch_id),
+            }
+        )
+        .execute()
+    )
+    merge_metrics = target.history(1).select("operationMetrics").first()[0] or {}
+    rows_updated = int(merge_metrics.get("numTargetRowsUpdated", 0)) + int(merge_metrics.get("numTargetRowsInserted", 0))
+    rows_inserted = 0
 
-# ── Step 4: SCD Type 2 MERGE ──────────────────────────────────────────────────
-# First, expire old records
-passed_df = (
-    passed_df
-    .withColumn("business_key", F.col("natural_key"))
-    .withColumn("record_hash",  F.md5(F.col("raw_data").cast("string")))
-    .withColumn("extracted_at", F.current_timestamp())
-)
+    # Rejected records
+    (
+        landing.filter(F.col("ValidationStatus") == "FAILED")
+        .select(
+            F.lit(batch_id).alias("BatchID"),
+            F.lit(source_system).alias("SourceSystem"),
+            "SourceKey",
+            "RawData",
+            "ValidationMsg",
+            F.current_timestamp().alias("RejectedAt"),
+        )
+        .write.mode("append")
+        .saveAsTable(f"{catalog}.{schema}.ETL_RejectedRecords")
+    )
 
-passed_df.createOrReplaceTempView("etl_staging_view")
+    # Update watermark
+    new_watermark = landing.agg(F.max("ExtractedAt").alias("NewWatermark")).select(
+        F.lit(source_system).alias("SourceSystem"), "NewWatermark"
+    )
+    (
+        DeltaTable.forName(spark, f"{catalog}.{schema}.ETL_Watermarks")
+        .alias("w")
+        .merge(new_watermark.alias("s"), "w.SourceSystem = s.SourceSystem")
+        .whenMatchedUpdate(set={"LastLoadTime": F.col("s.NewWatermark")})
+        .whenNotMatchedInsert(values={"SourceSystem": F.col("s.SourceSystem"), "LastLoadTime": F.col("s.NewWatermark")})
+        .execute()
+    )
 
-# Expire changed records
-spark.sql(f'''
-    MERGE INTO `{catalog}`.`{schema}`.`{target_table}` AS tgt
-    USING etl_staging_view AS src
-    ON tgt.business_key = src.business_key AND tgt.is_current = true
-    WHEN MATCHED AND tgt.record_hash <> src.record_hash THEN
-        UPDATE SET
-            tgt.is_current     = false,
-            tgt.effective_end  = src.extracted_at
-    WHEN NOT MATCHED THEN
-        INSERT (source_key, business_key, raw_data, record_hash,
-                is_current, effective_start, effective_end, batch_id)
-        VALUES (src.natural_key, src.business_key, src.raw_data, src.record_hash,
-                true, src.extracted_at, \'9999-12-31\', \'{batch_id}\')
-''')
+    # Batch log: success
+    duration_seconds = int((datetime.now() - start_time).total_seconds())
+    DeltaTable.forName(spark, f"{catalog}.{schema}.ETL_BatchLog").update(
+        condition=F.col("BatchID") == batch_id,
+        set={
+            "Status": F.lit("SUCCEEDED"),
+            "EndTime": F.current_timestamp(),
+            "RowsRead": F.lit(rows_read),
+            "RowsInserted": F.lit(rows_inserted),
+            "RowsUpdated": F.lit(rows_updated),
+            "RowsRejected": F.lit(rows_rejected),
+            "DurationSeconds": F.lit(duration_seconds),
+        },
+    )
 
-rows_updated = spark.table(f"`{catalog}`.`{schema}`.`{target_table}`") \
-    .filter(F.col("batch_id") == batch_id).count()
+    result_df = spark.createDataFrame(
+        [(batch_id, "SUCCEEDED", rows_read, rows_inserted, rows_updated, rows_rejected, duration_seconds)],
+        "BatchID string, Status string, RowsRead long, RowsInserted long, RowsUpdated long, "
+        "RowsRejected long, DurationSeconds long",
+    )
+    display(result_df)
 
-# ── Step 5: Update Watermark ──────────────────────────────────────────────────
-spark.sql(f'''
-    MERGE INTO `{catalog}`.`{schema}`.etl_watermarks AS w
-    USING (SELECT \'{source_system}\' AS source_system, max(extracted_at) AS new_watermark
-           FROM etl_staging_view) AS s
-    ON w.source_system = s.source_system
-    WHEN MATCHED THEN UPDATE SET w.last_load_time = s.new_watermark
-    WHEN NOT MATCHED THEN INSERT (source_system, last_load_time)
-         VALUES (s.source_system, s.new_watermark)
-''')
-
-# ── Step 6: Update Batch Log ──────────────────────────────────────────────────
-duration = int((datetime.now() - start_time).total_seconds())
-spark.sql(f'''
-    UPDATE `{catalog}`.`{schema}`.etl_batch_log
-    SET  status            = \'SUCCEEDED\',
-         end_time          = current_timestamp(),
-         rows_read         = {rows_read},
-         rows_updated      = {rows_updated},
-         rows_rejected     = {rows_rejected},
-         duration_seconds  = {duration}
-    WHERE batch_id = \'{batch_id}\'
-''')
-
-print(f"[SUCCESS] ETL Complete | BatchID={batch_id} | Read={rows_read} | Updated={rows_updated} | Rejected={rows_rejected} | Duration={duration}s")
-
-result_df = spark.createDataFrame([{
-    "batch_id": batch_id, "status": "SUCCEEDED", "rows_read": rows_read,
-    "rows_updated": rows_updated, "rows_rejected": rows_rejected, "duration_seconds": duration
-}])
-display(result_df)
+except Exception as err:
+    error_msg = str(err)[:4000]
+    DeltaTable.forName(spark, f"{catalog}.{schema}.ETL_BatchLog").update(
+        condition=F.col("BatchID") == batch_id,
+        set={"Status": F.lit("FAILED"), "EndTime": F.current_timestamp(), "ErrorMessage": F.lit(error_msg)},
+    )
+    spark.createDataFrame(
+        [("SP_ETL_DataPipeline_Staging", error_msg, None, datetime.now())],
+        "ProcedureName string, ErrorMessage string, ErrorLine int, OccurredAt timestamp",
+    ).write.mode("append").saveAsTable(f"{catalog}.{schema}.ErrorLog")
+    raise
 """
 }
 
@@ -675,276 +699,298 @@ display(result_df)
 # ─────────────────────────────────────────────────────────────────────────────
 PYSPARK_VIEWS = {
     "VW_CustomerOrderSummary": '''
-import datetime
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 
-# ── Widget Parameters ──────────────────────────────────────────────────────
-dbutils.widgets.text("catalog",  "main",    "Catalog")
-dbutils.widgets.text("schema",   "default", "Schema")
-dbutils.widgets.text("as_of_date", str(datetime.date.today()), "As-of Date (YYYY-MM-DD)")
+# Parameters
+dbutils.widgets.text("catalog", "main", "Catalog")
+dbutils.widgets.text("schema", "default", "Schema")
+catalog = dbutils.widgets.get("catalog")
+schema = dbutils.widgets.get("schema")
 
-catalog    = dbutils.widgets.get("catalog")
-schema     = dbutils.widgets.get("schema")
-as_of_date = dbutils.widgets.get("as_of_date")
+# Source tables
+orders = spark.table(f"{catalog}.{schema}.Orders")
+customers = spark.table(f"{catalog}.{schema}.Customers")
 
-spark.sql(f"USE CATALOG {catalog}")
-spark.sql(f"USE SCHEMA {schema}")
-
-# ── Load Source Tables ─────────────────────────────────────────────────────
-customers = spark.table("customers")
-orders    = spark.table("orders")
-order_items = spark.table("order_items")
-products  = spark.table("products")
-
-# ── Order Metrics per Customer ─────────────────────────────────────────────
-order_metrics = (
-    orders
-    .filter(F.col("order_date") <= F.lit(as_of_date))
-    .join(order_items, "order_id")
-    .groupBy("customer_id")
+# OrderStats
+order_stats = (
+    orders.filter(~F.col("Status").isin("CANCELLED", "FRAUD"))
+    .groupBy("CustomerID")
     .agg(
-        F.count("order_id").alias("total_orders"),
-        F.sum("order_total").alias("lifetime_value"),
-        F.min("order_date").alias("first_order_date"),
-        F.max("order_date").alias("last_order_date"),
-        F.avg("order_total").alias("avg_order_value"),
-        F.sum(F.when(F.col("return_flag") == 1, 1).otherwise(0)).alias("total_returns")
+        F.countDistinct("OrderID").alias("TotalOrders"),
+        F.sum("OrderTotal").alias("LifetimeValue"),
+        F.avg("OrderTotal").alias("AvgOrderValue"),
+        F.min("OrderDate").alias("FirstOrderDate"),
+        F.max("OrderDate").alias("LastOrderDate"),
+        F.datediff(F.current_date(), F.max("OrderDate")).alias("DaysSinceLastOrder"),
+        F.sum(F.when(F.col("ReturnFlag") == 1, 1).otherwise(0)).alias("TotalReturns"),
+        F.countDistinct(F.year("OrderDate")).alias("ActiveYears"),
     )
 )
 
-# ── Recency Score ──────────────────────────────────────────────────────────
-order_metrics = order_metrics.withColumn(
-    "days_since_last_order",
-    F.datediff(F.lit(as_of_date), F.col("last_order_date"))
+# CustomerTier (rank over all customers with orders, as in the source)
+customer_tier = order_stats.select(
+    "CustomerID",
+    F.when(F.col("LifetimeValue") >= 50000, "Platinum")
+    .when(F.col("LifetimeValue") >= 10000, "Gold")
+    .when(F.col("LifetimeValue") >= 2500, "Silver")
+    .otherwise("Bronze")
+    .alias("ComputedTier"),
+    F.rank().over(Window.orderBy(F.col("LifetimeValue").desc())).alias("ValueRank"),
 )
 
-# ── Customer Segment ───────────────────────────────────────────────────────
-order_metrics = order_metrics.withColumn(
-    "customer_segment",
-    F.when(F.col("lifetime_value") >= 10000, "Premium")
-     .when(F.col("lifetime_value") >= 1000,  "Regular")
-     .otherwise("Occasional")
-)
-
-# ── Preferred Category ─────────────────────────────────────────────────────
-cat_spend = (
-    orders.join(order_items, "order_id")
-          .join(products,    "product_id")
-          .groupBy("customer_id", "category")
-          .agg(F.sum("order_total").alias("cat_spend"))
-)
-w_cat = Window.partitionBy("customer_id").orderBy(F.desc("cat_spend"))
-preferred_cat = (
-    cat_spend
-    .withColumn("rn", F.row_number().over(w_cat))
-    .filter(F.col("rn") == 1)
-    .select("customer_id", F.col("category").alias("preferred_category"))
-)
-
-# ── Final Join ─────────────────────────────────────────────────────────────
-result = (
-    customers
-    .join(order_metrics,  "customer_id", "left")
-    .join(preferred_cat,  "customer_id", "left")
+# Result
+result_df = (
+    customers.alias("c")
+    .join(order_stats.alias("os"), F.col("c.CustomerID") == F.col("os.CustomerID"), "inner")
+    .join(customer_tier.alias("ct"), F.col("c.CustomerID") == F.col("ct.CustomerID"), "inner")
+    .filter(F.col("c.IsActive") == 1)
     .select(
-        "customer_id", "customer_name", "email", "city", "country",
-        F.coalesce("total_orders",       F.lit(0)).alias("total_orders"),
-        F.coalesce("lifetime_value",     F.lit(0.0)).alias("lifetime_value"),
-        "first_order_date", "last_order_date",
-        F.coalesce("avg_order_value",    F.lit(0.0)).alias("avg_order_value"),
-        F.coalesce("days_since_last_order", F.lit(9999)).alias("days_since_last_order"),
-        "customer_segment", "preferred_category",
-        F.coalesce("total_returns", F.lit(0)).alias("total_returns"),
-        F.current_timestamp().alias("view_refreshed_at")
+        F.col("c.CustomerID"),
+        F.col("c.CustomerName"),
+        F.col("c.Email"),
+        F.col("c.Region"),
+        F.col("c.TierLevel"),
+        F.col("os.TotalOrders"),
+        F.col("os.LifetimeValue"),
+        F.col("os.AvgOrderValue"),
+        F.col("os.FirstOrderDate"),
+        F.col("os.LastOrderDate"),
+        F.col("os.DaysSinceLastOrder"),
+        F.col("os.TotalReturns"),
+        F.col("os.ActiveYears"),
+        F.col("ct.ComputedTier"),
+        F.col("ct.ValueRank"),
+        F.round(
+            F.col("os.TotalReturns").cast("double")
+            / F.when(F.col("os.TotalOrders") != 0, F.col("os.TotalOrders"))
+            * 100,
+            2,
+        ).alias("ReturnRatePct"),
+        F.when(F.col("os.DaysSinceLastOrder") <= 30, "Active")
+        .when(F.col("os.DaysSinceLastOrder") <= 90, "At Risk")
+        .when(F.col("os.DaysSinceLastOrder") <= 180, "Lapsing")
+        .otherwise("Churned")
+        .alias("EngagementStatus"),
     )
 )
-
-# ── Write as Delta View/Table ──────────────────────────────────────────────
-result.createOrReplaceTempView("VW_CustomerOrderSummary")
-result.write.format("delta").mode("overwrite").option("overwriteSchema","true") \\
-      .saveAsTable(f"{catalog}.{schema}.VW_CustomerOrderSummary")
-print(f"VW_CustomerOrderSummary refreshed — {result.count():,} rows")
+display(result_df)
 ''',
 
     "VW_ProductInventoryStatus": '''
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 
-# ── Widget Parameters ──────────────────────────────────────────────────────
-dbutils.widgets.text("catalog", "main",    "Catalog")
-dbutils.widgets.text("schema",  "default", "Schema")
-
+# Parameters
+dbutils.widgets.text("catalog", "main", "Catalog")
+dbutils.widgets.text("schema", "default", "Schema")
 catalog = dbutils.widgets.get("catalog")
-schema  = dbutils.widgets.get("schema")
+schema = dbutils.widgets.get("schema")
 
-spark.sql(f"USE CATALOG {catalog}")
-spark.sql(f"USE SCHEMA {schema}")
+# Source tables
+products = spark.table(f"{catalog}.{schema}.Products")
+order_lines = spark.table(f"{catalog}.{schema}.OrderLines")
+orders = spark.table(f"{catalog}.{schema}.Orders")
+inventory = spark.table(f"{catalog}.{schema}.Inventory")
+warehouses = spark.table(f"{catalog}.{schema}.Warehouses")
+categories = spark.table(f"{catalog}.{schema}.Categories")
+product_supplier = spark.table(f"{catalog}.{schema}.ProductSupplier")
+suppliers = spark.table(f"{catalog}.{schema}.Suppliers")
 
-# ── Load Source Tables ─────────────────────────────────────────────────────
-products  = spark.table("products")
-inventory = spark.table("inventory")
-order_items = spark.table("order_items")
-orders    = spark.table("orders")
+valid_orders = orders.filter(~F.col("Status").isin("CANCELLED", "FRAUD"))
 
-# ── Sales Velocity (last 30 days) ──────────────────────────────────────────
+# InventoryABC: last-12-month revenue per product, split into 3 tiles
+inventory_abc = (
+    products.alias("p")
+    .join(order_lines.alias("ol"), F.col("p.ProductID") == F.col("ol.ProductID"), "inner")
+    .join(valid_orders.alias("o"), F.col("ol.OrderID") == F.col("o.OrderID"), "inner")
+    .filter(F.col("o.OrderDate") >= F.add_months(F.current_timestamp(), -12))
+    .groupBy(F.col("p.ProductID").alias("ProductID"))
+    .agg(F.sum(F.col("ol.Quantity") * F.col("ol.UnitPrice")).alias("AnnualRevenue"))
+    .withColumn("ABCRank", F.ntile(3).over(Window.orderBy(F.col("AnnualRevenue").desc())))
+)
+
+# RecentSales: last 90 days
 recent_sales = (
-    orders.filter(F.col("order_date") >= F.date_sub(F.current_date(), 30))
-          .join(order_items, "order_id")
-          .groupBy("product_id")
-          .agg(F.sum("qty").alias("units_sold_30d"))
-)
-
-# ── Inventory Metrics ──────────────────────────────────────────────────────
-inv_metrics = (
-    inventory
-    .groupBy("product_id")
+    order_lines.alias("ol")
+    .join(valid_orders.alias("o"), F.col("ol.OrderID") == F.col("o.OrderID"), "inner")
+    .filter(F.col("o.OrderDate") >= F.expr("current_timestamp() - INTERVAL 90 DAYS"))
+    .groupBy(F.col("ol.ProductID").alias("ProductID"))
     .agg(
-        F.sum("qty_on_hand").alias("total_qty_on_hand"),
-        F.sum("qty_reserved").alias("total_qty_reserved"),
-        F.min("expiry_date").alias("nearest_expiry"),
-        F.countDistinct("warehouse_id").alias("warehouse_count")
-    )
-    .withColumn("available_qty", F.col("total_qty_on_hand") - F.col("total_qty_reserved"))
-)
-
-# ── ABC Classification ─────────────────────────────────────────────────────
-w_all  = Window.orderBy(F.desc("units_sold_30d"))
-abc_df = (
-    recent_sales
-    .withColumn("cum_pct",
-        F.sum("units_sold_30d").over(w_all.rowsBetween(Window.unboundedPreceding, 0)) /
-        F.sum("units_sold_30d").over(w_all.rowsBetween(Window.unboundedPreceding, Window.unboundedFollowing))
-    )
-    .withColumn("abc_class",
-        F.when(F.col("cum_pct") <= 0.8, "A")
-         .when(F.col("cum_pct") <= 0.95, "B")
-         .otherwise("C")
+        F.avg(F.col("ol.Quantity").cast("double")).alias("AvgDailySales"),
+        F.sum("ol.Quantity").alias("TotalUnitsSold90d"),
+        F.countDistinct("o.OrderID").alias("OrderCount90d"),
     )
 )
 
-# ── Reorder Alert ──────────────────────────────────────────────────────────
-result = (
-    products
-    .join(inv_metrics,  "product_id", "left")
-    .join(recent_sales, "product_id", "left")
-    .join(abc_df.select("product_id","abc_class"), "product_id", "left")
-    .withColumn("days_of_stock",
-        F.when(F.col("units_sold_30d") > 0,
-               (F.col("available_qty") / (F.col("units_sold_30d") / 30)).cast("int"))
-         .otherwise(9999)
+# Result
+primary_supplier = product_supplier.filter(F.col("IsPrimary") == 1)
+on_hand = F.col("i.QuantityOnHand")
+reorder_point = F.col("p.ReorderPoint")
+
+result_df = (
+    products.alias("p")
+    .join(inventory.alias("i"), F.col("p.ProductID") == F.col("i.ProductID"), "inner")
+    .join(warehouses.alias("w"), F.col("i.WarehouseID") == F.col("w.WarehouseID"), "inner")
+    .join(categories.alias("cat"), F.col("p.CategoryID") == F.col("cat.CategoryID"), "inner")
+    .join(
+        primary_supplier.alias("ps"),
+        (F.col("p.ProductID") == F.col("ps.ProductID")) & (F.col("ps.IsPrimary") == 1),
+        "left",
     )
-    .withColumn("reorder_flag",
-        F.col("total_qty_on_hand") <= F.col("reorder_point")
-    )
-    .withColumn("inventory_status",
-        F.when(F.col("total_qty_on_hand") == 0, "OUT_OF_STOCK")
-         .when(F.col("reorder_flag"),            "REORDER_NOW")
-         .when(F.col("days_of_stock") <= 7,      "CRITICAL_LOW")
-         .when(F.col("days_of_stock") <= 30,     "LOW")
-         .otherwise("HEALTHY")
-    )
+    .join(suppliers.alias("s"), F.col("ps.SupplierID") == F.col("s.SupplierID"), "left")
+    .join(inventory_abc.alias("abc"), F.col("p.ProductID") == F.col("abc.ProductID"), "left")
+    .join(recent_sales.alias("rs"), F.col("p.ProductID") == F.col("rs.ProductID"), "left")
+    .filter(F.col("p.IsDiscontinued") == 0)
     .select(
-        "product_id","product_name","category","supplier_id",
-        F.coalesce("total_qty_on_hand",  F.lit(0)).alias("total_qty_on_hand"),
-        F.coalesce("available_qty",      F.lit(0)).alias("available_qty"),
-        F.coalesce("units_sold_30d",     F.lit(0)).alias("units_sold_30d"),
-        "days_of_stock","abc_class","inventory_status","reorder_flag","nearest_expiry",
-        F.current_timestamp().alias("view_refreshed_at")
+        F.col("p.ProductID"),
+        F.col("p.ProductName"),
+        F.col("p.CategoryID"),
+        F.col("cat.CategoryName"),
+        F.col("p.SKU"),
+        F.col("p.ReorderPoint"),
+        F.col("p.ReorderQuantity"),
+        F.col("p.LeadTimeDays"),
+        F.col("i.WarehouseID"),
+        F.col("w.WarehouseName"),
+        F.col("i.QuantityOnHand"),
+        F.col("i.QuantityReserved"),
+        (on_hand - F.coalesce(F.col("i.QuantityReserved"), F.lit(0))).alias("AvailableStock"),
+        F.col("ps.SupplierID"),
+        F.col("s.SupplierName"),
+        F.col("ps.UnitCost"),
+        F.col("rs.AvgDailySales"),
+        F.col("rs.TotalUnitsSold90d"),
+        F.when(F.col("abc.ABCRank") == 1, "A")
+        .when(F.col("abc.ABCRank") == 2, "B")
+        .otherwise("C")
+        .alias("ABCClass"),
+        F.when(on_hand <= 0, "CRITICAL - OUT OF STOCK")
+        .when(on_hand <= reorder_point * 0.5, "URGENT - REORDER NOW")
+        .when(on_hand <= reorder_point, "LOW - REORDER SOON")
+        .when(on_hand >= reorder_point * 3, "EXCESS STOCK")
+        .otherwise("OPTIMAL")
+        .alias("StockStatus"),
+        F.when(
+            F.coalesce(F.col("rs.AvgDailySales"), F.lit(0)) > 0,
+            F.round(on_hand / F.col("rs.AvgDailySales"), 0).cast("int"),
+        ).alias("DaysOfStockRemaining"),
+        F.col("p.IsDiscontinued"),
+        F.col("p.LastModified"),
     )
 )
-
-result.createOrReplaceTempView("VW_ProductInventoryStatus")
-result.write.format("delta").mode("overwrite").option("overwriteSchema","true") \\
-      .saveAsTable(f"{catalog}.{schema}.VW_ProductInventoryStatus")
-print(f"VW_ProductInventoryStatus refreshed — {result.count():,} rows")
+display(result_df)
 ''',
 
     "VW_FinancialPeriodSummary": '''
 from pyspark.sql import functions as F
-from pyspark.sql.window import Window
 
-# ── Widget Parameters ──────────────────────────────────────────────────────
-dbutils.widgets.text("catalog",     "main",    "Catalog")
-dbutils.widgets.text("schema",      "default", "Schema")
-dbutils.widgets.text("fiscal_year", "2024",    "Fiscal Year")
+# Parameters
+dbutils.widgets.text("catalog", "main", "Catalog")
+dbutils.widgets.text("schema", "default", "Schema")
+catalog = dbutils.widgets.get("catalog")
+schema = dbutils.widgets.get("schema")
 
-catalog     = dbutils.widgets.get("catalog")
-schema      = dbutils.widgets.get("schema")
-fiscal_year = int(dbutils.widgets.get("fiscal_year"))
+# Source tables
+journal_entries = spark.table(f"{catalog}.{schema}.JournalEntries")
+chart_of_accounts = spark.table(f"{catalog}.{schema}.ChartOfAccounts")
+entities = spark.table(f"{catalog}.{schema}.Entities")
 
-spark.sql(f"USE CATALOG {catalog}")
-spark.sql(f"USE SCHEMA {schema}")
+income_types = ["Revenue", "Other Income"]
 
-# ── Load Source Tables ─────────────────────────────────────────────────────
-gl_entries     = spark.table("gl_entries")
-accounts       = spark.table("chart_of_accounts")
-fiscal_periods = spark.table("fiscal_calendar")
-dept_hierarchy = spark.table("department_hierarchy")
-
-# ── Filter to Fiscal Year ──────────────────────────────────────────────────
-periods_in_year = fiscal_periods.filter(F.col("fiscal_year") == fiscal_year)
-prev_year_periods = fiscal_periods.filter(F.col("fiscal_year") == fiscal_year - 1)
-
-# ── Aggregate GL by Period ─────────────────────────────────────────────────
-def agg_gl(periods_df, suffix=""):
-    return (
-        gl_entries
-        .join(periods_df.select("period_id","period_label","fiscal_month"), "period_id")
-        .join(accounts, "account_id")
-        .groupBy("period_id","period_label","fiscal_month","account_type","cost_center_id")
-        .agg(
-            F.sum(F.when(F.col("entry_type")=="CREDIT", F.col("amount")).otherwise(-F.col("amount"))
-             ).alias(f"net_amount{suffix}"),
-            F.sum(F.col("amount")).alias(f"gross_amount{suffix}"),
-            F.count("entry_id").alias(f"transaction_count{suffix}")
-        )
+# CurrentPeriod: net amount per entity / period / account type (posted, not reversed)
+current_period = (
+    journal_entries.alias("je")
+    .join(chart_of_accounts.alias("a"), F.col("je.AccountID") == F.col("a.AccountID"), "inner")
+    .join(entities.alias("e"), F.col("je.EntityID") == F.col("e.EntityID"), "inner")
+    .filter((F.col("je.IsPosted") == 1) & (F.col("je.IsReversed") == 0))
+    .groupBy(
+        F.col("je.EntityID").alias("EntityID"),
+        F.col("e.EntityName").alias("EntityName"),
+        F.col("je.FiscalYear").alias("FiscalYear"),
+        F.col("je.FiscalPeriod").alias("FiscalPeriod"),
+        F.col("a.AccountType").alias("AccountType"),
     )
-
-cy_gl  = agg_gl(periods_in_year)
-py_gl  = agg_gl(prev_year_periods, "_py")
-
-# ── Pivot Account Types ────────────────────────────────────────────────────
-account_types = ["REVENUE","COGS","OPEX","CAPEX","OTHER"]
-pivot_cy = (
-    cy_gl
-    .groupBy("period_id","period_label","fiscal_month","cost_center_id")
-    .pivot("account_type", account_types)
-    .agg(F.sum("net_amount"))
-    .fillna(0)
+    .agg(
+        F.sum(
+            F.when(F.col("a.AccountType").isin(income_types), F.col("je.CreditAmount") - F.col("je.DebitAmount"))
+            .otherwise(F.col("je.DebitAmount") - F.col("je.CreditAmount"))
+        ).alias("NetAmount"),
+        F.countDistinct("je.JournalID").alias("JournalCount"),
+        F.countDistinct("je.CostCenterID").alias("CostCenterCount"),
+    )
 )
 
-# ── YoY Join ──────────────────────────────────────────────────────────────
-pivot_py = (
-    py_gl
-    .groupBy("fiscal_month","cost_center_id")
-    .pivot("account_type", account_types)
-    .agg(F.sum("net_amount_py"))
-    .fillna(0)
-    .toDF(*[c + "_py" if c not in ["fiscal_month","cost_center_id"] else c
-            for c in pivot_py.columns])  # rename for join
+
+def _net_for(condition):
+    return F.sum(F.when(condition, F.col("NetAmount")).otherwise(0))
+
+
+# PivotedPL: one row per entity / fiscal period
+pivoted_pl = (
+    current_period.groupBy("EntityID", "EntityName", "FiscalYear", "FiscalPeriod")
+    .agg(
+        _net_for(F.col("AccountType").isin(income_types)).alias("TotalRevenue"),
+        _net_for(F.col("AccountType") == "COGS").alias("TotalCOGS"),
+        _net_for(F.col("AccountType") == "Operating Expense").alias("TotalOpEx"),
+        _net_for(F.col("AccountType") == "Other Expense").alias("OtherExpenses"),
+        F.sum("JournalCount").alias("TotalJournals"),
+    )
 )
 
-# ── P&L Metrics ───────────────────────────────────────────────────────────
-result = (
-    pivot_cy
-    .join(pivot_py, on=["fiscal_month","cost_center_id"], how="left")
-    .join(dept_hierarchy.select("cost_center_id","department_name","division"), "cost_center_id", "left")
-    .withColumn("gross_profit",    F.col("REVENUE") - F.col("COGS"))
-    .withColumn("operating_income",F.col("REVENUE") - F.col("COGS") - F.col("OPEX"))
-    .withColumn("gp_margin_pct",
-        F.when(F.col("REVENUE") != 0, F.col("gross_profit") / F.col("REVENUE") * 100).otherwise(0))
-    .withColumn("yoy_revenue_chg",
-        F.when(F.col("REVENUE_py").isNotNull() & (F.col("REVENUE_py") != 0),
-               (F.col("REVENUE") - F.col("REVENUE_py")) / F.col("REVENUE_py") * 100).otherwise(None))
-    .withColumn("fiscal_year", F.lit(fiscal_year))
-    .withColumn("view_refreshed_at", F.current_timestamp())
+prev = pivoted_pl.select(
+    "EntityID",
+    "FiscalYear",
+    "FiscalPeriod",
+    "TotalRevenue",
+    (F.col("TotalRevenue") - F.col("TotalCOGS") - F.col("TotalOpEx")).alias("EBITDA"),
 )
 
-result.createOrReplaceTempView("VW_FinancialPeriodSummary")
-result.write.format("delta").mode("overwrite").option("overwriteSchema","true") \\
-      .saveAsTable(f"{catalog}.{schema}.VW_FinancialPeriodSummary")
-print(f"VW_FinancialPeriodSummary refreshed — {result.count():,} rows")
+
+def _pct_of_revenue(numerator):
+    return F.when(F.col("p.TotalRevenue") != 0, F.round(numerator / F.col("p.TotalRevenue") * 100, 2))
+
+
+gross_profit = F.col("p.TotalRevenue") - F.col("p.TotalCOGS")
+ebitda = gross_profit - F.col("p.TotalOpEx")
+
+# Result (with prior-year same period)
+result_df = (
+    pivoted_pl.alias("p")
+    .join(
+        prev.alias("prev"),
+        (F.col("p.EntityID") == F.col("prev.EntityID"))
+        & (F.col("p.FiscalYear") == F.col("prev.FiscalYear") + 1)
+        & (F.col("p.FiscalPeriod") == F.col("prev.FiscalPeriod")),
+        "left",
+    )
+    .select(
+        F.col("p.EntityID"),
+        F.col("p.EntityName"),
+        F.col("p.FiscalYear"),
+        F.col("p.FiscalPeriod"),
+        F.col("p.TotalRevenue"),
+        F.col("p.TotalCOGS"),
+        gross_profit.alias("GrossProfit"),
+        _pct_of_revenue(gross_profit).alias("GrossMarginPct"),
+        F.col("p.TotalOpEx"),
+        ebitda.alias("EBITDA"),
+        _pct_of_revenue(ebitda).alias("EBITDAMarginPct"),
+        F.col("p.OtherExpenses"),
+        (ebitda - F.col("p.OtherExpenses")).alias("NetIncome"),
+        F.col("p.TotalJournals"),
+        F.col("prev.TotalRevenue").alias("PY_Revenue"),
+        F.col("prev.EBITDA").alias("PY_EBITDA"),
+        F.when(
+            F.coalesce(F.col("prev.TotalRevenue"), F.lit(0)) != 0,
+            F.round(
+                (F.col("p.TotalRevenue") - F.col("prev.TotalRevenue")) / F.abs(F.col("prev.TotalRevenue")) * 100,
+                2,
+            ),
+        ).alias("YoY_RevenuePct"),
+    )
+)
+display(result_df)
 '''
 }
 

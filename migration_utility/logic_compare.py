@@ -426,6 +426,12 @@ def _py_lits(node) -> set:
                     t = _parse_spark(s0 or "", True) if s0 else None
                     if t is not None:
                         out |= _lits(t)
+        elif isinstance(n, (ast.List, ast.Tuple, ast.Set)):
+            # value lists held in variables: income_types = ["Revenue", "Other Income"]
+            for c in n.elts:
+                v = _value_const(c)
+                if v:
+                    out.add(v)
         elif isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
             v = _value_const(n)
             if v:
