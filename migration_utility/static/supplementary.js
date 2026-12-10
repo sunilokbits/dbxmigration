@@ -1071,12 +1071,13 @@ window.aiConvertSelected = async function(){
         errors.push(name + ': ' + (data.error || 'Unknown error'));
         continue;
       }
-      var header = '# \u2728 AI-Converted by ' + data.model + '\n';
-      header += '# Syntax Valid: ' + data.valid_syntax + '\n';
-      if(data.usage) header += '# Tokens: ' + (data.usage.total_tokens||0) + ' (in:' + (data.usage.prompt_tokens||0) + ' out:' + (data.usage.completion_tokens||0) + ')\n';
-      if(data.had_seed) header += '# Method: Regex seed + LLM refinement\n';
-      if(data.explanation) header += '# ' + data.explanation.split('\n').slice(0,3).join('\n# ') + '\n';
+      // One provenance line; manual-review notes and syntax errors only when present.
+      // Token usage stays out of the notebook (logged to the console instead).
+      var header = '# Converted from T-SQL by Migration Studio AI (' + data.model + ', ' + new Date().toISOString().slice(0,10) + ')\n';
+      (data.notes||[]).slice(0,3).forEach(function(n){ header += '# Review: ' + n + '\n'; });
+      if(data.valid_syntax === false) header += '# WARNING: syntax error: ' + (data.syntax_errors||[]).join('; ') + '\n';
       header += '\n';
+      if(data.usage) console.info('[AI convert]', name, 'tokens', data.usage, data.repaired ? '(auto-repaired)' : '');
       AI_RESULTS.push({name: name, objType: objType, code: data.pyspark_code, header: header});
     } catch(e) {
       errors.push(name + ': ' + e.message);

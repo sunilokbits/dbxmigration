@@ -128,12 +128,25 @@ class TestStaticValidation(unittest.TestCase):
         self.assertEqual(_status(r, "source"), nv.WARN)
 
     def test_builtin_templates_do_not_fail(self):
+        """No false positives from the structural checks. The logic comparison is
+        excluded: several demo templates (views, ETL) deliberately differ from
+        their source SQL, which that check is meant to report."""
         from stored_procedures import ALL_OBJECTS
         names = [k for k, o in ALL_OBJECTS.items() if o.get("object_type") in ("stored_procedure", "view")]
         conv = get_separate_pyspark_codes(names)
         for f in conv["files"]:
             r = nv.static_validate(f["name"], f["object_type"], ALL_OBJECTS[f["name"]]["code"], f["code"], conv["helper_code"])
-            self.assertNotEqual(r["status"], nv.FAIL, f"{f['name']}: {json.dumps(r['checks'], indent=1)}")
+            structural = [c for c in r["checks"] if not c["id"].startswith("logic")]
+            self.assertNotEqual(nv.overall(structural), nv.FAIL, f"{f['name']}: {json.dumps(structural, indent=1)}")
+
+    def test_faithful_proc_templates_match_source_logic(self):
+        from stored_procedures import ALL_OBJECTS
+        names = ["SP_SalesAggregation_Analytics", "SP_Customer_Segmentation_ML", "SP_Inventory_Management"]
+        conv = get_separate_pyspark_codes(names)
+        for f in conv["files"]:
+            r = nv.static_validate(f["name"], f["object_type"], ALL_OBJECTS[f["name"]]["code"], f["code"], conv["helper_code"])
+            self.assertTrue(r["logic"], f["name"])
+            self.assertEqual([m for m in r["logic"] if m["status"] != nv.PASS], [], f["name"])
 
 
 class TestCatalogCheck(unittest.TestCase):

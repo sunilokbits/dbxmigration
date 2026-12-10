@@ -69,6 +69,20 @@ function _valCheckRow(c){
     <div style="flex:1;min-width:0;"><span class="val-lbl">${_vesc(c.label)}</span> <span class="val-det">${_vesc(c.detail)}</span>${items}</div></div>`;
 }
 
+/* Source ⇄ target logic matrix (server: logic_compare.py). Open when something differs. */
+function _valLogicHtml(r){
+  const rows = r.logic || [];
+  if(!rows.length) return '';
+  const bad = rows.filter(x => x.status!=='pass').length;
+  const cov = r.logic_coverage || {};
+  const note = cov.unparsed ? ` · ${cov.unparsed} source statement${cov.unparsed!==1?'s':''} not analysed` : '';
+  return `<details class="val-logic"${bad?' open':''}><summary>Source ⇄ target logic: <b>${rows.length-bad} of ${rows.length}</b> match${note}</summary>
+    <table class="val-ltab"><thead><tr><th></th><th>Logic</th><th>Source (T-SQL)</th><th>Target (PySpark)</th></tr></thead><tbody>` +
+    rows.map(x => `<tr class="val-l-${x.status}"><td>${_VAL_ICON[x.status]||''}</td><td class="val-ldim">${_vesc(x.dimension)}</td>
+      <td>${_vesc(x.source)}</td><td>${_vesc(x.target)}${x.detail?`<div class="val-ldet">${_vesc(x.detail)}</div>`:''}</td></tr>`).join('') +
+    `</tbody></table></details>`;
+}
+
 function _valExecHtml(r, idx){
   const e = r.exec; if(!e) return '';
   let h = `<div class="val-sub"><div class="val-sub-hd">Run &amp; compare ${e.status?_valPill(e.status):''}`;
@@ -111,8 +125,10 @@ function valRender(){
   else h += `<div class="val-meta">Validated ${_vesc(VALIDATION.at)} · ${VALIDATION.results.length} notebook${VALIDATION.results.length!==1?'s':''}</div>`;
   VALIDATION.results.forEach((r, idx) => {
     const s = _valOverall(r);
-    const nonPass = (r.checks||[]).filter(c => c.status!=='pass');
-    const passCnt = (r.checks||[]).length - nonPass.length;
+    // Logic checks are shown in the matrix instead of as rows.
+    const checks = (r.checks||[]).filter(c => !(r.logic && r.logic.length && String(c.id||'').startsWith('logic')));
+    const nonPass = checks.filter(c => c.status!=='pass');
+    const passCnt = checks.length - nonPass.length;
     h += `<div class="val-obj val-o-${s}">
       <div class="val-obj-hd">${_valPill(s)}<span class="val-name">${_vesc(r.name)}</span>
         <span class="val-type">${_vesc((r.object_type||'').replace('stored_procedure','SP').toUpperCase())}</span>
@@ -120,7 +136,8 @@ function valRender(){
         ${(!r.exec && r.read_only && r.status!=='fail') ? `<button class="btn btn-ghost btn-xs" style="margin-left:auto;" onclick="valRunExec(${idx})">▶ Run &amp; compare</button>` : ''}
       </div>
       ${nonPass.map(_valCheckRow).join('')}
-      ${passCnt ? `<details class="val-items val-passed"><summary>${passCnt} check${passCnt!==1?'s':''} passed</summary>${(r.checks||[]).filter(c=>c.status==='pass').map(_valCheckRow).join('')}</details>` : ''}
+      ${passCnt ? `<details class="val-items val-passed"><summary>${passCnt} check${passCnt!==1?'s':''} passed</summary>${checks.filter(c=>c.status==='pass').map(_valCheckRow).join('')}</details>` : ''}
+      ${_valLogicHtml(r)}
       ${_valExecHtml(r, idx)}${_valAiHtml(r)}
     </div>`;
   });

@@ -203,6 +203,8 @@ def parse_source_sql(sql: str, object_type: str = "") -> dict:
             r"((?:\[?\w+\]?\.){0,3}\[?[#@]?\w+\]?)", body, re.I):
         tgt = _clean_ident(m.group(2))
         short = tgt.split(".")[-1]
+        if short.upper() in ("SET", "FROM", "TOP"):        # MERGE ... THEN UPDATE SET / DELETE FROM x
+            continue
         if short.startswith(("#", "@")) or short.lower() in ctes or short.lower() in table_vars \
                 or short.lower() in temp_aliases:
             continue
@@ -410,7 +412,14 @@ def analyze_pyspark(code: str, helper_code: str = "") -> dict:
         elif isinstance(first, ast.JoinedStr):
             first_txt = _string_literals(ast.Module(body=[ast.Expr(first)], type_ignores=[]))[0]
 
-        if attr in ("table", "read_table") or (attr == "table" and isinstance(fn, ast.Attribute)):
+        if attr in ("forName", "forPath") and len(n.args) > 1:
+            t = n.args[1]
+            txt = t.value if isinstance(t, ast.Constant) and isinstance(t.value, str) else \
+                (_string_literals(ast.Module(body=[ast.Expr(t)], type_ignores=[]))[0] if isinstance(t, ast.JoinedStr) else None)
+            if txt and attr == "forName":
+                res["tables"].append(txt)
+            res["reads_data"] = True
+        elif attr in ("table", "read_table") or (attr == "table" and isinstance(fn, ast.Attribute)):
             if first_txt:
                 res["tables"].append(first_txt)
                 res["reads_data"] = True
@@ -636,7 +645,17 @@ def static_validate(name: str, object_type: str, source_sql: str, pyspark_code: 
             checks.append(_chk("columns", "Output columns", PASS,
                                f"All {len(src['output_columns'])} result column(s) appear in the notebook."))
 
-    # 10. TODO markers
+    # 10. source-vs-target logic (joins, filters, grouping, aggregates, windows, ...)
+    logic = {"matrix": [], "coverage": {}}
+    if src and (source_sql or "").strip():
+        try:
+            import logic_compare
+            logic = logic_compare.compare_logic(source_sql, pyspark_code)
+            checks.extend(logic["checks"])
+        except Exception as e:          # never let the comparison break validation
+            checks.append(_chk("logic", "Source ⇄ target logic", INFO, f"Logic comparison failed: {str(e)[:200]}"))
+
+    # 11. TODO markers
     todos = sorted({m.group(0).upper() for m in _TODO.finditer(pyspark_code)})
     if todos:
         checks.append(_chk("todo", "Manual-review markers", WARN,
@@ -647,7 +666,8 @@ def static_validate(name: str, object_type: str, source_sql: str, pyspark_code: 
             "read_only": read_only, "params": (src or {}).get("params", []),
             "tables": sorted(_referenced_table_keys(an)),
             "source_tables": (src or {}).get("tables", []),
-            "output_columns": (src or {}).get("output_columns", [])}
+            "output_columns": (src or {}).get("output_columns", []),
+            "logic": logic.get("matrix", []), "logic_coverage": logic.get("coverage", {})}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -916,10 +936,15 @@ def parse_harness_output(notebook_result: str) -> dict:
 # ═══════════════════════════════════════════════════════════════════════════
 
 AI_REVIEW_SYSTEM = """You review a T-SQL object and its PySpark conversion for Databricks.
-Find differences in LOGIC that would change results: filters, join types and keys,
-NULL handling, data types/precision, rounding, date math, ordering/TOP, grouping,
-parameter handling, missing branches, lost writes, and runtime errors.
-Ignore style. Respond ONLY with JSON:
+Compare the source and target logic step by step (each CTE / statement against the DataFrame
+step that implements it) and report only differences that would change results or fail at
+runtime: filters and their values, join types and keys, NULL handling (ISNULL, NULL + string,
+NULL comparisons), integer division, data types/precision, rounding, date math (DATEDIFF
+boundaries, DATEADD), ordering/TOP, grouping grain, DISTINCT vs UNION/UNION ALL, window
+partitions/order, parameter handling and defaults, missing IF/ELSE branches, lost writes,
+and Spark runtime errors (unresolved columns/aliases). A deterministic structural comparison
+is given; confirm or refute its findings and add what it cannot see (expressions, semantics).
+Ignore style and formatting. Respond ONLY with JSON:
 {"verdict":"pass|warn|fail","summary":"one sentence","issues":[{"severity":"fail|warn","issue":"...","fix":"..."}]}"""
 
 
@@ -929,6 +954,11 @@ def ai_review_messages(name: str, source_sql: str, pyspark_code: str, static_res
         found = [f"- {c['label']}: {c['detail']}" for c in static_result.get("checks", []) if c["status"] in (FAIL, WARN)]
         if found:
             known = "\n\nStatic checks already found (do not repeat, add what they miss):\n" + "\n".join(found)
+        matrix = static_result.get("logic") or []
+        if matrix:
+            known += "\n\nStructural logic comparison (source | target | status):\n" + "\n".join(
+                f"- {m['dimension']}: {m['source']} | {m['target']} | {m['status']}"
+                + (f" ({m['detail']})" if m.get("detail") else "") for m in matrix)
     return [
         {"role": "system", "content": AI_REVIEW_SYSTEM},
         {"role": "user", "content": f"Object: {name}\n\n```sql\n{(source_sql or '')[:8000]}\n```\n\n"
