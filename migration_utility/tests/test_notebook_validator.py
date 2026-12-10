@@ -192,6 +192,82 @@ class TestCatalogCheck(unittest.TestCase):
         q.assert_not_called()
 
 
+class TestMultipleTargets(unittest.TestCase):
+    """Comma-separated catalogs × schemas in the validation target."""
+
+    @staticmethod
+    def _uc(sql):
+        # silver.hr has employees; gold.hr has departments
+        rows = []
+        if "`silver`" in sql and "'hr'" in sql:
+            rows += [{"s": "hr", "t": "employees", "c": c} for c in ("employeeid", "firstname", "salary", "departmentid", "email")]
+        if "`gold`" in sql and "'hr'" in sql:
+            rows += [{"s": "hr", "t": "departments", "c": c} for c in ("departmentid", "departmentname")]
+        return rows
+
+    def setUp(self):
+        self.static = nv.static_validate("p", "stored_procedure", PROC, GOOD_NB)
+
+    def test_parse_targets(self):
+        self.assertEqual(nv.parse_targets("silver, gold", "hr"), [("silver", "hr"), ("gold", "hr")])
+        self.assertEqual(nv.parse_targets("a", "x, y,x"), [("a", "x"), ("a", "y")])
+        self.assertEqual(nv.parse_targets("", ""), [])
+
+    def test_name_check_accepts_lists(self):
+        self.assertEqual(nv.target_name_error("silver, gold", "hr, finance"), "")
+        self.assertIn("autofilled", nv.target_name_error("silver", "hr, first.last@example.com"))
+        self.assertIn("max", nv.target_name_error(",".join(f"c{i}" for i in range(6)), ",".join(f"s{i}" for i in range(5))))
+
+    def test_tables_found_across_targets(self):
+        c = nv.catalog_validate(self.static, "silver, gold", "hr", self._uc)
+        self.assertIn(c["status"], (nv.PASS, nv.INFO))
+        self.assertIn("silver.hr, gold.hr", c["detail"])
+        c = nv.catalog_validate(self.static, "silver", "hr", self._uc)
+        self.assertEqual(c["status"], nv.FAIL)
+        self.assertEqual(c["items"], ["silver.hr.departments"])
+
+    def test_missing_everywhere_lists_searched_targets(self):
+        c = nv.catalog_validate(self.static, "bronze, gold", "hr", self._uc)
+        self.assertEqual(c["status"], nv.FAIL)
+        self.assertEqual(c["items"], ["employees (not in bronze.hr, gold.hr)"])
+
+    def test_table_map_only_for_several_targets(self):
+        self.assertEqual(nv.harness_table_map(self.static, "silver", "hr", self._uc), {})
+        m = nv.harness_table_map(self.static, "silver, gold", "hr", self._uc)
+        self.assertEqual(m, {"employees": "`silver`.`hr`.`employees`", "departments": "`gold`.`hr`.`departments`"})
+        self.assertEqual(nv.harness_params(self.static, "silver, gold", "hr", {"DepartmentId": 1})["catalog"], "silver")
+
+    @unittest.skipUnless(importlib.util.find_spec("pyspark"), "pyspark not installed")
+    def test_harness_redirects_table_reads(self):
+        reads, exits = [], []
+
+        class _Reader:
+            def table(self, name):
+                reads.append(name)
+
+        class _Spark:
+            read = _Reader()
+
+            def table(self, name):
+                reads.append(name)
+
+        class _Nb:
+            def exit(self, value=None):
+                exits.append(value)
+                raise SystemExit
+
+        dbutils = MagicMock()
+        dbutils.notebook = _Nb()
+        code = ('catalog, schema = "silver", "hr"\n'
+                'spark.table(f"{catalog}.{schema}.Departments")\n'
+                'spark.read.table("silver.hr.other")\n')
+        h = nv.build_harness("x", code, table_map={"departments": "`gold`.`hr`.`departments`"})
+        with self.assertRaises(SystemExit):
+            exec(compile(h, "harness", "exec"), {"spark": _Spark(), "dbutils": dbutils})
+        self.assertEqual(reads, ["`gold`.`hr`.`departments`", "silver.hr.other"])
+        self.assertEqual(json.loads(exits[0])["redirected"], ["departments"])
+
+
 class TestExecutionCheck(unittest.TestCase):
     def test_harness_compiles_and_embeds_code_safely(self):
         h = nv.build_harness("x", 'print("""quotes \' and \\" """)\n')

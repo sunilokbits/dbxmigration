@@ -203,7 +203,13 @@ def validate_execute():
         conn = _connector(d)
         folder = _harness_dir(d.get("workspace_path"))
         nb_name = re.sub(r"[^\w\-]", "_", name)[:80] + "__validate_" + time.strftime("%Y%m%d%H%M%S")
-        up = conn.upload_notebook(nb_name, nv.build_harness(name, code, helper), path=folder)
+        table_map = {}
+        if len(nv.parse_targets(catalog, schema)) > 1:
+            try:
+                table_map = nv.harness_table_map(static, catalog, schema, _catalog_query)
+            except Exception as e:  # run anyway against the first target
+                logger.warning("Table lookup across targets failed for %s: %s", name, str(e)[:300])
+        up = conn.upload_notebook(nb_name, nv.build_harness(name, code, helper, table_map), path=folder)
         if not up.get("success"):
             return jsonify({"success": False, "error": "Could not upload validation harness: "
                             + str(up.get("error") or up.get("message"))[:300]})
@@ -249,6 +255,10 @@ def validate_execute_status():
         if not out.get("notebook_result") and (out.get("error") or st.get("state_message")):
             tgt = {"executed": False, "error": (out.get("error") or st.get("state_message"))[:1500]}
         cmp_ = nv.compare_profiles(d.get("source_profile"), tgt)
+        if tgt.get("redirected"):
+            cmp_["checks"].append(nv._chk("exec_tables", "Table locations", nv.INFO,
+                                          f"{len(tgt['redirected'])} table(s) read from the matching catalog/schema "
+                                          "in the validation target list.", tgt["redirected"]))
         if d.get("source_message"):
             cmp_["checks"].append(nv._chk("exec_src", "Source side", nv.INFO, d["source_message"]))
         return jsonify({"success": True, "done": True, "status": cmp_["status"], "checks": cmp_["checks"],
