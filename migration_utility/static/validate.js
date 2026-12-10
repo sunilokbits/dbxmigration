@@ -41,6 +41,17 @@ function _valOpts(){
   return o;
 }
 
+/* Mirrors notebook_validator.target_name_error: notebooks build unquoted catalog.schema.table names. */
+function _valTargetError(catalog, schema){
+  for(const [label, v] of [['Catalog', catalog], ['Schema', schema]]){
+    if(/[\s.\/@`]/.test(v||'')){
+      return `${label} '${v}' is not a valid name.` + (v.includes('@') ? ' It looks like an e-mail address — the browser may have autofilled it.' : '');
+    }
+  }
+  if(!!catalog !== !!schema) return 'Enter both a catalog and a schema for the validation target (or leave both blank).';
+  return '';
+}
+
 function _valCreds(){
   return {host:(G('dbHost')||{}).value?.trim()||'', token:(G('dbToken')||{}).value?.trim()||'',
           workspace_path:(G('depPath')||{}).value?.trim()||'/Shared/Migrations'};
@@ -147,6 +158,13 @@ function valRender(){
 async function validateAll(){
   if(!HELPER_RESULT || !(HELPER_RESULT.files||[]).length){ toast('Convert objects in Step 1 first.','tinfo'); return; }
   const opts = _valOpts();
+  const bad = _valTargetError(opts.catalog, opts.schema);
+  if(bad){
+    toast(bad,'terr',6000);
+    const f = /^Catalog/.test(bad) ? G('valCatalog') : G('valSchema');
+    if(f){ f.focus(); f.select && f.select(); }
+    return;
+  }
   const btn = G('btnValidate'), lbl = G('valBtnTxt');
   btn.disabled = true; lbl.textContent = 'Validating…';
   G('valResults').innerHTML = '<div class="loading-state"><div class="spin spin-lg"></div><span>Checking notebooks against source SQL…</span></div>';

@@ -264,6 +264,42 @@ class TestExecutionCheck(unittest.TestCase):
         self.assertTrue(out["executed"])
         self.assertIn("no DataFrame", out["error"])
 
+    @unittest.skipUnless(importlib.util.find_spec("pyspark"), "pyspark not installed")
+    def test_harness_finds_spark_connect_dataframes(self):
+        """Serverless DataFrames are not pyspark.sql.DataFrame instances; the harness
+        must still pick up result_df instead of reporting "no DataFrame"."""
+        exits = []
+
+        class _Nb:
+            def exit(self, value=None):
+                exits.append(value)
+                raise SystemExit
+
+        class DataFrame:  # stands in for pyspark.sql.connect.dataframe.DataFrame
+            columns = ["id"]
+            dtypes = [("id", "int")]
+
+            def agg(self, *a, **k):
+                raise RuntimeError("agg reached")
+
+        dbutils = MagicMock()
+        dbutils.notebook = _Nb()
+        h = nv.build_harness("x", "result_df = make_df()\n")
+        with self.assertRaises(SystemExit):
+            exec(compile(h, "harness", "exec"), {"spark": MagicMock(), "dbutils": dbutils,
+                                                  "__builtins__": dict(__builtins__ if isinstance(__builtins__, dict)
+                                                                       else vars(__builtins__), make_df=DataFrame)})
+        out = json.loads(exits[0])
+        self.assertNotIn("no DataFrame", out.get("error") or "")
+        self.assertIn("agg reached", out.get("error") or "")
+
+    def test_target_name_error(self):
+        self.assertEqual(nv.target_name_error("", ""), "")
+        self.assertEqual(nv.target_name_error("silver", "hr"), "")
+        self.assertIn("autofilled", nv.target_name_error("", "first.last@example.com"))
+        self.assertIn("Catalog", nv.target_name_error("my catalog", "hr"))
+        self.assertIn("both", nv.target_name_error("", "hr"))
+
     def test_ai_review_parsing(self):
         r = nv.parse_ai_review('noise {"verdict":"warn","summary":"s","issues":[{"severity":"warn","issue":"i","fix":"f"}]}')
         self.assertEqual((r["status"], r["summary"], len(r["issues"])), (nv.WARN, "s", 1))
@@ -313,6 +349,16 @@ class TestValidateRoutes(unittest.TestCase):
                        {"name": "p", "object_type": "stored_procedure", "source_sql": PROC, "code": GOOD_NB}).get_json()
         self.assertTrue(d["skipped"])
         self.assertEqual(d["needs_params"], ["DepartmentId"])
+
+    @patch("routes.auth.get_current_user", return_value=USER)
+    def test_invalid_validation_target_is_rejected(self, _u):
+        body = {"name": "p", "object_type": "view", "code": GOOD_NB, "source_sql": PROC,
+                "catalog": "", "schema": "first.last@example.com"}
+        r = self._post("/api/v1/notebooks/validate/execute", body)
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("autofilled", r.get_json()["error"])
+        r = self._post("/api/v1/notebooks/validate", {"objects": [body], "catalog": "", "schema": "first.last@example.com"})
+        self.assertEqual(r.status_code, 400)
 
     @patch("routes.validate.log_action")
     @patch("routes.validate._profile_source", return_value=({"row_count": 2, "columns": ["a"], "sums": {}}, ""))

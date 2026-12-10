@@ -65,6 +65,9 @@ def validate_notebooks():
     helper = data.get("helper_code", "") or ""
     catalog = (data.get("catalog") or "").strip()
     schema = (data.get("schema") or "").strip()
+    bad = nv.target_name_error(catalog, schema)
+    if bad:
+        return jsonify({"success": False, "error": bad}), 400
     check_catalog = bool(data.get("check_catalog")) and catalog and schema
 
     results = []
@@ -173,6 +176,9 @@ def validate_execute():
     params = d.get("params") or {}
     if not name or not code:
         return jsonify({"success": False, "error": "name and code are required"}), 400
+    bad = nv.target_name_error(catalog, schema)
+    if bad:
+        return jsonify({"success": False, "error": bad}), 400
 
     static = nv.static_validate(name, otype, _source_sql_for(name, d.get("source_sql")), code, helper)
     if not static["read_only"]:
@@ -234,14 +240,17 @@ def validate_execute_status():
         if life not in ("TERMINATED", "SKIPPED", "INTERNAL_ERROR"):
             return jsonify({"success": True, "done": False, "state": life or "PENDING"})
         out = conn.get_run_output(int(run_id))
+        if path:  # remove the throwaway harness before anything below can fail
+            try:
+                conn.delete_notebook(path)
+            except Exception:
+                logger.warning("Could not delete validation harness %s", path, exc_info=True)
         tgt = nv.parse_harness_output(out.get("notebook_result"))
         if not out.get("notebook_result") and (out.get("error") or st.get("state_message")):
             tgt = {"executed": False, "error": (out.get("error") or st.get("state_message"))[:1500]}
         cmp_ = nv.compare_profiles(d.get("source_profile"), tgt)
         if d.get("source_message"):
             cmp_["checks"].append(nv._chk("exec_src", "Source side", nv.INFO, d["source_message"]))
-        if path:
-            conn.delete_notebook(path)
         return jsonify({"success": True, "done": True, "status": cmp_["status"], "checks": cmp_["checks"],
                         "target_profile": {k: tgt.get(k) for k in ("row_count", "columns", "sums", "result_source")}})
     except Exception as e:

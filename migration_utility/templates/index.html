@@ -537,8 +537,8 @@
             <div class="val-opts">
               <div class="val-opts-hd">Validation target <span class="val-hint" title="Catalog / schema where the migrated tables live. Used to check the tables exist and as the notebook's catalog/schema widgets for the serverless run. Nothing is written there.">ⓘ</span></div>
               <div class="val-opts-grid">
-                <input id="valCatalog" class="form-inp" placeholder="catalog (e.g. silver)">
-                <input id="valSchema" class="form-inp" placeholder="schema">
+                <input id="valCatalog" name="mig-val-catalog" class="form-inp" placeholder="catalog (e.g. silver)" autocomplete="off" spellcheck="false">
+                <input id="valSchema" name="mig-val-schema" class="form-inp" placeholder="schema" autocomplete="off" spellcheck="false">
               </div>
               <div class="val-opts-chk">
                 <label title="Read-only Unity Catalog metadata lookup on the SQL warehouse"><input type="checkbox" id="valChkCatalog" checked> Check tables in UC</label>
@@ -4576,7 +4576,7 @@
   </div>
 </div>
 <script src="/static/supplementary.js?v=42"></script>
-<script src="/static/validate.js?v=2"></script>
+<script src="/static/validate.js?v=3"></script>
 <script src="/static/finops.js?v=1"></script>
 <script src="/static/preflight.js?v=1"></script>
 <script src="/static/genie-mcp.js?v=2"></script>
