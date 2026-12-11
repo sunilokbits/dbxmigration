@@ -18,7 +18,7 @@ import logging
 import threading
 import requests
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -2508,7 +2508,11 @@ def list_jobs(group_id: str = None, stage: str = None, status: str = None) -> di
             if status:
                 where.append(f"status = {_esc(status)}")
             where_sql = f" WHERE {' AND '.join(where)}" if where else ""
-            jobs = _rows_from_exec(_exec_sql(f"SELECT * FROM {_fqn(TBL_JOBS)}{where_sql} ORDER BY job_order"))
+            # A pipeline group keeps its stage order; the Job Manager list shows the
+            # most recently run / created jobs first (GREATEST skips NULLs in Spark SQL).
+            order = ("job_order" if group_id else
+                     "GREATEST(last_run_at, created_at) DESC NULLS LAST, job_order")
+            jobs = _rows_from_exec(_exec_sql(f"SELECT * FROM {_fqn(TBL_JOBS)}{where_sql} ORDER BY {order}"))
             for j in jobs:
                 j["enabled"] = str(j.get("enabled", "true")).lower() in ("true", "1", "yes")
             return {"success": True, "jobs": jobs, "total": len(jobs)}
@@ -2523,7 +2527,49 @@ def list_jobs(group_id: str = None, stage: str = None, status: str = None) -> di
         jobs = [j for j in jobs if j["stage"] == stage]
     if status:
         jobs = [j for j in jobs if j["status"] == status]
+    if not group_id:
+        jobs.sort(key=job_recency, reverse=True)
     return {"success": True, "jobs": jobs, "total": len(jobs)}
+
+
+def job_recency(job: dict) -> str:
+    """Sort key for 'latest first': the later of last run and creation (ISO text sorts)."""
+    return max(str(job.get("last_run_at") or ""), str(job.get("created_at") or ""))
+
+
+def run_activity(days: int = 14) -> dict:
+    """Runs per day and status for the Job Manager activity chart.
+
+    Reads wf_run_history in Delta so every gunicorn worker reports the same
+    numbers; falls back to this worker's in-memory runs when metadata is not
+    initialised. Returns {"days": [{"date", "success", "failed", "running", "other"}], "source"}.
+    """
+    days = max(1, min(int(days or 14), 90))
+    today = datetime.now(timezone.utc).date()
+    span = [(today - timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
+    counts = {d: {"date": d, "success": 0, "failed": 0, "running": 0, "other": 0} for d in span}
+
+    def add(day, status, n):
+        if day in counts:
+            key = status if status in ("success", "failed", "running") else "other"
+            counts[day][key] += int(n or 0)
+
+    source = "memory"
+    if _ensure_metadata_ready():
+        try:
+            rows = _rows_from_exec(_exec_sql(
+                f"SELECT CAST(to_date(started_at) AS STRING) AS d, lower(status) AS status, COUNT(*) AS n "
+                f"FROM {_fqn(TBL_RUNS)} WHERE started_at >= date_sub(current_date(), {days - 1}) "
+                f"GROUP BY 1, 2"))
+            for r in rows:
+                add(str(r.get("d") or ""), r.get("status") or "", r.get("n"))
+            source = "delta"
+        except Exception as exc:
+            logger.warning("run_activity query failed, using in-memory runs: %s", exc)
+    if source == "memory":
+        for r in JOB_RUNS.values():
+            add(str(r.get("started_at") or "")[:10], (r.get("status") or "").lower(), 1)
+    return {"success": True, "days": [counts[d] for d in span], "source": source}
 
 
 # ─────────────────────────────────────────────────────────────────────────────

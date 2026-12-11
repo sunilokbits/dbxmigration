@@ -141,7 +141,7 @@ function switchTab(id,btn){
     // Auto-sync hidden wfDbr* fields from Settings / deployconfig
     _wfSyncHiddenFields();
     if(id==='wf-dashboard'||id==='wf-pipelines') wfRefreshAll();
-    if(id==='wf-jobs') wfRefreshJobs(),wfRefreshAuditHistory();
+    if(id==='wf-jobs') jmRefreshAll();
     if(id==='wf-settings'){loadDeployConfig();loadSecretVault();}
     if(id==='wf-admin' && typeof adminRefresh==='function') adminRefresh();
     if(id==='wf-progress' && typeof mptRefresh==='function') mptRefresh();
@@ -2781,46 +2781,219 @@ async function wfRerunFailedJobs(){
   setTimeout(()=>{wfRefreshJobs();wfRefreshHistory();},2000);
 }
 
+/* ─── Job Manager: KPIs, charts, registry (latest first), history timeline ───
+   The registry fetches every job once and filters/sorts in the browser so the
+   KPI tiles and charts always describe all jobs, whatever filter is applied. */
+const JM_PAGE=30;
+const JM_STATUS={
+  created:{label:'Not run yet',color:'#94A3B8'},
+  running:{label:'Running',color:'#2563EB'},
+  success:{label:'Success',color:'#059669'},
+  failed:{label:'Failed',color:'#DC2626'},
+};
+const JM_STAGE_COLORS={extract:'#7C3AED',landing_to_bronze:'#B45309',bronze_to_silver:'#64748B',dlt_bronze_silver:'#D30E8B'};
+let _jmShown=JM_PAGE, _jmSearch='', _jmSearchTimer=null, _jmAutoTimer=null, _jmFocusJob=null;
+
+function _jmTs(v){ if(!v) return 0; const t=new Date(String(v).replace(' ','T')).getTime(); return isNaN(t)?0:t; }
+function _jmRecency(j){ return Math.max(_jmTs(j.last_run_at), _jmTs(j.created_at)); }
+function _jmAgo(v){
+  const t=_jmTs(v); if(!t) return '—';
+  const s=Math.round((Date.now()-t)/1000);
+  if(s<45) return 'just now';
+  if(s<3600) return Math.round(s/60)+' min ago';
+  if(s<86400) return Math.round(s/3600)+' h ago';
+  if(s<86400*30) return Math.round(s/86400)+' d ago';
+  return new Date(t).toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'});
+}
+function _jmAbs(v){ const t=_jmTs(v); return t?new Date(t).toLocaleString('en-US',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):''; }
+function _jmBadge(st){ return WF_STATUS_BADGES[st]||('<span class="jm-badge">'+_esc(st||'—')+'</span>'); }
+
+async function jmRefreshAll(){
+  await Promise.all([wfRefreshJobs(), wfRefreshHistory(), jmRefreshActivity(), wfRefreshAuditHistory(), wfRefreshWatermarks()]);
+}
+function jmToggleAuto(on){
+  clearInterval(_jmAutoTimer); _jmAutoTimer=null;
+  try{ localStorage.setItem('ms_jm_auto', on?'1':'0'); }catch(e){}
+  if(on) _jmAutoTimer=setInterval(()=>{
+    const pane=G('pane-wf-jobs');
+    if(pane&&pane.classList.contains('active')&&!document.hidden){ wfRefreshJobs(); wfRefreshHistory(); jmRefreshActivity(); }
+  },15000);
+}
+function jmSetSearch(v){ clearTimeout(_jmSearchTimer); _jmSearchTimer=setTimeout(()=>{ _jmSearch=(v||'').trim().toLowerCase(); jmApplyFilters(); },150); }
+function jmFilterStatus(st){
+  const sel=G('wfFilterStatus'); if(sel) sel.value=(sel.value===st?'':st);
+  jmApplyFilters();
+}
+function jmFilterStage(stage){
+  const sel=G('wfFilterStage'); if(sel) sel.value=(sel.value===stage?'':stage);
+  jmApplyFilters();
+}
+function jmShowMore(){ _jmShown+=JM_PAGE; jmRenderJobs(); }
+function jmApplyFilters(){ _jmShown=JM_PAGE; jmRenderJobs(); jmRenderKpis(); jmRenderStages(); }
+
+function _jmFiltered(){
+  const stage=(G('wfFilterStage')||{}).value||'', status=(G('wfFilterStatus')||{}).value||'';
+  const sort=(G('jmSort')||{}).value||'recent';
+  let jobs=_wfAllJobs.filter(j=>(!stage||j.stage===stage)&&(!status||j.status===status)&&
+    (!_jmSearch||String(j.job_name||'').toLowerCase().includes(_jmSearch)||String(j.full_table||'').toLowerCase().includes(_jmSearch)));
+  const by={
+    recent:(a,b)=>_jmRecency(b)-_jmRecency(a),
+    created:(a,b)=>_jmTs(b.created_at)-_jmTs(a.created_at),
+    failures:(a,b)=>(Number(b.fail_count)||0)-(Number(a.fail_count)||0)||_jmRecency(b)-_jmRecency(a),
+    name:(a,b)=>String(a.job_name||'').localeCompare(String(b.job_name||'')),
+  };
+  return jobs.slice().sort(by[sort]||by.recent);
+}
+
 async function wfRefreshJobs(){
   try{
-    const stage=G('wfFilterStage')?G('wfFilterStage').value:'';
-    const status=G('wfFilterStatus')?G('wfFilterStatus').value:'';
-    let url='/api/v1/workflow/jobs?';
-    if(stage)url+='stage='+stage+'&';
-    if(status)url+='status='+status+'&';
-    const r=await fetch(url);const d=await r.json();
-    if(!d.success)return;
-    _wfAllJobs=d.jobs||[];
-    const tb=G('wfJobTbody');
-    if(!_wfAllJobs.length){
-      tb.innerHTML='<tr><td colspan="9" style="padding:32px;text-align:center;color:var(--t4);">No jobs found</td></tr>';
-      G('wfJobToolbar').style.display='none';
+    const r=await fetch('/api/v1/workflow/jobs');const d=await r.json();
+    if(!d.success){
+      const el=G('wfJobList');
+      if(el) el.innerHTML='<div class="jm-empty jm-err">Could not load jobs: '+_esc(d.error||'unknown error')+'</div>';
       return;
     }
-    tb.innerHTML=_wfAllJobs.map(j=>{
-      const isSel=_wfSelectedJobs.has(j.job_id);
-      const lastRun=j.last_run_at?new Date(j.last_run_at).toLocaleString('en-US',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'—';
-      return `<tr style="border-bottom:1px solid var(--border);transition:background .15s;${isSel?'background:var(--surface-2);':''}" onmouseover="this.style.background='var(--surface-2)'" onmouseout="if(!${isSel})this.style.background=''">
-      <td style="padding:8px 6px;text-align:center;"><input type="checkbox" class="wfJobChk" data-jid="${j.job_id}" ${isSel?'checked':''} onchange="wfToggleJobSelect('${j.job_id}',this.checked)"></td>
-      <td style="padding:8px 10px;font-weight:600;font-family:var(--font-mono);font-size:11px;">${j.job_name}</td>
-      <td style="padding:8px 10px;">${WF_STAGE_LABELS[j.stage]||j.stage}</td>
-      <td style="padding:8px 10px;font-size:11px;">${j.full_table}</td>
-      <td style="padding:8px 10px;"><span style="font-size:10px;font-weight:600;text-transform:uppercase;color:${j.load_type==='incremental'?'var(--amber)':'var(--blue)'};">${j.load_type}</span></td>
-      <td style="padding:8px 10px;text-align:center;">${WF_STATUS_BADGES[j.status]||j.status}</td>
-      <td style="padding:8px 10px;text-align:center;font-size:10px;color:var(--t3);">${lastRun}</td>
-      <td style="padding:8px 10px;text-align:center;font-size:11px;">${j.run_count}${j.fail_count?' <span style="color:var(--red);">('+j.fail_count+' fail)</span>':''}</td>
-      <td style="padding:8px 10px;text-align:center;white-space:nowrap;">
-        <button class="btn btn-primary btn-xs" onclick="wfRunSingleJob('${j.job_id}')" title="Run" style="padding:3px 8px;">▶</button>
-        ${j.status==='failed'?'<button class="btn btn-xs" onclick="wfRunSingleJob(\''+j.job_id+'\')" title="Rerun failed" style="padding:3px 8px;background:#fee2e2;color:#dc2626;border:1px solid #fca5a5;">↺</button>':''}
-        <button class="btn btn-ghost btn-xs" onclick="wfViewJobLogs('${j.job_id}')" title="Logs" style="padding:3px 8px;">📋</button>
-        <button class="btn btn-ghost btn-xs" onclick="wfDeleteJob('${j.job_id}')" title="Delete" style="padding:3px 8px;color:var(--red);">✕</button>
-      </td>
-    </tr>`;
-    }).join('');
-    _wfUpdateJobToolbar();
-    // Auto-poll while any jobs are running
+    _wfAllJobs=d.jobs||[];
+    // Forget selections for jobs that no longer exist.
+    const ids=new Set(_wfAllJobs.map(j=>j.job_id));
+    [..._wfSelectedJobs].forEach(id=>{ if(!ids.has(id)) _wfSelectedJobs.delete(id); });
+    jmRenderJobs(); jmRenderKpis(); jmRenderDonut(); jmRenderStages();
+    const up=G('jmUpdated'); if(up) up.textContent='Updated '+new Date().toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+    const dot=G('jmLiveDot'); if(dot) dot.classList.toggle('on', _wfAllJobs.some(j=>j.status==='running'));
     _wfScheduleAutoRefresh();
   }catch(e){console.error('wfRefreshJobs',e);}
+}
+
+function jmRenderKpis(){
+  const el=G('jmKpis'); if(!el) return;
+  const c={created:0,running:0,success:0,failed:0};
+  let runs=0, fails=0;
+  _wfAllJobs.forEach(j=>{ if(c[j.status]!=null) c[j.status]++; runs+=Number(j.run_count)||0; fails+=Number(j.fail_count)||0; });
+  const rate=runs?Math.round(100*(runs-fails)/runs):null;
+  const cur=(G('wfFilterStatus')||{}).value||'';
+  const tile=(key,label,val,sub,cls)=>`<div class="jm-kpi ${cls}${cur===key&&key?' on':''}" ${key?`onclick="jmFilterStatus('${key}')" title="Show ${label.toLowerCase()} jobs"`:''}>
+      <div class="jm-kpi-l">${label}</div><div class="jm-kpi-v">${val}</div><div class="jm-kpi-s">${sub}</div></div>`;
+  el.innerHTML=
+    tile('', 'Total jobs', _wfAllJobs.length, new Set(_wfAllJobs.map(j=>j.full_table)).size+' tables', 'jm-k-total')+
+    tile('running','Running', c.running, c.running?'live now':'idle', 'jm-k-run'+(c.running?' jm-pulse':''))+
+    tile('success','Succeeded', c.success, 'last run succeeded', 'jm-k-ok')+
+    tile('failed','Failed', c.failed, c.failed?'needs attention':'none failing', 'jm-k-fail')+
+    tile('created','Not run yet', c.created, 'created, never run', 'jm-k-new')+
+    tile('', 'Run success rate', rate==null?'—':rate+'%', runs?(runs.toLocaleString()+' runs · '+fails+' failed'):'no runs yet', 'jm-k-rate');
+}
+
+function jmRenderDonut(){
+  const el=G('jmDonut'); if(!el) return;
+  const total=_wfAllJobs.length;
+  if(!total){ el.innerHTML='<div class="jm-empty">No jobs yet</div>'; return; }
+  const keys=['success','failed','running','created'];
+  let acc=0; const stops=[];
+  keys.forEach(k=>{ const n=_wfAllJobs.filter(j=>j.status===k).length; if(!n) return;
+    const a=acc/total*360, b=(acc+n)/total*360; stops.push(`${JM_STATUS[k].color} ${a}deg ${b}deg`); acc+=n; });
+  if(acc<total) stops.push(`#E2E8F0 ${acc/total*360}deg 360deg`);
+  const ok=_wfAllJobs.filter(j=>j.status==='success').length;
+  el.innerHTML=`<div class="jm-donut" style="background:conic-gradient(${stops.join(',')})"><div class="jm-donut-hole"><b>${Math.round(100*ok/total)}%</b><span>succeeded</span></div></div>
+    <div class="jm-legend">${keys.map(k=>{const n=_wfAllJobs.filter(j=>j.status===k).length;
+      return `<div class="jm-leg" onclick="jmFilterStatus('${k}')" title="Filter: ${JM_STATUS[k].label}"><i style="background:${JM_STATUS[k].color}"></i>${JM_STATUS[k].label}<b>${n}</b></div>`;}).join('')}</div>`;
+}
+
+function jmRenderStages(){
+  const el=G('jmStages'); if(!el) return;
+  if(!_wfAllJobs.length){ el.innerHTML='<div class="jm-empty">No jobs yet</div>'; return; }
+  const cur=(G('wfFilterStage')||{}).value||'';
+  const stages={};
+  _wfAllJobs.forEach(j=>{ const s=j.stage||'other'; (stages[s]=stages[s]||{n:0,failed:0}).n++; if(j.status==='failed') stages[s].failed++; });
+  const max=Math.max(...Object.values(stages).map(x=>x.n));
+  el.innerHTML=Object.entries(stages).sort((a,b)=>b[1].n-a[1].n).map(([s,x])=>`
+    <div class="jm-stage-row${cur===s?' on':''}" onclick="jmFilterStage('${_esc(s)}')" title="Filter: ${_esc(WF_STAGE_LABELS[s]||s)}">
+      <span class="jm-stage-l">${_esc(WF_STAGE_LABELS[s]||s)}</span>
+      <span class="jm-stage-bar"><span style="width:${(100*x.n/max).toFixed(1)}%;background:${JM_STAGE_COLORS[s]||'#94A3B8'}"></span></span>
+      <span class="jm-stage-n">${x.n}${x.failed?`<em>${x.failed} failed</em>`:''}</span>
+    </div>`).join('');
+}
+
+async function jmRefreshActivity(){
+  const el=G('jmActivity'); if(!el) return;
+  try{
+    const r=await fetch('/api/v1/workflow/runs/activity?days=14');const d=await r.json();
+    if(!d.success) return;
+    const days=d.days||[];
+    const src=G('jmActSrc'); if(src) src.textContent=d.source==='delta'?'from run history':'this app instance only';
+    const tot=days.reduce((a,x)=>a+x.success+x.failed+x.running+x.other,0);
+    if(!tot){ el.innerHTML='<div class="jm-empty">No runs in the last 14 days</div>'; return; }
+    const max=Math.max(...days.map(x=>x.success+x.failed+x.running+x.other),1);
+    const okAll=days.reduce((a,x)=>a+x.success,0), failAll=days.reduce((a,x)=>a+x.failed,0);
+    el.innerHTML=`<div class="jm-act">${days.map(x=>{
+        const n=x.success+x.failed+x.running+x.other, h=v=>(100*v/max).toFixed(1)+'%';
+        const lbl=new Date(x.date+'T00:00:00').toLocaleDateString('en-US',{month:'short',day:'numeric'});
+        return `<div class="jm-act-col" title="${lbl}: ${n} run${n!==1?'s':''} · ${x.success} ok · ${x.failed} failed${x.running?' · '+x.running+' running':''}">
+          <div class="jm-act-stack">${x.failed?`<span class="f" style="height:${h(x.failed)}"></span>`:''}${x.running+x.other?`<span class="r" style="height:${h(x.running+x.other)}"></span>`:''}${x.success?`<span class="s" style="height:${h(x.success)}"></span>`:''}</div>
+          <div class="jm-act-d">${lbl.split(' ')[1]}</div></div>`;}).join('')}</div>
+      <div class="jm-act-foot"><span><i class="s"></i>${okAll} succeeded</span><span><i class="f"></i>${failAll} failed</span><span style="margin-left:auto;">${tot} runs</span></div>`;
+  }catch(e){console.error('jmRefreshActivity',e);}
+}
+
+function jmRenderJobs(){
+  const el=G('wfJobList'); if(!el) return;
+  const jobs=_jmFiltered();
+  const cnt=G('jmJobCount'); if(cnt) cnt.textContent=jobs.length===_wfAllJobs.length?(jobs.length+' jobs'):(jobs.length+' of '+_wfAllJobs.length+' jobs');
+  const more=G('jmMore');
+  if(!_wfAllJobs.length){
+    el.innerHTML='<div class="jm-empty jm-big"><div style="font-size:28px;">🗂️</div><b>No jobs created yet</b><span>Create pipelines in Pipeline Studio — their jobs show up here, latest first.</span></div>';
+    if(more) more.innerHTML=''; _wfUpdateJobToolbar(); return;
+  }
+  if(!jobs.length){
+    el.innerHTML='<div class="jm-empty jm-big"><b>No jobs match these filters</b><span><a href="#" onclick="jmClearFilters();return false;">Clear filters</a></span></div>';
+    if(more) more.innerHTML=''; _wfUpdateJobToolbar(); return;
+  }
+  const dayAgo=Date.now()-86400000;
+  el.innerHTML=jobs.slice(0,_jmShown).map(j=>{
+    const isSel=_wfSelectedJobs.has(j.job_id);
+    const runs=Number(j.run_count)||0, fails=Number(j.fail_count)||0;
+    const rate=runs?Math.round(100*(runs-fails)/runs):null;
+    const isNew=_jmTs(j.created_at)>dayAgo;
+    const lt=String(j.load_type||'').toLowerCase();
+    const jid=_esc(j.job_id);
+    return `<div class="jm-row jm-s-${_esc(j.status||'created')}${isSel?' sel':''}${_jmFocusJob===j.job_id?' focus':''}" data-jid="${jid}" onclick="jmRowClick(event,'${jid}')">
+      <span><input type="checkbox" class="wfJobChk" data-jid="${jid}" ${isSel?'checked':''} onclick="event.stopPropagation()" onchange="wfToggleJobSelect('${jid}',this.checked)"></span>
+      <div class="jm-main">
+        <div class="jm-name" title="${_esc(j.job_name)}">${_esc(j.job_name)}${isNew?'<span class="jm-new">NEW</span>':''}</div>
+        <div class="jm-meta">
+          <span class="jm-stage" style="--c:${JM_STAGE_COLORS[j.stage]||'#94A3B8'}">${_esc(WF_STAGE_LABELS[j.stage]||j.stage||'—')}</span>
+          <span class="jm-load jm-load-${lt==='incremental'?'inc':'full'}">${_esc(lt||'full')}</span>
+          <span class="jm-tbl" title="${_esc(j.full_table)}">${_esc(j.full_table||'')}</span>
+        </div>
+      </div>
+      <div class="jm-last" title="${_esc(_jmAbs(j.last_run_at)||'Never run')}"><b>${j.last_run_at?_jmAgo(j.last_run_at):'Never'}</b><span>${j.last_run_at?_esc(_jmAbs(j.last_run_at)):'created '+_jmAgo(j.created_at)}</span></div>
+      <div class="jm-runs"><b>${runs}</b>${fails?`<em>${fails} failed</em>`:''}${rate!=null?`<span class="jm-rate" title="${rate}% of runs succeeded"><span style="width:${rate}%"></span></span>`:''}</div>
+      <div class="jm-st">${_jmBadge(j.status)}</div>
+      <div class="jm-acts" onclick="event.stopPropagation()">
+        <button class="jm-ic jm-ic-run" onclick="wfRunSingleJob('${jid}')" title="Run on Databricks">▶</button>
+        ${j.status==='failed'?`<button class="jm-ic jm-ic-rerun" onclick="wfRunSingleJob('${jid}')" title="Rerun failed job">↺</button>`:''}
+        <button class="jm-ic" onclick="jmShowLogs('${jid}')" title="Show run logs">☰</button>
+        <button class="jm-ic jm-ic-del" onclick="wfDeleteJob('${jid}')" title="Delete job">✕</button>
+      </div>
+    </div>`;
+  }).join('');
+  if(more) more.innerHTML=jobs.length>_jmShown?`<button class="btn btn-ghost btn-xs" onclick="jmShowMore()">Show ${Math.min(JM_PAGE,jobs.length-_jmShown)} more · ${jobs.length-_jmShown} hidden</button>`:'';
+  _wfUpdateJobToolbar();
+}
+
+function jmClearFilters(){
+  ['wfFilterStage','wfFilterStatus'].forEach(id=>{ const e=G(id); if(e) e.value=''; });
+  const s=G('jmSearch'); if(s) s.value=''; _jmSearch='';
+  jmApplyFilters();
+}
+function jmRowClick(ev, jobId){
+  if(ev.target.closest('button,input,a')) return;
+  jmShowLogs(jobId);
+}
+function jmShowLogs(jobId){
+  _jmFocusJob=jobId;
+  document.querySelectorAll('#wfJobList .jm-row').forEach(r=>r.classList.toggle('focus', r.dataset.jid===jobId));
+  wfViewJobLogs(jobId);
+  const card=document.querySelector('#pane-wf-jobs .jm-logs-card');
+  if(card&&window.innerWidth<1100) card.scrollIntoView({behavior:'smooth',block:'start'});
 }
 
 let _wfAutoRefreshTimer=null;
@@ -2828,11 +3001,11 @@ function _wfScheduleAutoRefresh(){
   clearTimeout(_wfAutoRefreshTimer);
   const hasRunning=_wfAllJobs.some(j=>j.status==='running');
   if(hasRunning){
-    _wfAutoRefreshTimer=setTimeout(()=>{wfRefreshJobs();wfRefreshHistory();},10000);
+    _wfAutoRefreshTimer=setTimeout(()=>{wfRefreshJobs();wfRefreshHistory();jmRefreshActivity();},10000);
   }
 }
 
-/* ─── Execution History ─── */
+/* ─── Execution History (timeline, latest first) ─── */
 async function wfRefreshHistory(){
   try{
     const status=G('wfHistFilterStatus')?G('wfHistFilterStatus').value:'';
@@ -2840,34 +3013,40 @@ async function wfRefreshHistory(){
     if(status)url+='&status='+status;
     const r=await fetch(url);const d=await r.json();
     if(!d.success)return;
-    const tb=G('wfHistoryTbody');
-    const runs=d.runs||[];
+    const el=G('wfHistoryList'); if(!el) return;
+    const runs=(d.runs||[]).slice().sort((a,b)=>_jmTs(b.started_at)-_jmTs(a.started_at));
     if(!runs.length){
-      tb.innerHTML='<tr><td colspan="9" style="padding:24px;text-align:center;color:var(--t4);">No execution history yet</td></tr>';
+      el.innerHTML='<div class="jm-empty">No execution history yet — run a job to see results here</div>';
       return;
     }
-    tb.innerHTML=runs.map(run=>{
-      const dur=run.duration_sec!=null?run.duration_sec+'s':'—';
-      const rows=run.rows_processed!=null&&run.rows_processed>0?Number(run.rows_processed).toLocaleString():'—';
-      const started=run.started_at?new Date(run.started_at).toLocaleString('en-US',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—';
-      const runIdShort=(run.run_id||'').substring(0,8)+'…';
-      return `<tr style="border-bottom:1px solid var(--border);transition:background .15s;" onmouseover="this.style.background='var(--surface-2)'" onmouseout="this.style.background=''">
-        <td style="padding:6px 10px;font-family:var(--font-mono);font-size:10px;color:var(--t3);" title="${run.run_id}">${runIdShort}</td>
-        <td style="padding:6px 10px;font-weight:600;font-size:11px;">${run.job_name||'—'}</td>
-        <td style="padding:6px 10px;font-size:11px;">${WF_STAGE_LABELS[run.stage]||run.stage||'—'}</td>
-        <td style="padding:6px 10px;font-size:11px;">${run.full_table||'—'}</td>
-        <td style="padding:6px 10px;text-align:center;">${WF_STATUS_BADGES[run.status]||run.status}</td>
-        <td style="padding:6px 10px;text-align:center;font-size:11px;">${dur}</td>
-        <td style="padding:6px 10px;text-align:center;font-size:11px;">${rows}</td>
-        <td style="padding:6px 10px;font-size:10px;color:var(--t3);">${started}</td>
-        <td style="padding:6px 10px;text-align:center;white-space:nowrap;">
-          <button class="btn btn-ghost btn-xs" onclick="wfViewRunLog('${run.run_id}')" title="View logs" style="padding:3px 8px;">📋</button>
-          ${run.status==='failed'?'<button class="btn btn-xs" onclick="wfRerunFromHistory(\''+run.job_id+'\')" title="Rerun" style="padding:3px 8px;background:#fee2e2;color:#dc2626;border:1px solid #fca5a5;">↺ Rerun</button>':''}
-        </td>
-      </tr>`;
+    el.innerHTML=runs.map(run=>{
+      const dur=run.duration_sec!=null?_jmDur(run.duration_sec):'—';
+      const rows=run.rows_processed!=null&&run.rows_processed>0?Number(run.rows_processed).toLocaleString()+' rows':'';
+      const st=String(run.status||'').toLowerCase();
+      return `<div class="jm-tl jm-tl-${_esc(st)}" onclick="wfViewRunLog('${_esc(run.run_id)}')" title="Show the log for run ${_esc(run.run_id)}">
+        <span class="jm-tl-dot"></span>
+        <div class="jm-tl-main">
+          <div class="jm-tl-name">${_esc(run.job_name||'—')}</div>
+          <div class="jm-meta"><span class="jm-stage" style="--c:${JM_STAGE_COLORS[run.stage]||'#94A3B8'}">${_esc(WF_STAGE_LABELS[run.stage]||run.stage||'—')}</span><span class="jm-tbl">${_esc(run.full_table||'')}</span></div>
+        </div>
+        <div class="jm-tl-stats"><b>${dur}</b><span>${rows}</span></div>
+        <div class="jm-last"><b>${_jmAgo(run.started_at)}</b><span>${_esc(_jmAbs(run.started_at))}</span></div>
+        <div class="jm-st">${_jmBadge(st)}</div>
+        <div class="jm-acts" onclick="event.stopPropagation()">
+          ${st==='failed'?`<button class="jm-ic jm-ic-rerun" onclick="wfRerunFromHistory('${_esc(run.job_id)}')" title="Rerun">↺</button>`:''}
+        </div>
+      </div>`;
     }).join('');
   }catch(e){console.error('wfRefreshHistory',e);}
 }
+function _jmDur(sec){
+  sec=Number(sec)||0;
+  if(sec<60) return sec.toFixed(sec<10?1:0).replace(/\.0$/,'')+'s';
+  if(sec<3600) return Math.floor(sec/60)+'m '+Math.round(sec%60)+'s';
+  return Math.floor(sec/3600)+'h '+Math.round((sec%3600)/60)+'m';
+}
+
+(function(){ try{ if(localStorage.getItem('ms_jm_auto')==='1'){ const c=G('jmAutoRefresh'); if(c){ c.checked=true; jmToggleAuto(true); } } }catch(e){} })();
 
 async function wfRefreshAuditHistory(){
   try{
@@ -3190,8 +3369,9 @@ async function wfViewJobLogs(jobId){
       html+='</div>';
     });
     logEl.innerHTML=html;
-    // Auto-scroll sub-tab to jobs and switch
-    switchAiSubTab('jobs',G('aiSubJobs'));
+    // Coming from another page: open Job Manager (it is already showing when clicked there).
+    const jp=G('pane-wf-jobs');
+    if(!(jp&&jp.classList.contains('active'))) switchAiSubTab('jobs',G('aiSubJobs'));
   }catch(e){console.error('wfViewJobLogs',e);}
 }
 

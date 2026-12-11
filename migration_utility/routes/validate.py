@@ -5,6 +5,7 @@ Endpoints (all JSON, all login-protected):
   POST /api/v1/notebooks/validate/execute       run source (rolled back) + submit serverless harness run
   POST /api/v1/notebooks/validate/execute/status  poll the harness run, compare with source
   POST /api/v1/notebooks/validate/ai-review     LLM review of logic differences
+  POST /api/v1/notebooks/validate/export        results the page holds -> .xlsx download
 
 The app runs gunicorn with several workers, so nothing is cached server-side
 between calls: the client sends the source profile back when it polls.
@@ -12,7 +13,7 @@ between calls: the client sends the source profile back when it polls.
 import re
 import time
 
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, Response, request, jsonify
 
 from .auth import login_required
 from log_config import get_logger
@@ -288,3 +289,31 @@ def validate_ai_review():
     except Exception as e:
         logger.warning("AI review failed for %s: %s", name, str(e)[:300])
         return jsonify({"success": False, "error": str(e)[:400]})
+
+
+@validate_bp.route("/notebooks/validate/export", methods=["POST"])
+@login_required
+def validate_export():
+    """Excel workbook of the validation results the Deploy page is showing."""
+    d = request.get_json(force=True, silent=True) or {}
+    results = d.get("results")
+    if not isinstance(results, list) or not results:
+        return jsonify({"success": False, "error": "Nothing to export — click Validate first."}), 400
+    import validation_export
+    try:
+        data = validation_export.build_workbook(results, {
+            "validated_at": str(d.get("validated_at") or "")[:40],
+            "catalog": str(d.get("catalog") or "")[:200],
+            "schema": str(d.get("schema") or "")[:200],
+            "stale": bool(d.get("stale")),
+        })
+    except Exception as e:
+        logger.exception("Validation export failed")
+        return jsonify({"success": False, "error": f"Could not build the workbook: {str(e)[:300]}"}), 500
+    try:
+        log_action("validation_exported", "notebook", f"{len(results)} notebooks", {})
+    except Exception:
+        pass
+    fname = "notebook_validation_" + time.strftime("%Y%m%d_%H%M") + ".xlsx"
+    return Response(data, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{fname}"', "Cache-Control": "no-store"})
