@@ -1257,6 +1257,11 @@ def fm_chat():
             response_text = str(raw_content)
         usage = resp.get("usage", {})
         prompt_tokens = usage.get("prompt_tokens", 0)
+        try:
+            import ai_usage
+            ai_usage.record("genie_chat", endpoint_name, usage)
+        except Exception:
+            pass
         result = {"text": response_text, "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": usage.get("completion_tokens", 0), "total_tokens": usage.get("total_tokens", 0)}, "model": resp.get("model", endpoint_name), "endpoint": endpoint_name}
         if optimize_tokens:
             standard = max(standard_tokens_estimate or 0, prompt_tokens)

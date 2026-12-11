@@ -1,37 +1,93 @@
 /* FinOps — migration workload costs (pane-wf-finops, dashboard card, Genie routing).
-   Backend: GET /api/v1/finops/summary, POST /api/v1/finops/ask (routes/finops.py). */
+   Backend: GET /api/v1/finops/summary, POST /api/v1/finops/estimate, POST /api/v1/finops/ask (routes/finops.py).
+
+   The period control (presets or a custom from/to range) is the single source of
+   truth: every load, Refresh and Genie question reads it at the moment it runs.
+   Responses that arrive after a newer request was started are dropped. */
 (function(){
-  var KEY='ms_finops_opts';
-  var DEFAULTS={dbu_price:0.45,dbus_per_hour:4};
+  var KEY='ms_finops_opts',RKEY='ms_finops_range',EKEY='ms_finops_est';
+  var DEFAULTS={dbu_price:0.45,dbus_per_hour:4,ai_in_price:3,ai_out_price:15};
   var charts={trend:null,cats:null};
-  var last=null,loading=false;
+  var last=null,seq=0,freshToken=0,estSeq=0,estTimer=null,lastEst=null;
 
   function $(id){return document.getElementById(id);}
   function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
   function opts(){try{return Object.assign({},DEFAULTS,JSON.parse(localStorage.getItem(KEY)||'{}'));}catch(e){return Object.assign({},DEFAULTS);}}
   function money(v){if(v==null)return '—';var n=Number(v)||0;return '$'+n.toLocaleString(undefined,{minimumFractionDigits:n<100?2:0,maximumFractionDigits:n<100?2:0});}
   function num(v,d){if(v==null)return '—';return (Number(v)||0).toLocaleString(undefined,{maximumFractionDigits:d==null?1:d});}
-  function days(){var s=$('foDays');return s?Number(s.value):0;}
+  function hrs(h){h=Number(h)||0;return h<1?Math.round(h*60)+' min':num(h,h<10?1:0)+' h';}
+  function iso(d){return d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2);}
+  function tag(kind){var t={actual:['Actual','act'],measured:['Measured','meas'],estimate:['Estimate','est'],assumed:['Assumed','est']}[kind]||[kind,'est'];
+    return '<span class="fo-tag fo-tag-'+t[1]+'">'+t[0]+'</span>';}
+
+  /* ── period ───────────────────────────────────────────────────────────── */
+  /* {days} for presets, {start,end} for a custom range; null if the custom range is incomplete/invalid. */
+  function period(){
+    var s=$('foDays');
+    if(!s)return {days:0};
+    if(s.value!=='custom')return {days:Number(s.value)||0};
+    var f=($('foFrom')||{}).value,t=($('foTo')||{}).value;
+    if(!f||!t)return null;
+    return f<=t?{start:f,end:t}:{start:t,end:f};
+  }
+  function periodLabel(p){
+    if(!p)return 'an incomplete custom range';
+    if(p.start)return p.start+' to '+p.end;
+    return p.days?'the last '+p.days+' days':'all time (migration to date)';
+  }
+  function saveRange(){
+    try{localStorage.setItem(RKEY,JSON.stringify({v:$('foDays').value,f:$('foFrom').value,t:$('foTo').value}));}catch(e){}
+  }
+  function restoreRange(){
+    var r;try{r=JSON.parse(localStorage.getItem(RKEY)||'null');}catch(e){r=null;}
+    if(!r||!$('foDays'))return;
+    if([].some.call($('foDays').options,function(o){return o.value===r.v;}))$('foDays').value=r.v;
+    if(r.f)$('foFrom').value=r.f;
+    if(r.t)$('foTo').value=r.t;
+    showCustom();
+  }
+  function showCustom(){
+    var c=$('foCustom');if(!c)return;
+    var on=$('foDays').value==='custom';
+    c.style.display=on?'inline-flex':'none';
+    if(on&&!$('foFrom').value&&!$('foTo').value){
+      var t=new Date(),f=new Date();f.setDate(t.getDate()-29);
+      $('foFrom').value=iso(f);$('foTo').value=iso(t);
+    }
+  }
+  window.foRangeChanged=function(){showCustom();saveRange();window.foLoad();};
+  window.foCustomChanged=function(){saveRange();if(period())window.foLoad();};
 
   /* Same intent as finops.COST_RX (server re-checks). */
   var COST_RX=/\b(cost|costs|costing|spend|spent|spending|price|pricing|priced|bill|billed|billing|invoice|dbus?|budget|finops|expensive|cheap(?:er|est)?|savings?|chargeback|showback|burn rate)\b|\$\s?\d/i;
   window.foIsCostQuestion=function(t){return COST_RX.test(t||'');};
-  window.foAskParams=function(){var o=opts();return {days:last?last.period_days:days(),dbu_price:o.dbu_price,dbus_per_hour:o.dbus_per_hour};};
+  /* Read at send time by the Genie panel: always the range currently selected on the page. */
+  window.foAskParams=function(){
+    var o=opts(),p=period()||{start:'incomplete',end:'incomplete'};   // server answers 'invalid range' instead of guessing
+    return Object.assign({},p,{fresh:freshToken,dbu_price:o.dbu_price,dbus_per_hour:o.dbus_per_hour,ai_in_price:o.ai_in_price,ai_out_price:o.ai_out_price});
+  };
 
-  function query(extra){
-    var o=opts(),p=new URLSearchParams(Object.assign({days:days(),dbu_price:o.dbu_price,dbus_per_hour:o.dbus_per_hour},extra||{}));
-    return fetch('/api/v1/finops/summary?'+p.toString()).then(function(r){return r.json();});
+  function query(p,extra){
+    var o=opts(),q=new URLSearchParams(Object.assign({},p,{dbu_price:o.dbu_price,dbus_per_hour:o.dbus_per_hour,
+      ai_in_price:o.ai_in_price,ai_out_price:o.ai_out_price},freshToken?{fresh:freshToken}:{},extra||{}));
+    return fetch('/api/v1/finops/summary?'+q.toString(),{cache:'no-store'}).then(function(r){return r.json();});
   }
 
   window.foLoad=function(refresh){
-    if(loading)return;loading=true;
-    var o=opts();if($('foDbuPrice'))$('foDbuPrice').value=o.dbu_price;if($('foDbusHour'))$('foDbusHour').value=o.dbus_per_hour;
-    banner('info','Loading migration cost data…');
-    query(refresh?{refresh:1}:null).then(function(d){
-      loading=false;
+    var o=opts();
+    if($('foDbuPrice')){$('foDbuPrice').value=o.dbu_price;$('foDbusHour').value=o.dbus_per_hour;$('foAiIn').value=o.ai_in_price;$('foAiOut').value=o.ai_out_price;}
+    var p=period();
+    if(!p){banner('err','Pick both a start and an end date for the custom range.');return;}
+    var my=++seq;
+    if(!refresh)window.foEstimate(true);
+    banner('info','Loading migration cost data for '+esc(periodLabel(p))+'…');
+    query(p,refresh?{refresh:1}:null).then(function(d){
+      if(my!==seq)return;                     // a newer period/refresh was requested meanwhile
       if(!d.success){banner('err',esc(d.error||'Could not load cost data.'));return;}
+      if(refresh&&d.cached_at)freshToken=d.cached_at;
       last=d;render(d);
-    }).catch(function(e){loading=false;banner('err','Could not load cost data: '+esc(e.message||e));});
+      if(refresh)window.foEstimate(true);
+    }).catch(function(e){if(my===seq)banner('err','Could not load cost data: '+esc(e.message||e));});
   };
 
   function banner(kind,html){
@@ -40,24 +96,31 @@
   }
 
   function render(d){
-    var t=d.totals||{},a=d.assumptions,est=d.mode==='estimate';
+    var t=d.totals||{},a=d.assumptions,est=d.mode==='estimate',lbl=d.period_label||'';
     if(est){
-      banner('warn','<b>Estimated cost.</b> Computed from '+num(t.compute_hours,2)+' run hours in <code>'+esc(d.source)+'</code> × '+a.dbus_per_hour+' DBU/hour × $'+a.dbu_price+'/DBU. '
+      banner('warn','<b>Estimated cost</b> for <b>'+esc(lbl)+'</b>. Computed from '+num(t.compute_hours,2)+' run hours in <code>'+esc(d.source)+'</code> × '+a.dbus_per_hour+' DBU/hour × $'+a.dbu_price+'/DBU. '
         +'System billing tables are not readable by this identity, so actual cost is unavailable. See <a href="#" onclick="document.getElementById(\'foGrant\').open=true;document.getElementById(\'foAssumptions\').scrollIntoView({behavior:\'smooth\'});return false;">how to enable actual cost</a>.');
     }else{
-      banner('ok','<b>Actual cost</b> at list price from <code>system.billing.usage</code>, covering only Migration Studio jobs, tagged workloads and SDP pipelines.');
+      banner('ok','<b>Actual cost</b> for <b>'+esc(lbl)+'</b> at list price from <code>system.billing.usage</code>, covering only Migration Studio jobs, tagged workloads and SDP pipelines.');
     }
+    $('foKpiCostTag').textContent=est?'est.':'actual';
     $('foKpiCost').textContent=money(t.cost);
-    $('foKpiCostSub').textContent=(est?'estimate · ':'list price · ')+(d.period_days?('last '+d.period_days+' days'):'migration to date');
+    $('foKpiCostSub').textContent=(est?'estimate · ':'list price · ')+lbl;
     $('foKpiDbus').textContent=num(t.dbus,1);
-    $('foKpiDbusSub').textContent=t.runs!=null?(num(t.runs,0)+' runs · '+num(t.compute_hours,1)+' h'):'';
+    $('foKpiDbusSub').textContent=(t.runs!=null?(num(t.runs,0)+' runs · '+num(t.compute_hours,1)+' h'):'')+(est?' · est.':'');
     $('foKpiTables').textContent=num(t.tables,0);
-    $('foKpiTablesSub').textContent=money(t.cost_per_table)+' per table';
+    $('foKpiTablesSub').textContent=money(t.cost_per_table)+' per table'+(est?' (est.)':'');
     $('foKpiFailed').textContent=t.failed_cost!=null?money(t.failed_cost):'n/a';
     $('foKpiFailedSub').textContent=t.failed_runs!=null?(num(t.failed_runs,0)+' failed runs · '+num(t.failed_pct,1)+'% of compute'):'needs run history';
     var f=d.forecast||{};
     $('foKpiForecast').textContent=money(f.next_30d);
-    $('foKpiForecastSub').textContent='run rate '+money(f.daily_run_rate)+'/day';
+    $('foKpiForecastSub').textContent='pace of this period: '+money(f.daily_run_rate)+'/day over '+num(f.basis_days,0)+' d'
+      +(f.last_7d===0&&f.last_active?' · last run '+f.last_active:'');
+    var ai=d.ai||{};
+    $('foKpiAiTag').textContent=ai.measured?'tokens measured':'no usage';
+    $('foKpiAi').textContent=money(ai.cost||0);
+    $('foKpiAiSub').textContent=ai.measured?(num(ai.calls,0)+' calls · '+num((ai.prompt_tokens||0)+(ai.completion_tokens||0),0)+' tokens · price assumed'):'no metered model calls in this period';
+    $('foTrendSub').textContent=lbl+(est?' · estimate':' · actual');
     // tables
     var rows=(d.by_table||[]).map(function(x){
       var share=t.cost?Math.round(100*x.cost/t.cost):0;
@@ -65,12 +128,23 @@
         +(x.runs!=null?'<td>'+num(x.runs,0)+(x.failed_runs?' <span class="fo-bad">('+x.failed_runs+' failed)</span>':'')+'</td><td>'+num(x.hours,2)+'</td>':'<td colspan="2">'+num(x.dbus,2)+' DBU</td>')
         +'<td><b>'+money(x.cost)+'</b></td><td><div class="fo-bar"><span style="width:'+share+'%"></span></div><span class="fo-pct">'+share+'%</span></td></tr>';
     }).join('');
-    $('foTables').innerHTML=rows?'<table class="fo-table"><thead><tr><th>Table</th><th>'+(est?'Runs':'')+'</th><th>'+(est?'Hours':'')+'</th><th>Cost</th><th>Share</th></tr></thead><tbody>'+rows+'</tbody></table>':'<div class="fo-empty">No migration workloads in this period.</div>';
+    $('foTables').innerHTML=rows?'<table class="fo-table"><thead><tr><th>Table</th><th>'+(est?'Runs':'')+'</th><th>'+(est?'Hours':'')+'</th><th>Cost '+(est?'(est.)':'(actual)')+'</th><th>Share</th></tr></thead><tbody>'+rows+'</tbody></table>':'<div class="fo-empty">No migration workloads in this period.</div>';
     $('foRecs').innerHTML=(d.recommendations||[]).map(function(r){return '<li>'+esc(r)+'</li>';}).join('');
+    renderAi(ai,lbl);
     var g=$('foGrant');if(g){g.style.display=est?'':'none';$('foGrantSql').textContent=(d.billing_access||{}).grant_sql||'';}
-    $('foAssumptions').style.opacity=est?'1':'.6';
     charts_(d);
     mini(d);
+  }
+
+  function renderAi(ai,lbl){
+    $('foAiSub').innerHTML=lbl?esc(lbl)+' · '+(ai.measured?tag('measured')+' tokens × '+tag('assumed')+' price ($'+ai.prices.in+' / $'+ai.prices.out+' per 1M in / out)':''):'';
+    var rows=(ai.by_feature||[]).map(function(x){
+      return '<tr><td class="fo-name">'+esc(x.name)+'</td><td>'+num(x.calls,0)+'</td><td>'+num(x.prompt_tokens,0)+'</td><td>'+num(x.completion_tokens,0)+'</td><td><b>'+money(x.cost)+'</b></td></tr>';
+    }).join('');
+    var note=ai.note?'<div class="fo-note">'+esc(ai.note)+'</div>':'';
+    var src=ai.source?'<div class="fo-note">Source: <code>'+esc(ai.source)+'</code>. Genie Space questions run on your SQL warehouse and are not token-metered here.</div>':'';
+    $('foAi').innerHTML=rows?'<table class="fo-table"><thead><tr><th>Feature</th><th>Calls</th><th>Input tokens</th><th>Output tokens</th><th>Cost (est.)</th></tr></thead><tbody>'+rows+'</tbody></table>'+src+note
+      :'<div class="fo-empty">No model calls recorded in this period. The estimator below includes an AI line based on assumed tokens per object and per question.</div>'+note;
   }
 
   function charts_(d){
@@ -80,9 +154,10 @@
     if(charts.trend)charts.trend.destroy();
     charts.trend=new Chart($('foTrend'),{type:'bar',
       data:{labels:byDay.map(function(x){return x.date;}),datasets:[{label:'Cost (USD)',data:byDay.map(function(x){return x.cost;}),backgroundColor:'#10B981',borderRadius:3,maxBarThickness:28}]},
-      options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},tooltip:{callbacks:{label:function(c){return money(c.parsed.y);}}}},
+      options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},tooltip:{callbacks:{label:function(c){return money(c.parsed.y)+(d.mode==='estimate'?' (est.)':'');}}}},
         scales:{x:{grid:{display:false},ticks:{maxRotation:0,autoSkip:true,maxTicksLimit:10,font:{size:10}}},y:{beginAtZero:true,ticks:{callback:function(v){return '$'+v;},font:{size:10}}}}}});
     var cats=d.by_category||[];
+    $('foCatsEmpty').style.display=cats.length?'none':'';
     if(charts.cats)charts.cats.destroy();
     var pal=['#10B981','#3B82F6','#8B5CF6','#F59E0B','#EF4444','#0EA5E9','#64748B'];
     charts.cats=new Chart($('foCats'),{type:'doughnut',
@@ -92,7 +167,7 @@
 
   function mini(d){
     var el=$('dashFinopsMini');if(!el||!d)return;
-    el.innerHTML='<span style="color:#059669;">'+money(d.totals.cost)+'</span> <span style="font-weight:500;color:var(--t4);">'+(d.mode==='estimate'?'est. ':'')+(d.period_days?d.period_days+'d':'all time')+'</span>';
+    el.innerHTML='<span style="color:#059669;">'+money(d.totals.cost)+'</span> <span style="font-weight:500;color:var(--t4);">'+(d.mode==='estimate'?'est. ':'')+esc(d.period_label||'')+'</span>';
   }
 
   /* Dashboard card: small headline number, loaded lazily (cached 5 min server-side). */
@@ -103,14 +178,16 @@
   };
 
   window.foSaveAssumptions=function(){
-    var p=Number($('foDbuPrice').value),h=Number($('foDbusHour').value);
-    if(!(p>0&&p<1000&&h>0&&h<1000)){banner('err','Enter a price per DBU and DBUs per hour greater than 0.');return;}
-    localStorage.setItem(KEY,JSON.stringify({dbu_price:p,dbus_per_hour:h}));
-    last=null;window.foLoad();
+    var p=Number($('foDbuPrice').value),h=Number($('foDbusHour').value),ai=Number($('foAiIn').value),ao=Number($('foAiOut').value);
+    if(!(p>0&&p<1000&&h>0&&h<1000&&ai>0&&ai<1000&&ao>0&&ao<1000)){banner('err','Enter prices and DBUs per hour greater than 0 (and below 1000).');return;}
+    localStorage.setItem(KEY,JSON.stringify({dbu_price:p,dbus_per_hour:h,ai_in_price:ai,ai_out_price:ao}));
+    window.foLoad();
   };
 
   window.foAskGenie=function(){
-    var q='What did the migration cost in the selected period, which tables are most expensive and how can we reduce it?';
+    var p=period();
+    if(!p){banner('err','Pick both a start and an end date for the custom range before asking Genie.');return;}
+    var q='What did the migration cost for '+periodLabel(p)+', which tables are most expensive, what did the AI features cost and how can we reduce it?';
     if(typeof window.genieTogglePanel==='function')window.genieTogglePanel(true);
     setTimeout(function(){
       var i=$('genieInput');if(!i)return;
@@ -119,5 +196,71 @@
     },400);
   };
 
-  document.addEventListener('DOMContentLoaded',function(){setTimeout(window.foDashMini,1500);});
+  /* ── estimator + ROI ──────────────────────────────────────────────────── */
+  var EST_FIELDS={tables:'foEstTables',gb:'foEstGb',gb_mode:'foEstGbMode',source:'foEstSource',load_type:'foEstLoad',
+    incremental_runs:'foEstIncrRuns',change_pct:'foEstChange',sql_objects:'foEstObjects',questions:'foEstQuestions',
+    gb_per_hour:'foEstThroughput',concurrency:'foEstConc',manual_hours_per_table:'foRoiManT',manual_hours_per_object:'foRoiManO',
+    studio_hours_per_table:'foRoiStuT',studio_hours_per_object:'foRoiStuO',hourly_rate:'foRoiRate'};
+  function estInputs(){var o={};Object.keys(EST_FIELDS).forEach(function(k){var el=$(EST_FIELDS[k]);if(el)o[k]=el.value;});return o;}
+  function restoreEst(){
+    var s;try{s=JSON.parse(localStorage.getItem(EKEY)||'null');}catch(e){s=null;}
+    if(s)Object.keys(EST_FIELDS).forEach(function(k){var el=$(EST_FIELDS[k]);if(el&&s[k]!=null&&s[k]!=='')el.value=s[k];});
+    incrToggle();
+  }
+  function incrToggle(){var on=($('foEstLoad')||{}).value==='incremental';[].forEach.call(document.querySelectorAll('.fo-incr'),function(e){e.style.display=on?'':'none';});}
+
+  window.foEstimate=function(now){
+    if(!$('foEstimator'))return;
+    clearTimeout(estTimer);
+    estTimer=setTimeout(run,now?0:350);
+    function run(){
+      var inp=estInputs();
+      try{localStorage.setItem(EKEY,JSON.stringify(inp));}catch(e){}
+      var my=++estSeq;
+      fetch('/api/v1/finops/estimate',{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(Object.assign({},inp,opts(),{fresh:freshToken}))})
+        .then(function(r){return r.json();})
+        .then(function(d){if(my!==estSeq)return;if(!d.success){$('foEstBands').innerHTML='<div class="fo-empty">'+esc(d.error||'Estimate failed.')+'</div>';return;}lastEst=d;renderEst(d);})
+        .catch(function(e){if(my===estSeq)$('foEstBands').innerHTML='<div class="fo-empty">Estimate failed: '+esc(e.message||e)+'</div>';});
+    }
+  };
+
+  function renderEst(d){
+    var r=d.range,i=d.inputs,a=d.assumptions;
+    var band=function(k,title,cls){var b=r[k];
+      return '<div class="fo-band '+cls+'"><div class="fo-band-h">'+title+'</div><div class="fo-band-v">'+money(b.total_cost)+'</div>'
+        +'<div class="fo-band-l">'+hrs(b.elapsed_hours)+' runtime · '+num(b.compute_hours,1)+' compute h</div>'
+        +'<div class="fo-band-l">'+num(b.dbus,0)+' DBU = '+money(b.compute_cost)+' · AI '+money(b.ai_cost)+'</div></div>';};
+    $('foEstBands').innerHTML=band('low','Low','fo-band-low')+band('expected','Expected','fo-band-exp')+band('high','High','fo-band-high')
+      +'<div class="fo-note" style="grid-column:1/-1;">'+tag('estimate')+' '+num(i.tables,0)+' tables · '+num(i.total_gb,1)+' GB · '+esc(i.load_type)+' load · runtime assumes '+num(i.concurrency,0)+' tables in parallel. '
+      +(d.calibrated_from_history?'Per-table run time is '+tag('measured')+' from '+num(d.calibration.successful_runs,0)+' successful runs in this app.':'No successful run history yet, so per-table run time is '+tag('assumed')+'.')
+      +' Not a quote.</div>';
+    $('foEstBasis').innerHTML='<table class="fo-table fo-wrap"><thead><tr><th>Input</th><th>Value</th><th>Basis</th><th>Note</th></tr></thead><tbody>'
+      +d.basis.map(function(b){return '<tr><td class="fo-name">'+esc(b.name)+'</td><td>'+esc(b.value)+'</td><td>'+tag(b.source)+'</td><td class="fo-dim">'+esc(b.note)+'</td></tr>';}).join('')
+      +'</tbody></table>';
+    $('foEstScen').innerHTML='<table class="fo-table"><thead><tr><th>Workload</th><th>Compute h (exp.)</th><th>Runtime @'+num(i.concurrency,0)+' parallel</th><th>Low</th><th>Expected</th><th>High</th><th>Est. saving vs manual</th></tr></thead><tbody>'
+      +d.scenarios.map(function(s){return '<tr><td class="fo-name">'+num(s.tables,0)+' tables × '+(s.total_gb>=1024?num(s.total_gb/1024,1)+' TB':num(s.total_gb,0)+' GB')+(s.sql_objects?' · '+s.sql_objects+' SQL objects':'')+'</td><td>'+num(s.compute_hours,1)+'</td><td>'+hrs(s.elapsed_hours)+'</td><td>'+money(s.low)+'</td><td><b>'+money(s.expected)+'</b></td><td>'+money(s.high)+'</td><td>'+money(s.roi_savings)+'</td></tr>';}).join('')
+      +'</tbody></table>';
+    renderRoi(d.roi,i);
+  }
+
+  function renderRoi(r,i){
+    var max=Math.max(r.manual_cost,r.studio_cost,1);
+    var bar=function(lbl,v,h,cls){return '<div class="fo-roi-row"><div class="fo-roi-lbl">'+lbl+'</div><div class="fo-roi-bar"><span class="'+cls+'" style="width:'+Math.max(2,Math.round(100*v/max))+'%"></span></div><div class="fo-roi-v"><b>'+money(v)+'</b> · '+num(h,0)+' h</div></div>';};
+    var pos=r.savings>=0;
+    $('foRoiOut').innerHTML=bar('Manual migration',r.manual_cost,r.manual_hours,'fo-roi-man')+bar('Migration Studio',r.studio_cost,r.studio_hours,'fo-roi-stu')
+      +'<div class="fo-roi-sum '+(pos?'':'fo-roi-neg')+'">'+(pos?'Estimated saving ':'Estimated extra cost ')+'<b>'+money(Math.abs(r.savings))+'</b> ('+num(Math.abs(r.savings_pct),0)+'%) · '+num(Math.abs(r.hours_saved),0)+' engineer hours '+(pos?'saved':'added')+' '+tag('estimate')+'</div>'
+      +'<div class="fo-note">Manual = ('+num(i.tables,0)+' tables × '+i.manual_hours_per_table+' h + '+num(i.sql_objects,0)+' objects × '+i.manual_hours_per_object+' h) × $'+i.hourly_rate+'/h + compute. '
+      +'Migration Studio = ('+num(i.tables,0)+' × '+i.studio_hours_per_table+' h + '+num(i.sql_objects,0)+' × '+i.studio_hours_per_object+' h) × $'+i.hourly_rate+'/h + compute + AI. '
+      +esc(r.note)+' Effort hours are assumptions to replace with your own; they are not measured by this app.</div>';
+  }
+
+  document.addEventListener('DOMContentLoaded',function(){
+    restoreRange();restoreEst();
+    var ids=Object.keys(EST_FIELDS).map(function(k){return EST_FIELDS[k];});
+    ids.forEach(function(id){var el=$(id);if(!el)return;
+      el.addEventListener('input',function(){window.foEstimate();});
+      el.addEventListener('change',function(){incrToggle();window.foEstimate();});});
+    setTimeout(window.foDashMini,1500);
+  });
 })();

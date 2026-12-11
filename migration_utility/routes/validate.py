@@ -281,7 +281,8 @@ def validate_ai_review():
     try:
         from ai_converter import _invoke_chat
         static = nv.static_validate(name, d.get("object_type", ""), src, code, d.get("helper_code", ""))
-        text, _ = _invoke_chat({"messages": nv.ai_review_messages(name, src, code, static), "max_tokens": 2048}, model)
+        text, _ = _invoke_chat({"messages": nv.ai_review_messages(name, src, code, static), "max_tokens": 2048}, model,
+                               feature="validate_review")
         review = nv.parse_ai_review(text)
         return jsonify({"success": True, "model": model, **review})
     except Exception as e:
