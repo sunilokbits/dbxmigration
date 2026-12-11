@@ -3777,15 +3777,21 @@
       <span style="margin:0 4px;">/</span>
       <span style="color:var(--t1);font-weight:600;">FinOps — Migration Costs</span>
     </div>
-    <div style="margin-left:auto;display:flex;gap:8px;align-items:center;">
-      <select id="foDays" class="form-select" style="width:auto;font-size:12px;padding:5px 28px 5px 10px;" onchange="foLoad()">
+    <div style="margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <select id="foDays" class="form-select" style="width:auto;font-size:12px;padding:5px 28px 5px 10px;" onchange="foRangeChanged()" aria-label="Period">
         <option value="7">Last 7 days</option>
         <option value="30">Last 30 days</option>
         <option value="90">Last 90 days</option>
         <option value="365">Last 12 months</option>
         <option value="0" selected>All time (migration to date)</option>
+        <option value="custom">Custom range…</option>
       </select>
-      <button class="btn btn-ghost btn-sm" onclick="foLoad(true)" title="Refresh">&#8635; Refresh</button>
+      <span id="foCustom" class="fo-custom" style="display:none;">
+        <input id="foFrom" type="date" class="form-input" aria-label="From date" onchange="foCustomChanged()">
+        <span style="font-size:11px;color:var(--t4);">to</span>
+        <input id="foTo" type="date" class="form-input" aria-label="To date" onchange="foCustomChanged()">
+      </span>
+      <button class="btn btn-ghost btn-sm" onclick="foLoad(true)" title="Reload cost data for the selected period">&#8635; Refresh</button>
       <button class="btn btn-primary btn-sm" onclick="foAskGenie()">Ask Genie about costs</button>
     </div>
   </div>
@@ -3793,22 +3799,24 @@
   <div id="foBanner" class="fo-banner" style="display:none;"></div>
 
   <div class="fo-kpis">
-    <div class="kpi-card kpi-green"><div class="kpi-label">Migration spend</div><div class="kpi-value" id="foKpiCost">—</div><div class="kpi-sub" id="foKpiCostSub"></div></div>
+    <div class="kpi-card kpi-green"><div class="kpi-label">Migration spend <span class="fo-kpi-tag" id="foKpiCostTag"></span></div><div class="kpi-value" id="foKpiCost">—</div><div class="kpi-sub" id="foKpiCostSub"></div></div>
     <div class="kpi-card kpi-indigo"><div class="kpi-label">DBUs</div><div class="kpi-value" id="foKpiDbus">—</div><div class="kpi-sub" id="foKpiDbusSub"></div></div>
     <div class="kpi-card kpi-blue"><div class="kpi-label">Tables migrated</div><div class="kpi-value" id="foKpiTables">—</div><div class="kpi-sub" id="foKpiTablesSub"></div></div>
     <div class="kpi-card kpi-red"><div class="kpi-label">Spent on failed runs</div><div class="kpi-value" id="foKpiFailed">—</div><div class="kpi-sub" id="foKpiFailedSub"></div></div>
     <div class="kpi-card kpi-purple"><div class="kpi-label">Next 30 days (forecast)</div><div class="kpi-value" id="foKpiForecast">—</div><div class="kpi-sub" id="foKpiForecastSub"></div></div>
+    <div class="kpi-card kpi-teal"><div class="kpi-label">AI features <span class="fo-kpi-tag" id="foKpiAiTag"></span></div><div class="kpi-value" id="foKpiAi">—</div><div class="kpi-sub" id="foKpiAiSub"></div></div>
   </div>
 
   <div class="fo-grid">
     <div class="card fo-card" style="grid-column:span 2;">
-      <div class="fo-h">Daily migration spend</div>
+      <div class="fo-h">Daily migration spend <span class="fo-h-sub" id="foTrendSub"></span></div>
       <div style="position:relative;height:230px;"><canvas id="foTrend"></canvas></div>
       <div id="foTrendEmpty" class="fo-empty" style="display:none;">No migration runs in this period.</div>
     </div>
     <div class="card fo-card">
       <div class="fo-h">By stage / product</div>
       <div style="position:relative;height:230px;"><canvas id="foCats"></canvas></div>
+      <div id="foCatsEmpty" class="fo-empty" style="display:none;">No migration runs in this period.</div>
     </div>
     <div class="card fo-card" style="grid-column:span 2;">
       <div class="fo-h">Most expensive tables</div>
@@ -3818,13 +3826,70 @@
       <div class="fo-h">Recommendations</div>
       <ul id="foRecs" class="fo-recs"></ul>
     </div>
+    <div class="card fo-card" style="grid-column:span 3;">
+      <div class="fo-h">AI model usage — Genie chat, AI conversion, validation review <span class="fo-h-sub" id="foAiSub"></span></div>
+      <div id="foAi" class="fo-table-wrap"></div>
+    </div>
+  </div>
+
+  <!-- ── Migration cost estimator ── -->
+  <div class="card fo-card" id="foEstimator">
+    <div class="fo-h">Migration cost estimator <span class="fo-tag fo-tag-est">Estimate</span>
+      <span class="fo-h-sub">Plan a workload: runtime, DBUs and cost from this app's own run history plus the assumptions listed below.</span></div>
+    <div class="fo-est">
+      <div class="fo-est-form">
+        <label class="fo-in">Tables<input id="foEstTables" type="number" min="1" step="1" class="form-input" value="20"></label>
+        <label class="fo-in">Data volume (GB)
+          <span style="display:flex;gap:6px;"><input id="foEstGb" type="number" min="0" step="1" class="form-input" value="200" style="width:96px;">
+          <select id="foEstGbMode" class="form-select" style="width:auto;font-size:12px;"><option value="total">total</option><option value="per_table">per table</option></select></span></label>
+        <label class="fo-in">Source type<select id="foEstSource" class="form-select" style="font-size:12px;">
+          <option value="database">Database via JDBC</option><option value="lakeflow">Lakeflow Connect</option>
+          <option value="files">Files (ADLS / Volume / SharePoint)</option><option value="sap">SAP via ADLS landing</option>
+          <option value="saas_api">SaaS / REST API</option></select></label>
+        <label class="fo-in">Load type<select id="foEstLoad" class="form-select" style="font-size:12px;">
+          <option value="full">Full load</option><option value="incremental">Incremental (initial full + deltas)</option></select></label>
+        <label class="fo-in fo-incr">Incremental runs<input id="foEstIncrRuns" type="number" min="1" step="1" class="form-input" value="30"></label>
+        <label class="fo-in fo-incr">Changed per run (%)<input id="foEstChange" type="number" min="0" max="100" step="0.5" class="form-input" value="5"></label>
+        <label class="fo-in">SQL objects to convert with AI<input id="foEstObjects" type="number" min="0" step="1" class="form-input" value="10"></label>
+        <label class="fo-in">Genie / chat questions<input id="foEstQuestions" type="number" min="0" step="10" class="form-input" value="100"></label>
+        <label class="fo-in">Throughput (GB/hour per table)<input id="foEstThroughput" type="number" min="0.1" step="1" class="form-input" value="25"></label>
+        <label class="fo-in">Tables in parallel<input id="foEstConc" type="number" min="1" step="1" class="form-input" value="4"></label>
+      </div>
+      <div class="fo-est-out">
+        <div class="fo-bands" id="foEstBands"><div class="fo-empty">Enter a workload to see the estimate.</div></div>
+      </div>
+    </div>
+    <details class="fo-details" open>
+      <summary>What this estimate is based on</summary>
+      <div id="foEstBasis" class="fo-table-wrap"></div>
+    </details>
+    <div class="fo-h" style="margin-top:12px;">Sample scenarios <span class="fo-h-sub">same source, load type and assumptions as above</span></div>
+    <div id="foEstScen" class="fo-table-wrap"></div>
+  </div>
+
+  <!-- ── Value / ROI ── -->
+  <div class="card fo-card" id="foRoi">
+    <div class="fo-h">Value: Migration Studio vs manual migration <span class="fo-tag fo-tag-est">Estimate</span>
+      <span class="fo-h-sub">For the workload in the estimator. Effort figures are assumptions; change them to your own.</span></div>
+    <div class="fo-roi">
+      <div class="fo-est-form fo-roi-form">
+        <label class="fo-in">Manual hours per table<input id="foRoiManT" type="number" min="0" step="0.5" class="form-input" value="6"></label>
+        <label class="fo-in">Manual hours per SQL object<input id="foRoiManO" type="number" min="0" step="0.5" class="form-input" value="4"></label>
+        <label class="fo-in">Studio hours per table<input id="foRoiStuT" type="number" min="0" step="0.25" class="form-input" value="1"></label>
+        <label class="fo-in">Studio hours per SQL object<input id="foRoiStuO" type="number" min="0" step="0.25" class="form-input" value="1.5"></label>
+        <label class="fo-in">Blended rate (USD/hour)<input id="foRoiRate" type="number" min="0" step="5" class="form-input" value="90"></label>
+      </div>
+      <div id="foRoiOut" class="fo-roi-out"></div>
+    </div>
   </div>
 
   <div class="card fo-card" id="foAssumptions">
-    <div class="fo-h">Estimate assumptions <span style="font-weight:500;color:var(--t4);font-size:11px;">(used only when billing system tables are not readable)</span></div>
+    <div class="fo-h">Price assumptions <span style="font-weight:500;color:var(--t4);font-size:11px;">(DBU figures are used only when billing system tables are not readable; AI prices always apply to metered tokens)</span></div>
     <div style="display:flex;gap:16px;align-items:flex-end;flex-wrap:wrap;">
       <label class="fo-in">Price per DBU (USD)<input id="foDbuPrice" type="number" step="0.01" min="0.01" class="form-input"></label>
       <label class="fo-in">DBUs per run hour<input id="foDbusHour" type="number" step="0.5" min="0.5" class="form-input"></label>
+      <label class="fo-in">AI input (USD / 1M tokens)<input id="foAiIn" type="number" step="0.1" min="0.01" class="form-input"></label>
+      <label class="fo-in">AI output (USD / 1M tokens)<input id="foAiOut" type="number" step="0.1" min="0.01" class="form-input"></label>
       <button class="btn btn-ghost btn-sm" onclick="foSaveAssumptions()">Apply</button>
       <span style="font-size:11px;color:var(--t4);">Stored in this browser. Defaults are placeholders, so set them to your contract price.</span>
     </div>
@@ -4575,9 +4640,9 @@
     </div>
   </div>
 </div>
-<script src="/static/supplementary.js?v=42"></script>
+<script src="/static/supplementary.js?v=43"></script>
 <script src="/static/validate.js?v=4"></script>
-<script src="/static/finops.js?v=1"></script>
+<script src="/static/finops.js?v=2"></script>
 <script src="/static/preflight.js?v=1"></script>
 <script src="/static/genie-mcp.js?v=2"></script>
 

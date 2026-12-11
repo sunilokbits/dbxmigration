@@ -25,6 +25,10 @@ APP_TAG = "migration-studio"
 # Editable in the UI. List-price style placeholders, not a quote: serverless
 # jobs DBU price and a small serverless job's DBU burn rate.
 DEFAULT_ASSUMPTIONS = {"dbu_price": 0.45, "dbus_per_hour": 4.0}
+# Price per 1M tokens for the app's own model calls (AI convert, Validate
+# review, Genie / FinOps chat). Placeholders in the range of a Sonnet-class
+# pay-per-token list price; the UI labels them as assumptions.
+DEFAULT_AI_PRICES = {"ai_in_price": 3.0, "ai_out_price": 15.0}
 
 GRANT_SQL = """-- Run as a metastore admin (replace <principal> with the user or the app's service principal)
 GRANT USE CATALOG ON CATALOG system TO `<principal>`;
@@ -88,8 +92,75 @@ def clamp_days(days) -> int:
     return d if d in (7, 30, 90, 180, 365) else 0          # 0 = all time
 
 
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MAX_RANGE_DAYS = 3660
+
+
+def parse_period(src: dict | None) -> dict:
+    """Preset (``days``) or custom (``start``/``end`` as YYYY-MM-DD, inclusive).
+
+    A custom range wins when either date is given; an invalid one raises
+    ValueError instead of silently falling back to a preset (that silent
+    fallback is how a page ends up showing a different period than selected).
+    """
+    src = src or {}
+    s, e = str(src.get("start") or "").strip(), str(src.get("end") or "").strip()
+    if s or e:
+        if not (_DATE.match(s) and _DATE.match(e)):
+            raise ValueError("Custom range needs a start and an end date (YYYY-MM-DD).")
+        try:
+            ds, de = _dt.date.fromisoformat(s), _dt.date.fromisoformat(e)
+        except ValueError:
+            raise ValueError("Custom range has an invalid date.")
+        if ds > de:
+            ds, de = de, ds
+        if (de - ds).days > MAX_RANGE_DAYS:
+            raise ValueError("Custom range is limited to 10 years.")
+        return {"kind": "custom", "days": 0, "start": ds.isoformat(), "end": de.isoformat(),
+                "label": f"{ds.isoformat()} to {de.isoformat()}"}
+    d = clamp_days(src.get("days", 0))
+    return {"kind": "preset", "days": d, "start": None, "end": None,
+            "label": f"last {d} days" if d else "all time (migration to date)"}
+
+
+def _as_period(p) -> dict:
+    return p if isinstance(p, dict) else parse_period({"days": p})
+
+
+def period_key(p) -> tuple:
+    p = _as_period(p)
+    return (p["kind"], p["days"], p["start"], p["end"])
+
+
+def span_days(p, active_dates=None, today: _dt.date | None = None) -> int:
+    """Calendar days the selected period covers (up to today) — the forecast's denominator."""
+    p, today = _as_period(p), today or _dt.date.today()
+    if p["kind"] == "custom":
+        start, end = _dt.date.fromisoformat(p["start"]), min(_dt.date.fromisoformat(p["end"]), today)
+        return max(1, (end - start).days + 1)
+    if p["days"]:
+        return p["days"]
+    dates = sorted(d for d in (active_dates or []) if d)
+    if not dates:
+        return 1
+    try:
+        return max(1, (today - _dt.date.fromisoformat(dates[0][:10])).days + 1)
+    except ValueError:
+        return 1
+
+
+def _ts_filter(col: str, p) -> str:
+    """SQL predicate on a TIMESTAMP column for the period ('' = no filter). Inputs are validated."""
+    p = _as_period(p)
+    if p["kind"] == "custom":
+        return f"to_date({col}) BETWEEN DATE'{p['start']}' AND DATE'{p['end']}'"
+    if p["days"]:
+        return f"{col} >= current_timestamp() - INTERVAL {int(p['days'])} DAYS"
+    return ""
+
+
 def clean_assumptions(params: dict | None) -> dict:
-    a = dict(DEFAULT_ASSUMPTIONS)
+    a = dict(DEFAULT_ASSUMPTIONS, **DEFAULT_AI_PRICES)
     for k in a:
         v = _f((params or {}).get(k), a[k])
         if 0 < v < 1000:
@@ -102,17 +173,23 @@ def clean_assumptions(params: dict | None) -> dict:
 _IDENT = re.compile(r"^[A-Za-z0-9_\-]+$")
 
 
-def run_history_sql(catalog: str, schema: str, days: int) -> str:
+def _check_ident(catalog: str, schema: str) -> None:
     if not (_IDENT.match(catalog or "") and _IDENT.match(schema or "")):
         raise ValueError("invalid metadata catalog/schema")
-    where = f"WHERE started_at >= current_timestamp() - INTERVAL {int(days)} DAYS" if days else ""
+
+
+def run_history_sql(catalog: str, schema: str, period) -> str:
+    _check_ident(catalog, schema)
+    cond = _ts_filter("started_at", period)
+    where = f"WHERE {cond}" if cond else ""
     return (f"SELECT CAST(to_date(started_at) AS STRING) AS d, stage, full_table, status, "
             f"COUNT(*) AS runs, SUM(COALESCE(duration_sec, 0)) AS secs "
             f"FROM `{catalog}`.`{schema}`.`wf_run_history` {where} "
             f"GROUP BY 1, 2, 3, 4")
 
 
-def billing_sql(workspace_id: str, days: int, pipeline_ids: list[str] | None = None) -> str:
+def billing_sql(workspace_id: str, period, pipeline_ids: list[str] | None = None) -> str:
+    p = _as_period(period)
     conds = [f"usage_metadata.job_name LIKE '{JOB_PREFIX}%'",
              f"custom_tags['application'] = '{APP_TAG}'"]
     ids = [p for p in (pipeline_ids or []) if re.match(r"^[0-9a-fA-F\-]{8,64}$", p)][:2000]
@@ -121,8 +198,10 @@ def billing_sql(workspace_id: str, days: int, pipeline_ids: list[str] | None = N
     flt = []
     if re.match(r"^\d+$", workspace_id or ""):
         flt.append(f"u.workspace_id = '{workspace_id}'")
-    if days:
-        flt.append(f"u.usage_date >= date_sub(current_date(), {int(days)})")
+    if p["kind"] == "custom":
+        flt.append(f"u.usage_date BETWEEN DATE'{p['start']}' AND DATE'{p['end']}'")
+    elif p["days"]:
+        flt.append(f"u.usage_date >= date_sub(current_date(), {int(p['days'])})")
     flt.append("(" + " OR ".join(conds) + ")")
     return f"""SELECT CAST(u.usage_date AS STRING) AS d,
        u.billing_origin_product AS product,
@@ -144,16 +223,28 @@ def _top(d: dict, n=10, key="cost"):
     return sorted(d.values(), key=lambda x: x.get(key) or 0, reverse=True)[:n]
 
 
-def _forecast(by_day: dict) -> dict:
+def _forecast(by_day: dict, period=0) -> dict:
+    """Next 30 days at the selected period's pace (period cost / calendar days covered).
+
+    ``last_7d`` / ``last_30d`` / ``last_active`` are reported alongside so the
+    UI can say when the pace is historical (no recent runs) rather than current.
+    """
     today = _dt.date.today()
     last7 = sum(v for k, v in by_day.items() if k >= (today - _dt.timedelta(days=7)).isoformat())
     last30 = sum(v for k, v in by_day.items() if k >= (today - _dt.timedelta(days=30)).isoformat())
-    rate = last7 / 7 if last7 else last30 / 30
+    span = span_days(period, list(by_day))
+    rate = sum(by_day.values()) / span
     return {"last_7d": round(last7, 2), "last_30d": round(last30, 2),
-            "daily_run_rate": round(rate, 2), "next_30d": round(rate * 30, 2)}
+            "daily_run_rate": round(rate, 2), "next_30d": round(rate * 30, 2),
+            "basis_days": span, "last_active": max(by_day) if by_day else None}
 
 
-def summarize_runs(rows: list[dict], assumptions: dict, days: int) -> dict:
+def _period_fields(period) -> dict:
+    p = _as_period(period)
+    return {"period": p, "period_days": p["days"], "period_label": p["label"]}
+
+
+def summarize_runs(rows: list[dict], assumptions: dict, period) -> dict:
     """Estimate mode: rows of (d, stage, full_table, status, runs, secs)."""
     a = clean_assumptions(assumptions)
     rate = a["dbu_price"] * a["dbus_per_hour"]           # $/hour
@@ -187,7 +278,7 @@ def summarize_runs(rows: list[dict], assumptions: dict, days: int) -> dict:
             by_day[r["d"]] = by_day.get(r["d"], 0.0) + cost
     total = hours * rate
     out = {
-        "mode": "estimate", "period_days": days, "currency": "USD", "assumptions": a,
+        "mode": "estimate", **_period_fields(period), "currency": "USD", "assumptions": a,
         "totals": {
             "cost": round(total, 2), "dbus": round(hours * a["dbus_per_hour"], 2), "runs": runs,
             "compute_hours": round(hours, 2), "tables": len([t for t in tables if t != "(no table)"]),
@@ -200,13 +291,13 @@ def summarize_runs(rows: list[dict], assumptions: dict, days: int) -> dict:
         "by_category": [dict(x, cost=round(x["cost"], 2), hours=round(x["hours"], 2)) for x in _top(stages, 20)],
         "by_table": [dict(x, cost=round(x["cost"], 2), hours=round(x["hours"], 2)) for x in _top(tables, 10)],
         "by_day": [{"date": k, "cost": round(v, 2)} for k, v in sorted(by_day.items())],
-        "forecast": _forecast(by_day),
+        "forecast": _forecast(by_day, period),
     }
     out["recommendations"] = recommendations(out)
     return out
 
 
-def summarize_billing(rows: list[dict], days: int, pipeline_names: dict | None = None) -> dict:
+def summarize_billing(rows: list[dict], period, pipeline_names: dict | None = None) -> dict:
     """Actual mode: rows of (d, product, workload, dbus, cost)."""
     names = pipeline_names or {}
     tables, cats, by_day = {}, {}, {}
@@ -228,7 +319,7 @@ def summarize_billing(rows: list[dict], days: int, pipeline_names: dict | None =
             by_day[r["d"]] = by_day.get(r["d"], 0.0) + c
     real_tables = [t for t in tables if t not in ("(unattributed)", APP_TAG)]
     out = {
-        "mode": "actual", "period_days": days, "currency": "USD (list price)", "assumptions": None,
+        "mode": "actual", **_period_fields(period), "currency": "USD (list price)", "assumptions": None,
         "totals": {"cost": round(total, 2), "dbus": round(dbus, 2), "runs": None, "compute_hours": None,
                    "tables": len(real_tables), "cost_per_table": round(total / max(1, len(real_tables)), 2),
                    "failed_runs": None, "failed_cost": None, "failed_pct": None, "success_rate": None,
@@ -236,7 +327,7 @@ def summarize_billing(rows: list[dict], days: int, pipeline_names: dict | None =
         "by_category": [dict(x, cost=round(x["cost"], 2), dbus=round(x["dbus"], 2)) for x in _top(cats, 20)],
         "by_table": [dict(x, cost=round(x["cost"], 2), dbus=round(x["dbus"], 2)) for x in _top(tables, 10)],
         "by_day": [{"date": k, "cost": round(v, 2)} for k, v in sorted(by_day.items())],
-        "forecast": _forecast(by_day),
+        "forecast": _forecast(by_day, period),
     }
     out["recommendations"] = recommendations(out)
     return out
@@ -261,10 +352,12 @@ def recommendations(s: dict) -> list[str]:
         rec.append(f"{t['stuck_runs']} run(s) never reported completion (still 'running') — check for orphaned "
                    f"jobs so they don't keep consuming compute.")
     f = s.get("forecast") or {}
+    if f.get("next_30d"):
+        rec.append(f"If migration continues at this period's pace (${f['daily_run_rate']:,.2f}/day over "
+                   f"{f.get('basis_days')} days), the next 30 days cost ≈ ${f['next_30d']:,.2f}.")
     if f.get("last_7d") == 0:
-        rec.append("No migration activity in the last 7 days, so there is no ongoing migration spend.")
-    elif f.get("next_30d"):
-        rec.append(f"At the current run rate the next 30 days of migration cost ≈ ${f['next_30d']:,.2f}.")
+        rec.append("No migration runs in the last 7 days" + (f" (last activity {f['last_active']})" if f.get("last_active") else "")
+                   + ", so nothing is being spent right now; the forecast only applies if runs resume.")
     if s["mode"] == "estimate":
         rec.append("These are estimates from run duration. Grant read access to system.billing to see actual "
                    "list-price cost per workload.")
@@ -285,9 +378,19 @@ estimates. Lead with a one-line direct answer, then a short breakdown (markdown 
 one or two concrete savings suggestions when relevant. Currency is USD."""
 
 
+def _label(s: dict) -> str:
+    return s.get("period_label") or ("all time" if not s.get("period_days") else f"last {s['period_days']} days")
+
+
+def period_instruction(s: dict) -> str:
+    return (f"SELECTED PERIOD: {_label(s)}. Answer for this period only, using the FINOPS DATA below. "
+            "Earlier messages in this conversation may describe other periods — do not reuse their figures. "
+            "Name the period in your first line.")
+
+
 def chat_context(s: dict) -> str:
     t = s["totals"]
-    lines = [f"FINOPS DATA (mode={s['mode'].upper()}, period={'all time' if not s['period_days'] else str(s['period_days']) + ' days'})"]
+    lines = [f"FINOPS DATA (mode={s['mode'].upper()}, selected period={_label(s)})"]
     if s.get("assumptions"):
         a = s["assumptions"]
         lines.append(f"Assumptions: ${a['dbu_price']}/DBU x {a['dbus_per_hour']} DBU/hour of run time.")
@@ -300,7 +403,15 @@ def chat_context(s: dict) -> str:
     recent = s["by_day"][-30:]
     if recent:
         lines.append("Daily cost (latest 30 active days): " + ", ".join(f"{d['date']} ${d['cost']:,.2f}" for d in recent))
-    lines.append("Forecast: " + ", ".join(f"{k}={v}" for k, v in (s.get("forecast") or {}).items()))
+    lines.append("Forecast (next 30 days at this period's pace): "
+                 + ", ".join(f"{k}={v}" for k, v in (s.get("forecast") or {}).items()))
+    ai = s.get("ai") or {}
+    if ai:
+        lines.append(f"AI model usage ({'MEASURED tokens' if ai.get('measured') else 'no metered usage'}, "
+                     f"priced at ${ai['prices']['in']}/1M input and ${ai['prices']['out']}/1M output tokens — price is an assumption): "
+                     f"calls={ai.get('calls', 0)}, prompt_tokens={ai.get('prompt_tokens', 0)}, "
+                     f"completion_tokens={ai.get('completion_tokens', 0)}, cost=${ai.get('cost', 0):,.2f}; "
+                     + "; ".join(f"{x['name']} {x['calls']} calls ${x['cost']:,.2f}" for x in ai.get("by_feature") or []))
     lines.append("Recommendations: " + " | ".join(s.get("recommendations") or []))
     return "\n".join(lines)
 
@@ -310,7 +421,298 @@ def fallback_answer(question: str, s: dict) -> str:
     t = s["totals"]
     kind = "Actual (system.billing list price)" if s["mode"] == "actual" else "Estimated from run time"
     rows = "\n".join(f"| {x['name']} | ${x['cost']:,.2f} |" for x in s["by_table"][:5])
-    return (f"**Migration cost: ${t['cost']:,.2f}** ({kind}, "
-            f"{'all time' if not s['period_days'] else str(s['period_days']) + ' days'}).\n\n"
+    return (f"**Migration cost: ${t['cost']:,.2f}** ({kind}, {_label(s)}).\n\n"
             f"| Top tables | Cost |\n|---|---|\n{rows}\n\n"
             + "\n".join(f"- {r}" for r in s.get("recommendations", [])[:3]))
+
+
+# ── AI model usage (Genie / FM chat, AI convert, Validate review) ─────────────
+
+AI_FEATURE_LABELS = {
+    "ai_convert": "AI SQL → PySpark conversion",
+    "validate_review": "AI validation review",
+    "genie_chat": "Genie / model chat",
+    "finops_chat": "FinOps chat",
+    "other": "Other model calls",
+}
+
+
+def ai_usage_sql(catalog: str, schema: str, period) -> str:
+    _check_ident(catalog, schema)
+    cond = _ts_filter("ts", period)
+    where = f"WHERE {cond}" if cond else ""
+    return (f"SELECT feature, model, COUNT(*) AS calls, SUM(COALESCE(prompt_tokens, 0)) AS prompt_tokens, "
+            f"SUM(COALESCE(completion_tokens, 0)) AS completion_tokens "
+            f"FROM `{catalog}`.`{schema}`.`wf_ai_usage_log` {where} GROUP BY 1, 2")
+
+
+def summarize_ai(rows: list[dict], assumptions: dict | None, source: str | None, note: str = "") -> dict:
+    """Measured token counts x assumed price per 1M tokens."""
+    a = clean_assumptions(assumptions)
+    pin, pout = a["ai_in_price"], a["ai_out_price"]
+    feats: dict = {}
+    calls = pt = ct = 0
+    for r in rows or []:
+        n, p, c = _i(r.get("calls")), _i(r.get("prompt_tokens")), _i(r.get("completion_tokens"))
+        f = r.get("feature") if r.get("feature") in AI_FEATURE_LABELS else "other"
+        x = feats.setdefault(f, {"feature": f, "name": AI_FEATURE_LABELS[f], "calls": 0,
+                                 "prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0})
+        x["calls"] += n
+        x["prompt_tokens"] += p
+        x["completion_tokens"] += c
+        x["cost"] += p / 1e6 * pin + c / 1e6 * pout
+        calls, pt, ct = calls + n, pt + p, ct + c
+    cost = pt / 1e6 * pin + ct / 1e6 * pout
+    return {"measured": bool(calls), "source": source if calls else None, "note": note,
+            "calls": calls, "prompt_tokens": pt, "completion_tokens": ct, "cost": round(cost, 2),
+            "prices": {"in": pin, "out": pout},
+            "by_feature": sorted((dict(x, cost=round(x["cost"], 2)) for x in feats.values()),
+                                 key=lambda x: x["cost"], reverse=True)}
+
+
+# ── Estimator calibration (from the app's own run history) ────────────────────
+
+def calibration_sql(catalog: str, schema: str) -> str:
+    """All-time stage durations of finished runs; percentiles give the low/high band."""
+    _check_ident(catalog, schema)
+    return (f"SELECT stage, CASE WHEN lower(COALESCE(load_type, '')) RLIKE 'incr|cdc|delta|watermark' "
+            f"THEN 'incremental' ELSE 'full' END AS load_type, lower(status) AS status, "
+            f"COUNT(*) AS runs, COUNT(DISTINCT full_table) AS tables, SUM(duration_sec) AS secs, "
+            f"SUM(COALESCE(rows_processed, 0)) AS rows_processed, "
+            f"percentile_approx(duration_sec, 0.25) AS p25, percentile_approx(duration_sec, 0.75) AS p75 "
+            f"FROM `{catalog}`.`{schema}`.`wf_run_history` WHERE duration_sec > 0 "
+            f"AND lower(status) IN ('success', 'failed') GROUP BY 1, 2, 3")
+
+
+# Used when there is no successful run history yet (labelled "assumed").
+DEFAULT_TABLE_HOURS = {"low": 0.08, "expected": 0.15, "high": 0.30}
+
+
+def build_calibration(rows: list[dict], ai_rows: list[dict] | None = None) -> dict:
+    """Per-table hours (sum of each stage's mean / p25 / p75 duration) for full
+    and incremental loads, the failed-run overhead and AI tokens per call."""
+    per = {"full": {"low": 0.0, "expected": 0.0, "high": 0.0}, "incremental": {"low": 0.0, "expected": 0.0, "high": 0.0}}
+    seen = {"full": False, "incremental": False}
+    ok_secs = bad_secs = 0.0
+    runs = rows_n = extract_secs = 0
+    stages = []
+    for r in rows or []:
+        secs, n = _f(r.get("secs")), _i(r.get("runs"))
+        if r.get("status") == "failed":
+            bad_secs += secs
+            continue
+        if r.get("status") != "success" or n <= 0 or secs <= 0:
+            continue
+        lt = "incremental" if r.get("load_type") == "incremental" else "full"
+        mean = secs / n / 3600
+        p25 = _f(r.get("p25"), mean * 3600 * 0.6) / 3600
+        p75 = _f(r.get("p75"), mean * 3600 * 1.6) / 3600
+        per[lt]["low"] += min(p25, mean)
+        per[lt]["expected"] += mean
+        per[lt]["high"] += max(p75, mean)
+        seen[lt] = True
+        ok_secs += secs
+        runs += n
+        if r.get("stage") == "extract":
+            rows_n += _i(r.get("rows_processed"))
+            extract_secs += secs
+        stages.append({"stage": _STAGE_LABELS.get(r.get("stage"), r.get("stage")), "load_type": lt,
+                       "runs": n, "mean_min": round(mean * 60, 1)})
+    if not seen["full"]:
+        per["full"] = dict(DEFAULT_TABLE_HOURS)
+    if not seen["incremental"]:
+        per["incremental"] = dict(per["full"])      # same stages; volume term differs
+    failed_share = bad_secs / (ok_secs + bad_secs) if (ok_secs + bad_secs) else 0.0
+    # Mean tokens per call by feature (measured), for the AI line of the estimator.
+    tok = {}
+    for r in ai_rows or []:
+        n = _i(r.get("calls"))
+        if n:
+            f = r.get("feature") or "other"
+            t = tok.setdefault(f, [0, 0, 0])
+            t[0] += n
+            t[1] += _i(r.get("prompt_tokens"))
+            t[2] += _i(r.get("completion_tokens"))
+    return {
+        "measured": seen["full"], "incremental_measured": seen["incremental"], "successful_runs": runs,
+        "table_hours": {k: {b: round(v, 4) for b, v in d.items()} for k, d in per.items()},
+        "failed_share": round(min(failed_share, 0.5), 4),
+        "rows_per_hour": round(rows_n / (extract_secs / 3600)) if extract_secs and rows_n else None,
+        "stages": stages,
+        "ai_tokens": {f: {"calls": t[0], "in": round(t[1] / t[0]), "out": round(t[2] / t[0])} for f, t in tok.items()},
+    }
+
+
+# ── Workload estimator + ROI (pure) ───────────────────────────────────────────
+
+SOURCE_PROFILES = {
+    "database": {"label": "Database via JDBC (SQL Server, Azure SQL, Synapse, Oracle, Snowflake, Redshift)", "factor": 1.0},
+    "lakeflow": {"label": "Lakeflow Connect (managed connector)", "factor": 1.0},
+    "files": {"label": "Files (ADLS / Volume / SharePoint)", "factor": 2.0},
+    "sap": {"label": "SAP via ADLS landing", "factor": 1.5},
+    "saas_api": {"label": "SaaS / REST API", "factor": 0.25},
+}
+
+# Every value is editable in the UI and shown as "assumed".
+DEFAULT_ESTIMATOR = {
+    "gb_per_hour": 25.0,             # sustained throughput per table, database source
+    "concurrency": 4,                # tables running at once (wall-clock runtime only)
+    "incremental_runs": 30,          # incremental loads after the initial full load
+    "change_pct": 5.0,               # % of volume changed per incremental run
+    "tokens_in_per_object": 8000,    # AI convert + validation review, per SQL object
+    "tokens_out_per_object": 5000,
+    "tokens_in_per_question": 3000,  # Genie / FinOps chat
+    "tokens_out_per_question": 600,
+}
+DEFAULT_ROI = {
+    "manual_hours_per_table": 6.0,   # hand-built extract + Bronze/Silver pipeline + testing + reconciliation
+    "manual_hours_per_object": 4.0,  # hand rewrite of a SQL view / procedure to PySpark + testing
+    "studio_hours_per_table": 1.0,   # configure, run, reconcile and review in Migration Studio
+    "studio_hours_per_object": 1.5,  # review and fix the AI conversion, check its validation
+    "hourly_rate": 90.0,             # blended engineer rate, USD
+}
+SCENARIOS = [(10, 50.0), (20, 200.0), (100, 1024.0)]
+_BANDS = {"low": (1.5, 0.0, 0.75), "expected": (1.0, 1.0, 1.0), "high": (0.5, 2.0, 1.5)}   # throughput x, retry x, AI x
+
+
+def _num(src, key, default, lo, hi):
+    v = _f((src or {}).get(key), default)
+    return default if not (lo <= v <= hi) else v
+
+
+def clean_estimator_inputs(src: dict | None) -> dict:
+    src = src or {}
+    tables = int(_num(src, "tables", 10, 1, 100000))
+    per_table = str(src.get("gb_mode") or "") == "per_table"
+    gb_in = _num(src, "gb", 50.0, 0, 10_000_000)
+    out = {
+        "tables": tables, "gb_mode": "per_table" if per_table else "total", "gb": gb_in,
+        "total_gb": round(gb_in * tables if per_table else gb_in, 3),
+        "source": src.get("source") if src.get("source") in SOURCE_PROFILES else "database",
+        "load_type": "incremental" if src.get("load_type") == "incremental" else "full",
+        "sql_objects": int(_num(src, "sql_objects", 10, 0, 100000)),
+        "questions": int(_num(src, "questions", 100, 0, 1_000_000)),
+    }
+    for k, v in DEFAULT_ESTIMATOR.items():
+        hi = 100 if k == "change_pct" else 10_000_000
+        lo = 0 if k == "change_pct" else (1 if isinstance(v, int) else 0.001)
+        out[k] = _num(src, k, v, lo, hi)
+    out["concurrency"] = int(out["concurrency"])
+    out["incremental_runs"] = int(out["incremental_runs"])
+    for k, v in DEFAULT_ROI.items():
+        out[k] = _num(src, k, v, 0, 100000)
+    return out
+
+
+def _band(inp: dict, cal: dict, a: dict, band: str, tok: dict) -> dict:
+    thr_x, retry_x, ai_x = _BANDS[band]
+    tables, incr = inp["tables"], inp["load_type"] == "incremental"
+    th = cal["table_hours"]
+    overhead = tables * th["full"][band]
+    volume = inp["total_gb"]
+    if incr:
+        overhead += tables * inp["incremental_runs"] * th["incremental"][band]
+        volume += inp["total_gb"] * inp["change_pct"] / 100 * inp["incremental_runs"]
+    thr = inp["gb_per_hour"] * SOURCE_PROFILES[inp["source"]]["factor"] * thr_x
+    fs = cal.get("failed_share") or 0.0
+    retry = 1 + retry_x * fs / (1 - fs)
+    hours = (overhead + volume / thr) * retry
+    dbus = hours * a["dbus_per_hour"]
+    compute = dbus * a["dbu_price"]
+    ai_in = (inp["sql_objects"] * tok["obj_in"] + inp["questions"] * tok["q_in"]) * ai_x
+    ai_out = (inp["sql_objects"] * tok["obj_out"] + inp["questions"] * tok["q_out"]) * ai_x
+    ai = ai_in / 1e6 * a["ai_in_price"] + ai_out / 1e6 * a["ai_out_price"]
+    return {"compute_hours": round(hours, 2), "elapsed_hours": round(hours / max(1, min(inp["concurrency"], tables)), 2),
+            "dbus": round(dbus, 1), "compute_cost": round(compute, 2), "ai_tokens": int(ai_in + ai_out),
+            "ai_cost": round(ai, 2), "total_cost": round(compute + ai, 2)}
+
+
+def _tokens(inp: dict, cal: dict) -> tuple[dict, list]:
+    """Tokens per SQL object / per question: measured means when the usage log has them."""
+    m = cal.get("ai_tokens") or {}
+    basis = []
+    conv, rev = m.get("ai_convert"), m.get("validate_review")
+    if conv:
+        obj_in = conv["in"] + (rev["in"] if rev else 0)
+        obj_out = conv["out"] + (rev["out"] if rev else 0)
+        basis.append({"name": "Tokens per SQL object (convert" + (" + review" if rev else "") + ")",
+                      "value": f"{obj_in:,} in / {obj_out:,} out", "source": "measured",
+                      "note": f"mean of {conv['calls']} conversion call(s) in wf_ai_usage_log"})
+    else:
+        obj_in, obj_out = inp["tokens_in_per_object"], inp["tokens_out_per_object"]
+        basis.append({"name": "Tokens per SQL object (convert + review)", "value": f"{int(obj_in):,} in / {int(obj_out):,} out",
+                      "source": "assumed", "note": "no conversion calls metered yet"})
+    chat = m.get("genie_chat") or m.get("finops_chat")
+    if chat:
+        q_in, q_out = chat["in"], chat["out"]
+        basis.append({"name": "Tokens per chat question", "value": f"{q_in:,} in / {q_out:,} out", "source": "measured",
+                      "note": f"mean of {chat['calls']} chat call(s) in wf_ai_usage_log"})
+    else:
+        q_in, q_out = inp["tokens_in_per_question"], inp["tokens_out_per_question"]
+        basis.append({"name": "Tokens per chat question", "value": f"{int(q_in):,} in / {int(q_out):,} out",
+                      "source": "assumed", "note": "no chat calls metered yet"})
+    return {"obj_in": obj_in, "obj_out": obj_out, "q_in": q_in, "q_out": q_out}, basis
+
+
+def roi(inp: dict, expected: dict) -> dict:
+    rate = inp["hourly_rate"]
+    manual_h = inp["tables"] * inp["manual_hours_per_table"] + inp["sql_objects"] * inp["manual_hours_per_object"]
+    studio_h = inp["tables"] * inp["studio_hours_per_table"] + inp["sql_objects"] * inp["studio_hours_per_object"]
+    # Same platform compute either way (conservative: manual reruns are not added).
+    manual = manual_h * rate + expected["compute_cost"]
+    studio = studio_h * rate + expected["compute_cost"] + expected["ai_cost"]
+    saved = manual - studio
+    return {"manual_hours": round(manual_h, 1), "studio_hours": round(studio_h, 1),
+            "manual_cost": round(manual, 2), "studio_cost": round(studio, 2),
+            "savings": round(saved, 2), "savings_pct": round(100 * saved / manual, 1) if manual else 0.0,
+            "hours_saved": round(manual_h - studio_h, 1),
+            "note": "Estimate from the editable effort assumptions shown; compute is assumed equal for both approaches."}
+
+
+def estimate_workload(src: dict | None, cal: dict, assumptions: dict | None) -> dict:
+    inp = clean_estimator_inputs(src)
+    a = clean_assumptions(assumptions or src)
+    tok, tok_basis = _tokens(inp, cal)
+    bands = {b: _band(inp, cal, a, b, tok) for b in _BANDS}
+    th = cal["table_hours"]
+    src_p = SOURCE_PROFILES[inp["source"]]
+    hist = "measured" if cal.get("measured") else "assumed"
+    basis = [
+        {"name": "Per-table run overhead (full load)", "source": hist,
+         "value": f"{th['full']['expected'] * 60:.1f} min (low {th['full']['low'] * 60:.1f} / high {th['full']['high'] * 60:.1f})",
+         "note": (f"sum of each stage's mean (p25 / p75) duration across {cal['successful_runs']} successful runs in wf_run_history"
+                  if cal.get("measured") else "no successful runs in wf_run_history yet")},
+        {"name": "Throughput", "source": "assumed",
+         "value": f"{inp['gb_per_hour']:g} GB/hour × {src_p['factor']:g} ({src_p['label']})",
+         "note": "run history records rows, not bytes, so GB/hour is an assumption; low uses 1.5×, high 0.5×"},
+        {"name": "Failed-run overhead", "source": "measured" if cal.get("successful_runs") else "assumed",
+         "value": f"{100 * (cal.get('failed_share') or 0):.1f}% of compute",
+         "note": "share of run time spent on failed runs; low ignores it, high doubles it"},
+        {"name": "DBU rate", "source": "assumed",
+         "value": f"{a['dbus_per_hour']:g} DBU/hour × ${a['dbu_price']:g}/DBU", "note": "same assumption as the cost estimate above"},
+        {"name": "AI price", "source": "assumed",
+         "value": f"${a['ai_in_price']:g} / ${a['ai_out_price']:g} per 1M input / output tokens", "note": "set to your contract price"},
+        *tok_basis,
+    ]
+    if inp["load_type"] == "incremental":
+        basis.insert(1, {"name": "Incremental runs", "source": "measured" if cal.get("incremental_measured") else "assumed",
+                         "value": f"{inp['incremental_runs']} runs × {inp['change_pct']:g}% of volume, "
+                                  f"{th['incremental']['expected'] * 60:.1f} min overhead each",
+                         "note": "after one initial full load" + ("" if cal.get("incremental_measured")
+                                                                   else "; overhead reuses the full-load stage durations")})
+    if cal.get("rows_per_hour"):
+        basis.append({"name": "Observed extract rate", "source": "measured", "value": f"{cal['rows_per_hour']:,} rows/hour",
+                      "note": "informational: history tables are small, so this mostly reflects per-run overhead"})
+    scen = []
+    ratio = inp["sql_objects"] / inp["tables"] if inp["tables"] else 0
+    for t, gb in SCENARIOS:
+        si = dict(inp, tables=t, total_gb=gb, sql_objects=int(round(t * ratio)))
+        b = {k: _band(si, cal, a, k, tok) for k in ("low", "expected", "high")}
+        scen.append({"tables": t, "total_gb": gb, "sql_objects": si["sql_objects"], "low": b["low"]["total_cost"],
+                     "expected": b["expected"]["total_cost"], "high": b["high"]["total_cost"],
+                     "compute_hours": b["expected"]["compute_hours"], "elapsed_hours": b["expected"]["elapsed_hours"],
+                     "roi_savings": roi(si, b["expected"])["savings"]})
+    return {"kind": "estimate", "inputs": inp, "assumptions": a, "range": bands, "basis": basis,
+            "roi": roi(inp, bands["expected"]), "scenarios": scen,
+            "calibrated_from_history": bool(cal.get("measured")),
+            "sources": [{"key": k, "label": v["label"], "factor": v["factor"]} for k, v in SOURCE_PROFILES.items()]}

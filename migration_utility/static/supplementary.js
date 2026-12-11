@@ -506,7 +506,7 @@ window.genieSendMessage=function(){
         if(!d||!d.handled){_genieRoute();return;}
         if(_selectedEndpoint)_fmMessages.push({role:'user',content:text},{role:'assistant',content:d.answer||''});
         var kind=d.mode==='actual'?' · actual list-price cost (system.billing)':d.mode==='estimate'?' · estimated from run time':'';
-        var tag='<div style="font-size:9px;color:#059669;margin-top:6px;font-weight:700;">FinOps — migration workloads only'+kind+(d.model?' · '+d.model:'')+'</div>';
+        var tag='<div style="font-size:9px;color:#059669;margin-top:6px;font-weight:700;">FinOps — migration workloads only'+(d.period_label?' · '+String(d.period_label).replace(/[<>&]/g,''):'')+kind+(d.model?' · '+d.model:'')+'</div>';
         _renderBotText(botId,d.answer||'',tag);
         _setDone(turn);
       }).catch(function(){if(_guardTurn(turn))_genieRoute();});

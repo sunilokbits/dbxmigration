@@ -420,6 +420,11 @@ def _fm_chat_sdk_override():
             response_text = str(raw_content)
         usage = resp.get("usage") or {}
         actual_total = usage.get("total_tokens", 0) or (usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0))
+        try:
+            import ai_usage
+            ai_usage.record("genie_chat", endpoint_name, usage)
+        except Exception:
+            pass
 
         # Build response
         result = {"text": response_text,

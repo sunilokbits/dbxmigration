@@ -50,7 +50,8 @@ class TestFinopsPure(unittest.TestCase):
         self.assertTrue(any("system.billing" in r for r in s["recommendations"]))
 
     def test_assumptions_are_clamped(self):
-        self.assertEqual(fo.clean_assumptions({"dbu_price": "-1", "dbus_per_hour": "abc"}), fo.DEFAULT_ASSUMPTIONS)
+        self.assertEqual(fo.clean_assumptions({"dbu_price": "-1", "dbus_per_hour": "abc"}),
+                         dict(fo.DEFAULT_ASSUMPTIONS, **fo.DEFAULT_AI_PRICES))
         self.assertEqual(fo.clean_assumptions({"dbu_price": "0.7"})["dbu_price"], 0.7)
 
     def test_billing_summary_maps_pipelines_to_tables(self):
@@ -151,7 +152,7 @@ class TestFinopsRoutes(unittest.TestCase):
     def test_ask_answers_with_scoped_context(self, *_):
         captured = {}
 
-        def chat(payload, model):
+        def chat(payload, model, **kw):
             captured.update(payload=payload, model=model)
             return "Migration cost $3.50", None
         with patch("routes.finops._rows", side_effect=fake_rows(False)), patch("ai_converter._invoke_chat", side_effect=chat):

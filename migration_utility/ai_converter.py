@@ -232,9 +232,10 @@ def tidy_code(code: str) -> str:
     return text + "\n"
 
 
-def _invoke_chat(payload: dict, model: str):
+def _invoke_chat(payload: dict, model: str, feature: str = "ai_convert"):
     """POST a chat payload to a Databricks serving endpoint; returns (text, raw_response).
-    Shared by ai_convert and the Deploy page's AI validation review."""
+    Shared by ai_convert, the Deploy page's AI validation review and FinOps chat;
+    ``feature`` labels the call in the AI usage meter (FinOps page)."""
     from config_cache import get_config, get_serving_endpoint_token
     host = (get_config().get("databricks_host") or "").strip().rstrip("/")
     # Serving endpoints declared as app.yml resources get CAN_QUERY
@@ -265,6 +266,11 @@ def _invoke_chat(payload: dict, model: str):
         w = WorkspaceClient()
         raw = w.api_client.do("POST", f"/serving-endpoints/{model}/invocations", body=payload)
         resp = json.loads(raw.content) if hasattr(raw, "content") else raw
+    try:
+        import ai_usage
+        ai_usage.record(feature, model, resp.get("usage") if isinstance(resp, dict) else None)
+    except Exception:
+        pass
     choices = resp.get("choices", [])
 
     # Handle array content (reasoning models)
