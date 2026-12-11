@@ -1,0 +1,100 @@
+/* ═══════════════════════════════════════════════════════════════════════════
+   ANALYTICS PAGES — Reports, Progress Tracker, Schema Comparison,
+   Reconciliation Report, Data Quality (panes carry class "ms-analytics").
+   Same visual language as Job Manager: white KPI tiles with a colour stripe,
+   clean chart cards, readable tables. Chart styling: static/analytics-theme.js.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* main.css's :root block never applies (its file starts with a double-encoded
+   BOM, so the selector is invalid). Define the palette for these pages so the
+   var(--green-light) etc. used by their badges and tiles actually resolve. */
+.ms-analytics {
+  --blue:#2563EB; --blue-light:#EFF6FF; --blue-border:#93C5FD; --blue-fg:#1D4ED8;
+  --green:#059669; --green-light:#ECFDF5; --green-border:#6EE7B7; --green-fg:#047857;
+  --red:#DC2626; --red-light:#FEF2F2; --red-border:#FCA5A5; --red-fg:#B91C1C;
+  --amber:#D97706; --amber-light:#FFFBEB; --amber-border:#FCD34D; --amber-fg:#92400E;
+  --purple:#7C3AED;
+  --surface:#FFFFFF; --surface-1:#F3F4F6; --surface-2:#F3F4F6; --surface-3:#EBEDF0;
+  --border:#E2E5EA; --border-2:#CBD1D9;
+  --t1:#1A1F36; --t2:#3C4257; --t3:#6B7385; --t4:#A0A8B8;
+  --r-xs:4px; --r-sm:6px; --r:10px; --r-lg:14px; --r-xl:20px;
+  --font-mono:'JetBrains Mono','SF Mono','Cascadia Code',Consolas,monospace;
+}
+
+/* ── Page header strip ─────────────────────────────────────────────────── */
+.ms-analytics .ma-live { display:flex; align-items:center; gap:8px; margin-left:auto; font-size:11px; color:var(--t3); }
+.ms-analytics .ma-live-dot { width:8px; height:8px; border-radius:50%; background:#10B981; box-shadow:0 0 0 3px rgba(16,185,129,.18); }
+
+/* ── KPI tiles (white, coloured stripe, coloured value) ────────────────── */
+.ms-analytics .kpi-card {
+  background:#fff !important; color:var(--t1); border:1px solid #E8ECEF; border-radius:12px;
+  padding:14px 16px 13px 18px !important; box-shadow:0 1px 2px rgba(26,31,54,.04);
+  transition:transform .15s ease, box-shadow .15s ease, border-color .15s ease;
+  --kc:#94A3B8; --kt:#F1F5F9;
+}
+.ms-analytics .kpi-card::before { content:''; position:absolute; left:0; top:0; bottom:0; width:4px; background:var(--kc); }
+.ms-analytics .kpi-card::after { display:none; }
+.ms-analytics .kpi-card:hover { transform:translateY(-2px); box-shadow:0 8px 22px rgba(26,31,54,.08); border-color:#DDE1E7; }
+.ms-analytics .kpi-card[onclick] { cursor:pointer; }
+.ms-analytics .kpi-card.ma-on { border-color:var(--kc); box-shadow:0 0 0 2px color-mix(in srgb, var(--kc) 22%, transparent); }
+.ms-analytics .kpi-card .kpi-label { color:var(--t3); font-size:10px; letter-spacing:.07em; margin-bottom:2px; }
+.ms-analytics .kpi-card .kpi-value { color:var(--kc); font-size:26px !important; line-height:1.2; }
+.ms-analytics .kpi-card .kpi-sub { color:var(--t4); font-size:10.5px; margin-top:1px; }
+.ms-analytics .kpi-card .kpi-icon { background:var(--kt); width:34px; height:34px; top:12px; right:12px; }
+.ms-analytics .kpi-card .kpi-icon svg { stroke:var(--kc); }
+.ms-analytics .kpi-card .progress-bar-wrap { background:var(--kt) !important; height:6px; border-radius:99px; overflow:hidden; }
+.ms-analytics .kpi-card .progress-bar-fill { background:var(--kc) !important; height:100%; border-radius:99px; transition:width .6s ease; }
+.ms-analytics .kpi-indigo { --kc:#1A1F36; --kt:#EEF0F6; }
+.ms-analytics .kpi-blue   { --kc:#D30E8B; --kt:#FCE7F3; }
+.ms-analytics .kpi-green  { --kc:#059669; --kt:#D1FAE5; }
+.ms-analytics .kpi-red    { --kc:#DC2626; --kt:#FEE2E2; }
+.ms-analytics .kpi-amber  { --kc:#D97706; --kt:#FEF3C7; }
+.ms-analytics .kpi-purple { --kc:#7C3AED; --kt:#EDE9FE; }
+.ms-analytics .kpi-teal   { --kc:#0D9488; --kt:#CCFBF1; }
+.ms-analytics .kpi-rose   { --kc:#E11D48; --kt:#FFE4E6; }
+.ms-analytics .kpi-indigo .kpi-value { color:var(--t1); }
+
+/* ── Cards ─────────────────────────────────────────────────────────────── */
+.ms-analytics .card { border-radius:14px !important; padding:16px 18px !important; }
+.ms-analytics .card:hover { box-shadow:0 6px 20px rgba(26,31,54,.07) !important; transform:none; }
+.ms-analytics .card-lb { border-left:1px solid #E8ECEF !important; position:relative; overflow:hidden; }
+.ms-analytics .card-lb::after { content:''; position:absolute; left:0; right:0; top:0; height:3px; background:var(--lb,#CBD5E1); opacity:.85; }
+.ms-analytics .card-lb-blue   { --lb:linear-gradient(90deg,#2563EB,#60A5FA); }
+.ms-analytics .card-lb-green  { --lb:linear-gradient(90deg,#059669,#34D399); }
+.ms-analytics .card-lb-red    { --lb:linear-gradient(90deg,#DC2626,#F87171); }
+.ms-analytics .card-lb-amber  { --lb:linear-gradient(90deg,#D97706,#FBBF24); }
+.ms-analytics .card-lb-purple { --lb:linear-gradient(90deg,#7C3AED,#A78BFA); }
+.ms-analytics .card-lb-indigo { --lb:linear-gradient(90deg,#AF1C86,#D30E8B); }
+.ms-analytics .card > .card-hd:only-child { margin-bottom:0; }
+.ms-analytics .card-title { font-size:13px !important; font-weight:700; color:var(--t1); }
+.ms-analytics .ma-sub { font-size:10.5px; font-weight:500; color:var(--t4); margin-left:6px; }
+.ms-analytics .ma-hint { font-size:10.5px; color:var(--t4); margin-left:auto; display:flex; align-items:center; gap:4px; }
+
+/* Chart containers: a touch of breathing room, and an empty-state overlay. */
+.ms-analytics canvas { transition:opacity .25s ease; }
+.ms-analytics .ma-empty { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; font-size:12px; color:var(--t4); background:linear-gradient(#fff,#FAFBFC); border-radius:10px; pointer-events:none; }
+.ms-analytics .ma-empty b { color:var(--t3); font-size:12.5px; }
+
+/* ── Filters & inputs ──────────────────────────────────────────────────── */
+.ms-analytics .inp, .ms-analytics select.inp { border-radius:8px; border-color:#E2E5EA; transition:border-color .15s, box-shadow .15s; }
+.ms-analytics .inp:focus { border-color:#D30E8B; box-shadow:0 0 0 3px rgba(211,14,139,.12); outline:none; }
+
+/* ── Tables ────────────────────────────────────────────────────────────── */
+.ms-analytics table thead tr { background:#F8FAFC !important; border-bottom:1px solid #E8ECEF !important; }
+.ms-analytics table thead th { color:var(--t4) !important; font-size:10px !important; letter-spacing:.06em; font-weight:700 !important; position:sticky; top:0; background:#F8FAFC; z-index:1; }
+.ms-analytics table tbody tr { transition:background .12s; border-bottom:1px solid #F1F3F6 !important; }
+.ms-analytics table tbody tr:hover { background:#FDF4FA !important; }
+.ms-analytics table tbody td { color:var(--t2); }
+
+/* ── Progress Tracker: overall bar ─────────────────────────────────────── */
+.ms-analytics #mptProgressBar { box-shadow:0 0 12px rgba(16,185,129,.35); }
+
+/* ── Data Quality score ring + tiles ───────────────────────────────────── */
+/* The ring is drawn at 2× for sharpness (dqDrawScoreRing); pin its CSS size. */
+.ms-analytics #dqScoreRing { width:120px !important; height:120px !important; filter:drop-shadow(0 4px 10px rgba(26,31,54,.08)); }
+.ms-analytics .ma-tiles > div { transition:transform .15s ease, box-shadow .15s ease; }
+.ms-analytics .ma-tiles > div:hover { transform:translateY(-2px); box-shadow:0 6px 16px rgba(26,31,54,.07); }
+
+@media (max-width:1100px) {
+  .ms-analytics .ma-grid-2 { grid-template-columns:1fr !important; }
+}

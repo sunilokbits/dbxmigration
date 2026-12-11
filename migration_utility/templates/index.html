@@ -8,6 +8,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/static/main.css?v=58">
 <link rel="stylesheet" href="/static/supplementary.css?v=50">
+<link rel="stylesheet" href="/static/analytics.css?v=1">
 <style>
   /* Force light sidebar - overrides all cached CSS */
   /* Insight brand palette (sampled from insight.com's own logo mark):
@@ -2678,7 +2679,7 @@
     <!-- ═══════════════════════════════════════════════════════════════════
          REPORTS & ANALYTICS PANE
          ═══════════════════════════════════════════════════════════════════ -->
-    <div id="pane-wf-reports" class="tab-pane" style="flex-direction:column;">
+    <div id="pane-wf-reports" class="tab-pane ms-analytics" style="flex-direction:column;">
         <!-- Breadcrumb -->
         <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;">
           <button class="btn btn-ghost btn-xs" onclick="switchTab('wf-dashboard',G('nav-wf-dashboard'))" style="padding:4px 8px;">
@@ -2702,6 +2703,7 @@
                 <option value="extract">Extract</option>
                 <option value="landing_to_bronze">Landing → Bronze</option>
                 <option value="bronze_to_silver">Bronze → Silver</option>
+                <option value="dlt_bronze_silver">SDP Bronze+Silver</option>
               </select>
               <select class="inp" id="rptFilterStatus" style="width:130px;font-size:11px;" onchange="rptRefresh()">
                 <option value="">All Statuses</option>
@@ -2725,38 +2727,43 @@
 
         <!-- KPI Summary Row -->
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;">
-          <div class="kpi-card kpi-indigo">
+          <div class="kpi-card kpi-indigo" onclick="rptKpiFilter('')" title="Show all jobs">
             <div class="kpi-icon"><svg viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="14" rx="2" ry="2"/><path d="M16 21V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v16"/></svg></div>
             <div class="kpi-label">Total Jobs</div>
             <div class="kpi-value" id="rptKpiTotal">0</div>
+            <div class="kpi-sub" id="rptKpiTotalSub">&nbsp;</div>
           </div>
-          <div class="kpi-card kpi-green">
+          <div class="kpi-card kpi-green" data-st="success" onclick="rptKpiFilter('success')" title="Show succeeded jobs">
             <div class="kpi-icon"><svg viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 11-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg></div>
             <div class="kpi-label">Success</div>
             <div class="kpi-value" id="rptKpiSuccess">0</div>
+            <div class="kpi-sub" id="rptKpiSuccessSub">&nbsp;</div>
           </div>
-          <div class="kpi-card kpi-red">
+          <div class="kpi-card kpi-red" data-st="failed" onclick="rptKpiFilter('failed')" title="Show failed jobs">
             <div class="kpi-icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg></div>
             <div class="kpi-label">Failed</div>
             <div class="kpi-value" id="rptKpiFailed">0</div>
+            <div class="kpi-sub" id="rptKpiFailedSub">&nbsp;</div>
           </div>
           <div class="kpi-card kpi-blue">
             <div class="kpi-icon"><svg viewBox="0 0 24 24"><line x1="12" y1="20" x2="12" y2="10"/><line x1="18" y1="20" x2="18" y2="4"/><line x1="6" y1="20" x2="6" y2="16"/></svg></div>
             <div class="kpi-label">Success Rate</div>
             <div class="kpi-value" id="rptKpiRate">—</div>
+            <div class="kpi-sub" id="rptKpiRateSub">&nbsp;</div>
           </div>
-          <div class="kpi-card kpi-amber">
+          <div class="kpi-card kpi-amber" data-st="running" onclick="rptKpiFilter('running')" title="Show running jobs">
             <div class="kpi-icon"><svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 11-2.12-9.36L23 10"/></svg></div>
             <div class="kpi-label">Running</div>
             <div class="kpi-value" id="rptKpiRunning">0</div>
+            <div class="kpi-sub" id="rptKpiRunningSub">&nbsp;</div>
           </div>
         </div>
 
         <!-- Charts Row 1 -->
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+        <div class="ma-grid-2" style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
           <div class="card card-lb card-lb-green">
             <div class="card-hd">
-              <div class="card-title">Jobs by Status</div>
+              <div class="card-title">Jobs by Status</div><span class="ma-hint">click a slice to filter</span>
             </div>
             <div style="position:relative;height:280px;">
               <canvas id="rptChartStatusPie"></canvas>
@@ -2764,7 +2771,7 @@
           </div>
           <div class="card card-lb card-lb-purple">
             <div class="card-hd">
-              <div class="card-title">Jobs by Stage</div>
+              <div class="card-title">Jobs by Stage</div><span class="ma-hint">click a bar to filter</span>
             </div>
             <div style="position:relative;height:280px;">
               <canvas id="rptChartStageBar"></canvas>
@@ -2773,10 +2780,10 @@
         </div>
 
         <!-- Charts Row 2 -->
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+        <div class="ma-grid-2" style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
           <div class="card card-lb card-lb-blue">
             <div class="card-hd">
-              <div class="card-title">Run History (Timeline)</div>
+              <div class="card-title">Run History</div><span class="ma-hint">runs per day in the selected period</span>
             </div>
             <div style="position:relative;height:280px;">
               <canvas id="rptChartTimeline"></canvas>
@@ -2784,7 +2791,7 @@
           </div>
           <div class="card card-lb card-lb-amber">
             <div class="card-hd">
-              <div class="card-title">Load Type Distribution</div>
+              <div class="card-title">Load Type Distribution</div><span class="ma-hint">full vs incremental jobs</span>
             </div>
             <div style="position:relative;height:280px;">
               <canvas id="rptChartLoadType"></canvas>
@@ -2860,7 +2867,7 @@
     <!-- ═══════════════════════════════════════════════════════════════════
          MIGRATION PROGRESS TRACKER PANE
          ═══════════════════════════════════════════════════════════════════ -->
-    <div id="pane-wf-progress" class="tab-pane" style="flex-direction:column;">
+    <div id="pane-wf-progress" class="tab-pane ms-analytics" style="flex-direction:column;">
         <!-- Breadcrumb -->
         <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;">
           <button class="btn btn-ghost btn-xs" onclick="switchTab('wf-dashboard',G('nav-wf-dashboard'))" style="padding:4px 8px;">
@@ -2932,11 +2939,11 @@
         </div>
 
         <!-- Stage Progress Chart + Table Row -->
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+        <div class="ma-grid-2" style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
           <!-- Migration Funnel Chart -->
           <div class="card card-lb card-lb-green">
             <div class="card-hd">
-              <div class="card-title">Migration Funnel</div>
+              <div class="card-title">Migration Funnel</div><span class="ma-hint">tables reaching each layer</span>
             </div>
             <div style="position:relative;height:280px;">
               <canvas id="mptFunnelChart"></canvas>
@@ -2945,7 +2952,7 @@
           <!-- Completion Over Time -->
           <div class="card card-lb card-lb-blue">
             <div class="card-hd">
-              <div class="card-title">Completion Over Time</div>
+              <div class="card-title">Completion Over Time</div><span class="ma-hint">cumulative tables in Silver</span>
             </div>
             <div style="position:relative;height:280px;">
               <canvas id="mptTimelineChart"></canvas>
@@ -3343,7 +3350,7 @@
     <!-- ═══════════════════════════════════════════════════════════════════════
          DATA QUALITY DASHBOARD PANE
          ═══════════════════════════════════════════════════════════════════════ -->
-    <div id="pane-wf-dq" class="tab-pane" style="flex-direction:column;">
+    <div id="pane-wf-dq" class="tab-pane ms-analytics" style="flex-direction:column;">
         <!-- Breadcrumb -->
         <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;">
           <button class="btn btn-ghost btn-xs" onclick="switchTab('wf-dashboard',G('nav-wf-dashboard'))" style="padding:4px 8px;">
@@ -3374,7 +3381,7 @@
                 <span style="font-size:9px;text-transform:uppercase;font-weight:700;color:var(--t4);">Quality</span>
               </div>
             </div>
-            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;flex:1;">
+            <div class="ma-tiles" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;flex:1;">
               <div style="padding:14px;background:linear-gradient(135deg,#EFF6FF,#DBEAFE);border-radius:var(--r);text-align:center;border:1px solid rgba(59,130,246,.15);">
                 <div style="font-size:10px;text-transform:uppercase;font-weight:700;color:var(--blue-fg);">Tables Checked</div>
                 <div style="font-size:22px;font-weight:800;color:var(--blue);" id="dqTablesChecked">0</div>
@@ -3404,13 +3411,13 @@
         </div>
 
         <!-- Quality Dimensions Charts -->
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+        <div class="ma-grid-2" style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
           <div class="card card-lb card-lb-purple">
-            <div class="card-hd"><div class="card-title">Quality by Dimension</div></div>
+            <div class="card-hd"><div class="card-title">Quality by Dimension</div><span class="ma-hint">share of tables passing</span></div>
             <div style="position:relative;height:280px;"><canvas id="dqDimensionChart"></canvas></div>
           </div>
           <div class="card card-lb card-lb-blue">
-            <div class="card-hd"><div class="card-title">Quality Trend (Last 30 Days)</div></div>
+            <div class="card-hd"><div class="card-title">Quality Trend</div><span class="ma-hint">average score per day · last 30 days</span></div>
             <div style="position:relative;height:280px;"><canvas id="dqTrendChart"></canvas></div>
           </div>
         </div>
@@ -3472,7 +3479,7 @@
     <!-- ═══════════════════════════════════════════════════════════════════════
          SCHEMA COMPARISON PANE
          ═══════════════════════════════════════════════════════════════════════ -->
-    <div id="pane-wf-schema" class="tab-pane" style="flex-direction:column;">
+    <div id="pane-wf-schema" class="tab-pane ms-analytics" style="flex-direction:column;">
         <!-- Breadcrumb -->
         <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;">
           <button class="btn btn-ghost btn-xs" onclick="switchTab('wf-dashboard',G('nav-wf-dashboard'))" style="padding:4px 8px;">
@@ -3537,13 +3544,13 @@
         </div>
 
         <!-- Charts Row -->
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+        <div class="ma-grid-2" style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
           <div class="card card-lb card-lb-green">
-            <div class="card-hd"><div class="card-title">Match Overview</div></div>
+            <div class="card-hd"><div class="card-title">Match Overview</div><span class="ma-hint">tables matching vs differing</span></div>
             <div style="position:relative;height:280px;"><canvas id="scMatchChart"></canvas></div>
           </div>
           <div class="card card-lb card-lb-red">
-            <div class="card-hd"><div class="card-title">Difference Types</div></div>
+            <div class="card-hd"><div class="card-title">Difference Types</div><span class="ma-hint">columns by kind of difference</span></div>
             <div style="position:relative;height:280px;"><canvas id="scDiffTypeChart"></canvas></div>
           </div>
         </div>
@@ -3628,7 +3635,7 @@
     <!-- ═══════════════════════════════════════════════════════════════════════
          RECONCILIATION REPORT PANE
          ═══════════════════════════════════════════════════════════════════════ -->
-    <div id="pane-wf-recon" class="tab-pane" style="flex-direction:column;">
+    <div id="pane-wf-recon" class="tab-pane ms-analytics" style="flex-direction:column;">
         <!-- Breadcrumb -->
         <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;">
           <button class="btn btn-ghost btn-xs" onclick="switchTab('wf-dashboard',G('nav-wf-dashboard'))" style="padding:4px 8px;">
@@ -3683,13 +3690,13 @@
         </div>
 
         <!-- Charts Row -->
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
-          <div class="card">
-            <div class="card-hd"><div class="card-title">Pass / Warn / Fail</div></div>
+        <div class="ma-grid-2" style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+          <div class="card card-lb card-lb-green">
+            <div class="card-hd"><div class="card-title">Pass / Warn / Fail</div><span class="ma-hint">click a slice to filter the details</span></div>
             <div style="position:relative;height:280px;"><canvas id="rcStatusChart"></canvas></div>
           </div>
           <div class="card card-lb card-lb-amber">
-            <div class="card-hd"><div class="card-title">Variance % by Column</div></div>
+            <div class="card-hd"><div class="card-title">Variance % by Column</div><span class="ma-hint">top 20 columns by variance</span></div>
             <div style="position:relative;height:280px;"><canvas id="rcVarianceChart"></canvas></div>
           </div>
         </div>
@@ -4234,7 +4241,7 @@
         <button class="btn btn-ghost btn-xs" onclick="dmShowCreateViewDialog()" style="font-size:10px;color:#F59E0B;border:1px solid #F59E0B44;border-radius:6px;padding:2px 8px;">+ Create View</button>
         <button class="btn btn-ghost btn-xs" onclick="dmLoadViews()" style="font-size:10px;color:#F59E0B;border:1px solid #F59E0B44;border-radius:6px;padding:2px 8px;">👁 Load Views</button>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+      <div class="ma-grid-2" style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
         <!-- Facts -->
         <div>
           <div style="font-size:11px;font-weight:700;color:#3B82F6;margin-bottom:6px;text-transform:uppercase;letter-spacing:.08em;">
@@ -4613,10 +4620,11 @@
 <script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js" defer onerror="console.warn('D3 CDN failed to load')"></script>
 <!-- Chart.js for Reports & Analytics -->
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer onerror="console.warn('Chart.js CDN failed to load')"></script>
+<script src="/static/analytics-theme.js?v=1" defer></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js" defer onerror="console.warn('JSZip CDN failed to load')"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.2/jspdf.umd.min.js" defer onerror="console.warn('jsPDF CDN failed to load')"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.4/jspdf.plugin.autotable.min.js" defer onerror="console.warn('jsPDF autotable CDN failed to load')"></script>
-<script src="/static/reports.js?v=23"></script>
+<script src="/static/reports.js?v=24"></script>
 
 <!-- ═══════ ACCELERATOR VIDEO MODAL ═══════ -->
 <div class="vid-overlay" id="vidOverlay" onclick="if(event.target===this)closeAcceleratorVideo()">

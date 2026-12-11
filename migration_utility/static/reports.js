@@ -13,6 +13,25 @@ const RPT_COLORS = {
 const RPT_STATUS_LABELS = { success:'Success', failed:'Failed', running:'Running', created:'Created' };
 const RPT_STAGE_LABELS  = { extract:'Extract', landing_to_bronze:'Landing→Bronze', bronze_to_silver:'Bronze→Silver', dlt_bronze_silver:'SDP Bronze+Silver' };
 
+/* Click a slice/bar to toggle the matching <select> filter, then re-render. */
+function maChartFilter(chart, selectId, values, after){
+  if(!chart) return;
+  chart.options.onClick = (evt, els) => {
+    if(!els || !els.length) return;
+    const v = values[els[0].index], sel = G(selectId);
+    if(v==null || !sel) return;
+    sel.value = sel.value===v ? '' : v;
+    after && after();
+  };
+  chart.options.onHover = (evt, els) => { const t=evt.native&&evt.native.target; if(t) t.style.cursor = els && els.length ? 'pointer' : 'default'; };
+  chart.update('none');
+}
+function rptKpiFilter(status){
+  const sel = G('rptFilterStatus'); if(!sel) return;
+  sel.value = (status && sel.value!==status) ? status : '';
+  rptRefresh();
+}
+
 function rptDestroyCharts(){
   Object.values(rptCharts).forEach(c=>{ if(c&&c.destroy) c.destroy(); });
   rptCharts = {};
@@ -81,6 +100,14 @@ async function rptRefresh(){
   G('rptKpiFailed').textContent  = failed;
   G('rptKpiRate').textContent    = rate;
   G('rptKpiRunning').textContent = running;
+  const allJobs = rptData.jobs.length;
+  const setSub = (id, txt) => { const e=G(id); if(e) e.textContent = txt; };
+  setSub('rptKpiTotalSub', total===allJobs ? (new Set(jobs.map(j=>j.table_name||j.full_table)).size+' tables') : ('of '+allJobs+' jobs'));
+  setSub('rptKpiSuccessSub', total ? Math.round(success/total*100)+'% of jobs' : 'no jobs yet');
+  setSub('rptKpiFailedSub', failed ? 'needs attention' : 'none failing');
+  setSub('rptKpiRateSub', runs.length+' runs in period');
+  setSub('rptKpiRunningSub', running ? 'live now' : 'idle');
+  document.querySelectorAll('#pane-wf-reports .kpi-card[data-st]').forEach(t=>t.classList.toggle('ma-on', !!status && t.dataset.st===status));
 
   rptDestroyCharts();
   rptRenderStatusPie(statusCounts);
@@ -91,8 +118,9 @@ async function rptRefresh(){
 }
 
 function rptRenderStatusPie(counts){
-  const labels = [], data = [], colors = [];
+  const labels = [], data = [], colors = [], keys = [];
   for(const [k,v] of Object.entries(counts)){
+    keys.push(k);
     labels.push(RPT_STATUS_LABELS[k]||k);
     data.push(v);
     colors.push(RPT_COLORS[k]||'#94A3B8');
@@ -104,13 +132,15 @@ function rptRenderStatusPie(counts){
     data: { labels, datasets: [{ data, backgroundColor: colors, borderWidth: 2, borderColor:'#fff' }] },
     options: { responsive:true, maintainAspectRatio:false, plugins:{ legend:{ position:'bottom', labels:{ padding:12, usePointStyle:true, font:{ size:11 } } } } }
   });
+  maChartFilter(rptCharts.statusPie, 'rptFilterStatus', keys, rptRefresh);
 }
 
 function rptRenderStageBar(jobs){
   const stageCounts = {};
   jobs.forEach(j => { stageCounts[j.stage] = (stageCounts[j.stage]||0)+1; });
-  const labels = [], data = [], colors = [];
+  const labels = [], data = [], colors = [], keys = [];
   for(const [k,v] of Object.entries(stageCounts)){
+    keys.push(k);
     labels.push(RPT_STAGE_LABELS[k]||k);
     data.push(v);
     colors.push(RPT_COLORS[k]||'#94A3B8');
@@ -122,6 +152,7 @@ function rptRenderStageBar(jobs){
     data: { labels, datasets: [{ label:'Jobs', data, backgroundColor: colors, borderRadius:6, barPercentage:0.6 }] },
     options: { responsive:true, maintainAspectRatio:false, plugins:{ legend:{ display:false } }, scales:{ y:{ beginAtZero:true, ticks:{ stepSize:1, font:{ size:11 } } }, x:{ ticks:{ font:{ size:11 } } } } }
   });
+  maChartFilter(rptCharts.stageBar, 'rptFilterStage', keys, rptRefresh);
 }
 
 function rptRenderTimeline(runs){
@@ -135,11 +166,12 @@ function rptRenderTimeline(runs){
     byDate[d][s] = (byDate[d][s]||0) + 1;
   });
   const dates = Object.keys(byDate).sort();
+  const fmtDay = d => { const t = new Date(d+'T00:00:00'); return isNaN(t) ? d : t.toLocaleDateString('en-US',{month:'short',day:'numeric'}); };
   const ctx = G('rptChartTimeline').getContext('2d');
   rptCharts.timeline = new Chart(ctx, {
     type: 'line',
     data: {
-      labels: dates.length ? dates : ['No Data'],
+      labels: dates.length ? dates.map(fmtDay) : ['No Data'],
       datasets: [
         { label:'Success', data: dates.map(d=>byDate[d].success), borderColor:RPT_COLORS.success, backgroundColor:'rgba(5,150,105,.1)', fill:true, tension:.3, pointRadius:3 },
         { label:'Failed',  data: dates.map(d=>byDate[d].failed),  borderColor:RPT_COLORS.failed,  backgroundColor:'rgba(220,38,38,.1)',  fill:true, tension:.3, pointRadius:3 },
@@ -184,8 +216,14 @@ function rptRenderDetailTable(jobs){
     <td style="padding:8px 10px;color:var(--t2);">${j.load_type||'full'}</td>
     <td style="padding:8px 10px;text-align:center;">${statusBadge(j.status)}</td>
     <td style="padding:8px 10px;text-align:center;">${j.run_count||0}</td>
-    <td style="padding:8px 10px;text-align:center;font-size:11px;color:var(--t3);">${j.last_run_at||'—'}</td>
+    <td style="padding:8px 10px;text-align:center;font-size:11px;color:var(--t3);" title="${j.last_run_at||''}">${rptFmtTs(j.last_run_at)}</td>
   </tr>`).join('');
+}
+
+function rptFmtTs(v){
+  if(!v) return '—';
+  const t = new Date(String(v).replace(' ','T'));
+  return isNaN(t) ? String(v) : t.toLocaleString('en-US',{month:'short',day:'numeric',year:'numeric',hour:'2-digit',minute:'2-digit'});
 }
 
 function rptGetFilteredJobs(){
@@ -1708,6 +1746,7 @@ function rcRenderStatusChart(pass,warn,fail){
     data:{labels:['Pass','Warn','Fail'],datasets:[{data:[pass,warn,fail],backgroundColor:['rgba(16,185,129,.7)','rgba(245,158,11,.7)','rgba(239,68,68,.7)'],borderWidth:2,borderColor:'var(--surface-1)'}]},
     options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom',labels:{font:{size:12},padding:16}}}}
   });
+  maChartFilter(rcStatusChart, 'rcFilterStatus', ['PASS','WARN','FAIL'], rcFilterTable);
 }
 
 function rcRenderVarianceChart(rows){
@@ -1934,6 +1973,7 @@ function scRenderDiffTypeChart(diffs){
     },
     options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{y:{beginAtZero:true,ticks:{stepSize:1}}}}
   });
+  maChartFilter(scDiffTypeChart, 'scFilterType', ['type_mismatch','nullable_diff','missing_col','extra_col','match'], scFilterDiffs);
 }
 
 function scDiffBadge(type){
