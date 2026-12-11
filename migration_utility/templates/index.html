@@ -8,7 +8,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/static/main.css?v=59">
 <link rel="stylesheet" href="/static/supplementary.css?v=50">
-<link rel="stylesheet" href="/static/analytics.css?v=3">
+<link rel="stylesheet" href="/static/analytics.css?v=4">
 <style>
   /* Force light sidebar - overrides all cached CSS */
   /* Insight brand palette (sampled from insight.com's own logo mark):
@@ -1201,7 +1201,7 @@
     </div>
 
     <!-- ═══════════ WORKFLOW MANAGER — SETTINGS ═══════════ -->
-    <div id="pane-wf-settings" class="tab-pane">
+    <div id="pane-wf-settings" class="tab-pane ms-analytics ms-page">
       <!-- Page Header -->
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;">
         <button class="btn btn-ghost btn-xs" onclick="switchTab('wf-dashboard',G('nav-wf-dashboard'))" style="padding:4px 8px;">
@@ -1241,32 +1241,41 @@
         &#10003; Configuration saved to <strong>deployconfig.json</strong> successfully!
       </div>
 
-      <!-- === STATUS OVERVIEW RIBBON === -->
+      <!-- === CONFIGURATION HEALTH: readiness ring + one tile per section (click to open it) === -->
+      <div class="cfg-health">
+        <div class="cfg-health-sum" title="Sections with every required field filled in">
+          <div class="cfg-health-ring" id="cfgHealthRing"><div class="cfg-health-hole"><b id="cfgHealthPct">0%</b><span>configured</span></div></div>
+          <div>
+            <div class="cfg-health-t" id="cfgHealthCount">0 of 6 sections complete</div>
+            <div class="cfg-health-s" id="cfgHealthNext">Fill in each section below, then Save.</div>
+          </div>
+        </div>
       <div class="cfg-status-ribbon">
-        <div class="cfg-status-pill" id="cfgStatAzure" onclick="cfgToggleAccordion('cfgAccAzure')" style="--pill-c:var(--blue);">
+        <div class="cfg-status-pill" id="cfgStatAzure" data-label="Azure" onclick="cfgOpenSection('cfgAccAzure')" style="--pill-c:var(--blue);">
           <svg class="cfg-pill-ico" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z"/></svg>
-          <span class="cfg-dot"></span>Azure
+          <span class="cfg-dot"></span><span class="cfg-pill-txt"><span class="cfg-pill-l">Azure</span><span class="cfg-pill-sub">Needs input</span></span>
         </div>
-        <div class="cfg-status-pill" id="cfgStatSrc" onclick="cfgToggleAccordion('cfgAccSource')" style="--pill-c:#7C3AED;">
+        <div class="cfg-status-pill" id="cfgStatSrc" data-label="Source DB" onclick="cfgOpenSection('cfgAccSource')" style="--pill-c:#7C3AED;">
           <svg class="cfg-pill-ico" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
-          <span class="cfg-dot"></span>Source DB
+          <span class="cfg-dot"></span><span class="cfg-pill-txt"><span class="cfg-pill-l">Source DB</span><span class="cfg-pill-sub">Needs input</span></span>
         </div>
-        <div class="cfg-status-pill" id="cfgStatStorage" onclick="cfgToggleAccordion('cfgAccStorage')" style="--pill-c:var(--green);">
+        <div class="cfg-status-pill" id="cfgStatStorage" data-label="Storage" onclick="cfgOpenSection('cfgAccStorage')" style="--pill-c:var(--green);">
           <svg class="cfg-pill-ico" viewBox="0 0 24 24"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0118 0z"/><circle cx="12" cy="10" r="3"/></svg>
-          <span class="cfg-dot"></span>Storage
+          <span class="cfg-dot"></span><span class="cfg-pill-txt"><span class="cfg-pill-l">Storage</span><span class="cfg-pill-sub">Needs input</span></span>
         </div>
-        <div class="cfg-status-pill" id="cfgStatUC" onclick="cfgToggleAccordion('cfgAccUC')" style="--pill-c:var(--accent-primary);">
+        <div class="cfg-status-pill" id="cfgStatUC" data-label="Unity Catalog" onclick="cfgOpenSection('cfgAccUC')" style="--pill-c:var(--accent-primary);">
           <svg class="cfg-pill-ico" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 016.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 014 19.5v-15A2.5 2.5 0 016.5 2z"/></svg>
-          <span class="cfg-dot"></span>Unity Catalog
+          <span class="cfg-dot"></span><span class="cfg-pill-txt"><span class="cfg-pill-l">Unity Catalog</span><span class="cfg-pill-sub">Needs input</span></span>
         </div>
-        <div class="cfg-status-pill" id="cfgStatCDC" onclick="cfgToggleAccordion('cfgAccCDC')" style="--pill-c:#f59e0b;">
+        <div class="cfg-status-pill" id="cfgStatCDC" data-label="CDC / SDP" onclick="cfgOpenSection('cfgAccCDC')" style="--pill-c:#f59e0b;">
           <svg class="cfg-pill-ico" viewBox="0 0 24 24"><path d="M13 2L3 14h9l-1 10 10-12h-9l1-10z"/></svg>
-          <span class="cfg-dot"></span>CDC / SDP
+          <span class="cfg-dot"></span><span class="cfg-pill-txt"><span class="cfg-pill-l">CDC / SDP</span><span class="cfg-pill-sub">Needs input</span></span>
         </div>
-        <div class="cfg-status-pill" id="cfgStatDevOps" onclick="cfgToggleAccordion('cfgAccDevOps')" style="--pill-c:#0078D4;">
+        <div class="cfg-status-pill" id="cfgStatDevOps" data-label="DevOps" onclick="cfgOpenSection('cfgAccDevOps')" style="--pill-c:#0078D4;">
           <svg class="cfg-pill-ico" viewBox="0 0 24 24"><path d="M22 4L12 2 4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V4z"/></svg>
-          <span class="cfg-dot"></span>DevOps
+          <span class="cfg-dot"></span><span class="cfg-pill-txt"><span class="cfg-pill-l">DevOps</span><span class="cfg-pill-sub">Needs input</span></span>
         </div>
+      </div>
       </div>
 
       <!-- === ACCORDION SECTIONS === -->
@@ -1861,7 +1870,7 @@
     </div>
 
     <!-- ═══════════ ADMIN — USER MANAGEMENT ═══════════ -->
-    <div id="pane-wf-admin" class="tab-pane">
+    <div id="pane-wf-admin" class="tab-pane ms-analytics ms-page">
       <!-- Page Header -->
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;">
         <button class="btn btn-ghost btn-xs" onclick="switchTab('wf-dashboard',G('nav-wf-dashboard'))" style="padding:4px 8px;">
@@ -1874,23 +1883,31 @@
         </div>
       </div>
 
-      <!-- Stats bar -->
-      <div id="adminStatsBar" style="display:flex;gap:12px;margin-bottom:16px;">
-        <div style="flex:1;padding:14px 18px;border-radius:var(--r-md);background:linear-gradient(135deg,rgba(59,130,246,.08),rgba(59,130,246,.02));border:1px solid rgba(59,130,246,.15);">
-          <div style="font-size:10px;font-weight:600;color:var(--t4);text-transform:uppercase;letter-spacing:.06em;">Total Users</div>
-          <div id="adminStatTotal" style="font-size:1.6rem;font-weight:800;color:var(--t1);margin-top:2px;">—</div>
+      <!-- Role tiles (click to filter the user list; click again to clear) -->
+      <div id="adminStatsBar" class="adm-kpis">
+        <div class="kpi-card kpi-indigo" data-role="" onclick="adminRoleFilter('')" title="Show all users">
+          <div class="kpi-icon"><svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/></svg></div>
+          <div class="kpi-label">Total Users</div>
+          <div class="kpi-value" id="adminStatTotal">—</div>
+          <div class="kpi-sub">Signed in with Databricks SSO</div>
         </div>
-        <div style="flex:1;padding:14px 18px;border-radius:var(--r-md);background:linear-gradient(135deg,rgba(239,68,68,.08),rgba(239,68,68,.02));border:1px solid rgba(239,68,68,.15);">
-          <div style="font-size:10px;font-weight:600;color:var(--t4);text-transform:uppercase;letter-spacing:.06em;">Admins</div>
-          <div id="adminStatAdmins" style="font-size:1.6rem;font-weight:800;color:#EF4444;margin-top:2px;">—</div>
+        <div class="kpi-card kpi-red" data-role="Admin" onclick="adminRoleFilter('Admin')" title="Show admins">
+          <div class="kpi-icon"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div>
+          <div class="kpi-label">Admins</div>
+          <div class="kpi-value" id="adminStatAdmins">—</div>
+          <div class="kpi-sub" id="adminStatAdminsSub">Full access, manage users</div>
         </div>
-        <div style="flex:1;padding:14px 18px;border-radius:var(--r-md);background:linear-gradient(135deg,rgba(59,130,246,.08),rgba(59,130,246,.02));border:1px solid rgba(59,130,246,.15);">
-          <div style="font-size:10px;font-weight:600;color:var(--t4);text-transform:uppercase;letter-spacing:.06em;">Developers</div>
-          <div id="adminStatDevs" style="font-size:1.6rem;font-weight:800;color:#3B82F6;margin-top:2px;">—</div>
+        <div class="kpi-card kpi-role-dev" data-role="Developer" onclick="adminRoleFilter('Developer')" title="Show developers">
+          <div class="kpi-icon"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></div>
+          <div class="kpi-label">Developers</div>
+          <div class="kpi-value" id="adminStatDevs">—</div>
+          <div class="kpi-sub" id="adminStatDevsSub">Build and run migrations</div>
         </div>
-        <div style="flex:1;padding:14px 18px;border-radius:var(--r-md);background:linear-gradient(135deg,rgba(34,197,94,.08),rgba(34,197,94,.02));border:1px solid rgba(34,197,94,.15);">
-          <div style="font-size:10px;font-weight:600;color:var(--t4);text-transform:uppercase;letter-spacing:.06em;">Viewers</div>
-          <div id="adminStatViewers" style="font-size:1.6rem;font-weight:800;color:#22C55E;margin-top:2px;">—</div>
+        <div class="kpi-card kpi-green" data-role="Viewer" onclick="adminRoleFilter('Viewer')" title="Show viewers">
+          <div class="kpi-icon"><svg viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></div>
+          <div class="kpi-label">Viewers</div>
+          <div class="kpi-value" id="adminStatViewers">—</div>
+          <div class="kpi-sub" id="adminStatViewersSub">Read-only access</div>
         </div>
       </div>
 
@@ -1950,6 +1967,8 @@
             </button>
           </div>
         </div>
+        <!-- Role mix: share of users per role (click a segment to filter) -->
+        <div class="adm-mix-wrap"><div class="adm-mix" id="adminRoleMix"></div><div class="adm-mix-leg" id="adminRoleMixLeg"></div></div>
         <div id="adminUserTableWrap" style="overflow-x:auto;">
           <table style="width:100%;border-collapse:collapse;font-size:12px;">
             <thead>
@@ -4663,7 +4682,7 @@
      ════════════════════════════════════════════════════════════════════════════ -->
 <script src="/api/v1/sources/registry.js"></script>
 <script src="/static/sources.js?v=1"></script>
-<script src="/static/main.js?v=11122026l"></script>
+<script src="/static/main.js?v=11122026m"></script>
 <script src="/static/discovery.js?v=35"></script>
 
 <!-- Post-diagnostic: runs AFTER the main script to verify & add fallback listeners -->

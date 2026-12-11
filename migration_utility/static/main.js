@@ -4250,6 +4250,27 @@ window.cfgToggleAccordion=function(id){
   const el=G(id); if(!el)return;
   el.classList.toggle('open');
 };
+/* Health tiles: open a section (never close it) and bring it into view. */
+window.cfgOpenSection=function(id){
+  const el=G(id); if(!el)return;
+  el.classList.add('open');
+  el.scrollIntoView({behavior:'smooth',block:'start'});
+};
+/* Configuration health: ring + per-section status, from the dots cfgUpdateStatus sets. */
+window.cfgRenderHealth=function(){
+  const pills=[...document.querySelectorAll('.cfg-status-ribbon .cfg-status-pill')];
+  if(!pills.length) return;
+  const state=p=>{const d=p.querySelector('.cfg-dot');return d&&d.classList.contains('ok')?'ok':(d&&d.classList.contains('partial')?'partial':'todo');};
+  const ok=pills.filter(p=>state(p)==='ok').length, pct=Math.round(100*ok/pills.length);
+  pills.forEach(p=>{const sub=p.querySelector('.cfg-pill-sub'); if(sub) sub.textContent={ok:'Complete',partial:'Partly set',todo:'Needs input'}[state(p)];});
+  const ring=G('cfgHealthRing');
+  if(ring) ring.style.background=`conic-gradient(${pct===100?'#059669':'#D30E8B'} 0 ${pct*3.6}deg, #EEF0F3 ${pct*3.6}deg 360deg)`;
+  const pe=G('cfgHealthPct'); if(pe) pe.textContent=pct+'%';
+  const ce=G('cfgHealthCount'); if(ce) ce.textContent=ok+' of '+pills.length+' sections complete';
+  const todo=pills.filter(p=>state(p)!=='ok').map(p=>p.dataset.label||'');
+  const ne=G('cfgHealthNext');
+  if(ne) ne.textContent=todo.length?'Still to fill in: '+todo.join(', ')+'. Click a tile to open it.':'Every section is filled in. Remember to Save.';
+};
 window.cfgUpdateStatus=function(){
   const filled=id=>{const e=G(id);return e&&e.value.trim().length>0;};
   const dot=(pillId,ok)=>{const p=G(pillId);if(!p)return;const d=p.querySelector('.cfg-dot');if(d){d.className='cfg-dot'+(ok?' ok':'');}};
@@ -4270,6 +4291,7 @@ window.cfgUpdateStatus=function(){
   dot('cfgStatDevOps',filled('cfgDevOpsOrg')&&filled('cfgDevOpsProject')&&filled('cfgDevOpsRepo'));
   const h=G('cfgHintAzure');if(h){const host=G('cfgDbrHost');h.textContent=host&&host.value?host.value.replace(/^https?:\/\//,'').slice(0,30):'';};
   const hs=G('cfgHintSrc');if(hs){const _sfHint=(G('cfgSrcType')||{}).value==='snowflake';const sv=_sfHint?G('cfgSrcAccount'):G('cfgSrcServer');hs.textContent=sv&&sv.value?sv.value.slice(0,30):'';};
+  cfgRenderHealth();
 };
 window.cfgDeriveAbfss=function(){
   const acct=(G('cfgStorageAcct')||{}).value||'';
@@ -7872,11 +7894,12 @@ window.adminRefresh=async function(){
     if(sDev)sDev.textContent=users.filter(u=>u.role==='Developer').length;
     if(sViw)sViw.textContent=users.filter(u=>u.role==='Viewer').length;
     if(sCnt)sCnt.textContent=users.length;
+    adminRenderMix(users);
     /* Table */
     if(!users.length){tbody.innerHTML='<tr><td colspan="4" style="text-align:center;padding:40px;color:var(--t4)">No users found.</td></tr>';return;}
     const roleBadge=r=>({Admin:'background:rgba(239,68,68,.1);color:#EF4444;border:1px solid rgba(239,68,68,.2)',Developer:'background:rgba(59,130,246,.1);color:#3B82F6;border:1px solid rgba(59,130,246,.2)',Viewer:'background:rgba(34,197,94,.1);color:#22C55E;border:1px solid rgba(34,197,94,.2)'}[r]||'background:var(--surface-2);color:var(--t3)');
     const avatar=u=>{const n=(u.display_name||u.username||'?');const i=n.split(' ').map(w=>w[0]).join('').slice(0,2).toUpperCase();const colors=['#3B82F6','#8B5CF6','#EC4899','#F59E0B','#10B981','#EF4444'];const c=colors[n.charCodeAt(0)%colors.length];return '<div style="width:32px;height:32px;border-radius:50%;background:'+c+';color:#fff;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;flex-shrink:0;">'+i+'</div>';};
-    tbody.innerHTML=users.map(u=>`<tr style="border-bottom:1px solid var(--border);transition:background .15s;" onmouseenter="this.style.background='var(--surface-2)'" onmouseleave="this.style.background=''">
+    tbody.innerHTML=users.map(u=>`<tr data-role="${_esc(u.role||'')}" style="border-bottom:1px solid var(--border);transition:background .15s;" onmouseenter="this.style.background='var(--surface-2)'" onmouseleave="this.style.background=''">
       <td style="padding:10px 18px;"><div style="display:flex;align-items:center;gap:10px;">${avatar(u)}<div><div style="font-weight:600;color:var(--t1);font-size:12px;">${_esc(u.username)}</div></div></div></td>
       <td style="padding:10px 18px;color:var(--t2);font-size:12px;">${_esc(u.display_name||'—')}</td>
       <td style="padding:10px 18px;"><span style="display:inline-block;padding:3px 12px;border-radius:9999px;font-size:11px;font-weight:600;${roleBadge(u.role)}">${_esc(u.role)}</span></td>
@@ -7895,13 +7918,37 @@ window.adminRefresh=async function(){
         </button>
       </td>
     </tr>`).join('');
+    adminFilterTable();
   }catch(e){toast(e.message,'terr');}
+};
+/* Role filter set by the tiles and the role-mix bar (click again to clear). */
+window._adminRole='';
+const ADMIN_ROLES=[{k:'Admin',c:'#DC2626'},{k:'Developer',c:'#2563EB'},{k:'Viewer',c:'#059669'}];
+window.adminRoleFilter=function(role){
+  window._adminRole=(role&&window._adminRole!==role)?role:'';
+  adminFilterTable();
+};
+window.adminRenderMix=function(users){
+  const bar=G('adminRoleMix'), leg=G('adminRoleMixLeg'); if(!bar) return;
+  const n=users.length;
+  const subs={Admin:'adminStatAdminsSub',Developer:'adminStatDevsSub',Viewer:'adminStatViewersSub'};
+  const desc={Admin:'full access, manage users',Developer:'build and run migrations',Viewer:'read-only access'};
+  ADMIN_ROLES.forEach(r=>{const e=G(subs[r.k]); if(e){const c=users.filter(u=>u.role===r.k).length; e.textContent=(n?Math.round(100*c/n)+'% · ':'')+desc[r.k];}});
+  if(!n){ bar.innerHTML=''; if(leg) leg.innerHTML=''; return; }
+  bar.innerHTML=ADMIN_ROLES.map(r=>{const c=users.filter(u=>u.role===r.k).length; if(!c) return '';
+    return `<span style="flex:${c};background:${r.c}" onclick="adminRoleFilter('${r.k}')" title="${r.k}: ${c} user${c!==1?'s':''} (${Math.round(100*c/n)}%)"></span>`;}).join('');
+  if(leg) leg.innerHTML=ADMIN_ROLES.map(r=>{const c=users.filter(u=>u.role===r.k).length;
+    return `<span class="adm-leg" data-role="${r.k}" onclick="adminRoleFilter('${r.k}')"><i style="background:${r.c}"></i>${r.k}s <b>${c}</b></span>`;}).join('');
 };
 window.adminFilterTable=function(){
   const q=(G('adminSearchInput')||{}).value||'';
-  const lc=q.toLowerCase();
-  const rows=G('adminUserTbody')?.querySelectorAll('tr')||[];
-  rows.forEach(r=>{r.style.display=r.textContent.toLowerCase().includes(lc)?'':'none';});
+  const lc=q.toLowerCase(), role=window._adminRole||'';
+  const rows=G('adminUserTbody')?.querySelectorAll('tr[data-role]')||[];
+  let shown=0;
+  rows.forEach(r=>{const ok=r.textContent.toLowerCase().includes(lc)&&(!role||r.dataset.role===role); r.style.display=ok?'':'none'; if(ok) shown++;});
+  document.querySelectorAll('#adminStatsBar .kpi-card[data-role]').forEach(t=>t.classList.toggle('ma-on', !!role && t.dataset.role===role));
+  document.querySelectorAll('#adminRoleMixLeg .adm-leg').forEach(t=>t.classList.toggle('on', t.dataset.role===role));
+  const cnt=G('adminUserCount'); if(cnt) cnt.textContent=(role||lc)?shown+' of '+rows.length:rows.length;
 };
 function _esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML;}
 
