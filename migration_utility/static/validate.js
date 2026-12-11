@@ -129,19 +129,64 @@ function _valAiHtml(r){
   return h + '</div>';
 }
 
+let _valFilter = 'all', _valQuery = '';
+
+// Toolbar (filter chips + search) is built once so typing in the search box keeps focus
+// while Run & compare / AI review progress re-renders the list.
+function _valEnsureLayout(box){
+  if(G('valList')) return;
+  box.innerHTML = `<div id="valHead"></div>
+    <div class="val-tools" id="valTools">
+      <div class="val-chips">${['all','fail','warn','pass'].map(k =>
+        `<button class="val-chip val-chip-${k}${_valFilter===k?' on':''}" data-f="${k}" onclick="valSetFilter('${k}')">${k==='all'?'All':k[0].toUpperCase()+k.slice(1)} <b id="valCnt_${k}">0</b></button>`).join('')}</div>
+      <input class="form-inp val-search" id="valSearch" placeholder="Search notebooks…" value="${_vesc(_valQuery)}" oninput="valSetQuery(this.value)">
+      <button class="btn btn-ghost btn-xs" onclick="valExpandAll(true)" title="Expand all details">⊕</button>
+      <button class="btn btn-ghost btn-xs" onclick="valExpandAll(false)" title="Collapse all details">⊖</button>
+    </div>
+    <div id="valList"></div>`;
+}
+
+function valSetFilter(f){
+  _valFilter = f;
+  document.querySelectorAll('#valTools .val-chip').forEach(b => b.classList.toggle('on', b.dataset.f===f));
+  valRender();
+}
+function valSetQuery(q){ _valQuery = q || ''; valRender(); }
+function valExpandAll(open){ document.querySelectorAll('#valList details').forEach(d => { d.open = open; }); }
+
+function _valExportBtn(){
+  const b = G('btnValExport');
+  if(b) b.disabled = !(VALIDATION && (VALIDATION.results||[]).length);
+}
+
 function valRender(){
   const box = G('valResults'), sum = G('valSummary');
+  _valExportBtn();
   if(!box) return;
   if(!VALIDATION || !(VALIDATION.results||[]).length){ if(sum) sum.textContent='Not validated'; return; }
+  _valEnsureLayout(box);
   const stale = VALIDATION.sig !== _valSig();
   const counts = {pass:0, warn:0, fail:0};
   VALIDATION.results.forEach(r => { const s=_valOverall(r); if(counts[s]!=null) counts[s]++; });
+  const total = VALIDATION.results.length;
   if(sum) sum.textContent = stale ? 'Out of date' : `${counts.pass} pass · ${counts.warn} warn · ${counts.fail} fail`;
-  let h = '';
-  if(stale) h += `<div class="alert a-warn" style="margin-bottom:10px;"><span class="a-ico">⚠</span> The notebooks changed since this validation (${_vesc(VALIDATION.at)}). Click <strong>Validate</strong> again.</div>`;
-  else h += `<div class="val-meta">Validated ${_vesc(VALIDATION.at)} · ${VALIDATION.results.length} notebook${VALIDATION.results.length!==1?'s':''}</div>`;
+  let head = '';
+  if(stale) head += `<div class="alert a-warn" style="margin-bottom:10px;"><span class="a-ico">⚠</span> The notebooks changed since this validation (${_vesc(VALIDATION.at)}). Click <strong>Validate</strong> again.</div>`;
+  else head += `<div class="val-meta">Validated ${_vesc(VALIDATION.at)} · ${total} notebook${total!==1?'s':''}</div>`;
+  const pct = n => (100*n/Math.max(total,1)).toFixed(1)+'%';
+  head += `<div class="val-bar" title="${counts.pass} pass · ${counts.warn} warn · ${counts.fail} fail">
+    <span class="val-bar-pass" style="width:${pct(counts.pass)}"></span><span class="val-bar-warn" style="width:${pct(counts.warn)}"></span><span class="val-bar-fail" style="width:${pct(counts.fail)}"></span></div>`;
+  G('valHead').innerHTML = head;
+  G('valCnt_all').textContent = total;
+  ['pass','warn','fail'].forEach(k => { G('valCnt_'+k).textContent = counts[k]; });
+
+  const q = _valQuery.trim().toLowerCase();
+  let h = '', shown = 0;
   VALIDATION.results.forEach((r, idx) => {
     const s = _valOverall(r);
+    if(_valFilter!=='all' && s!==_valFilter) return;
+    if(q && !String(r.name||'').toLowerCase().includes(q)) return;
+    shown++;
     // Logic checks are shown in the matrix instead of as rows.
     const checks = (r.checks||[]).filter(c => !(r.logic && r.logic.length && String(c.id||'').startsWith('logic')));
     const nonPass = checks.filter(c => c.status!=='pass');
@@ -158,7 +203,40 @@ function valRender(){
       ${_valExecHtml(r, idx)}${_valAiHtml(r)}
     </div>`;
   });
-  box.innerHTML = h;
+  if(!shown) h = `<div class="val-none">No notebooks match ${_valFilter!=='all'?'<b>'+_valFilter.toUpperCase()+'</b>':''}${q?' “'+_vesc(_valQuery)+'”':''}.</div>`;
+  G('valList').innerHTML = h;
+}
+
+// Excel workbook of everything on the card (server builds it: routes/validate.py → validation_export.py).
+async function valExportExcel(){
+  if(!VALIDATION || !(VALIDATION.results||[]).length){ toast('Click Validate first — there is nothing to export yet.','tinfo'); return; }
+  const btn = G('btnValExport'), lbl = G('valExportTxt');
+  if(btn) btn.disabled = true; if(lbl) lbl.textContent = 'Exporting…';
+  try{
+    const o = _valOpts();
+    const res = await fetch('/api/v1/notebooks/validate/export', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({results:VALIDATION.results, validated_at:VALIDATION.at, catalog:o.catalog, schema:o.schema,
+                            stale: VALIDATION.sig !== _valSig()})});
+    if(!res.ok){
+      let msg = 'HTTP '+res.status;
+      try{ msg = (await res.json()).error || msg; }catch(e){}
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get('Content-Disposition') || '';
+    const m = cd.match(/filename="([^"]+)"/);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = m ? m[1] : 'notebook_validation.xlsx';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    toast(`Exported ${VALIDATION.results.length} notebook${VALIDATION.results.length!==1?'s':''} to ${a.download}`, 'tok', 4500);
+  }catch(e){
+    toast('Export failed: '+e.message, 'terr', 8000);
+  }finally{
+    if(lbl) lbl.textContent = 'Export to Excel';
+    _valExportBtn();
+  }
 }
 
 async function validateAll(){
@@ -173,6 +251,7 @@ async function validateAll(){
   }
   const btn = G('btnValidate'), lbl = G('valBtnTxt');
   btn.disabled = true; lbl.textContent = 'Validating…';
+  if(G('btnValExport')) G('btnValExport').disabled = true;
   G('valResults').innerHTML = '<div class="loading-state"><div class="spin spin-lg"></div><span>Checking notebooks against source SQL…</span></div>';
   try{
     const objects = HELPER_RESULT.files.map(f => ({name:f.name, object_type:f.object_type, code:f.code, source_sql:_valSrcSql(f.name)}));

@@ -616,6 +616,12 @@ def wf_list_runs():
     ))
 
 
+@workflow_bp.route("/workflow/runs/activity", methods=["GET"])
+@login_required
+def wf_run_activity():
+    return jsonify(wfm.run_activity(days=request.args.get("days", 14, type=int)))
+
+
 @workflow_bp.route("/workflow/jobs/add", methods=["POST"])
 @login_required
 def wf_add_custom_job():

@@ -6,7 +6,7 @@
 <title>SQL → Databricks Migration Studio</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/main.css?v=56">
+<link rel="stylesheet" href="/static/main.css?v=58">
 <link rel="stylesheet" href="/static/supplementary.css?v=50">
 <style>
   /* Force light sidebar - overrides all cached CSS */
@@ -583,6 +583,10 @@
             <div class="card-ico"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg></div>
             <div class="card-title">Validation Results</div>
             <span class="sel-count" id="valSummary" style="margin-left:auto;">Not validated</span>
+            <button class="btn btn-xs val-xl-btn" id="btnValExport" onclick="valExportExcel()" disabled title="Download every check, the logic matrix and run &amp; compare results as an Excel workbook">
+              <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M8 13l4 5M12 13l-4 5"/></svg>
+              <span id="valExportTxt">Export to Excel</span>
+            </button>
           </div>
           <div id="valResults"><div class="empty"><div class="empty-ico">🛡️</div><div class="empty-t">Not Validated Yet</div><div class="empty-s">Click <strong>Validate</strong> to check each converted notebook against its source SQL before deploying.</div></div></div>
         </div>
@@ -2495,10 +2499,9 @@
 
     <!-- ═══════════ WORKFLOW MANAGER — JOB MANAGER ═══════════ -->
     <div id="pane-wf-jobs" class="tab-pane">
-        <!-- Page Header + Left Column -->
-        <div class="l-col">
-          <!-- Breadcrumb -->
-          <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;">
+        <!-- Header: breadcrumb + live status -->
+        <div class="jm-top">
+          <div style="display:flex;align-items:center;gap:10px;">
             <button class="btn btn-ghost btn-xs" onclick="switchTab('wf-dashboard',G('nav-wf-dashboard'))" style="padding:4px 8px;">
               <svg viewBox="0 0 24 24" style="width:14px;height:14px;"><polyline points="15 18 9 12 15 6"/></svg>
             </button>
@@ -2508,67 +2511,86 @@
               <span style="color:var(--t1);font-weight:600;">Job Manager</span>
             </div>
           </div>
+          <div class="jm-live">
+            <span class="jm-live-dot" id="jmLiveDot"></span>
+            <span id="jmUpdated">Loading…</span>
+            <label class="jm-auto" title="Refresh every 15 seconds while this page is open"><input type="checkbox" id="jmAutoRefresh" onchange="jmToggleAuto(this.checked)"> Auto-refresh</label>
+            <button class="btn btn-ghost btn-xs" onclick="jmRefreshAll()" title="Refresh everything">
+              <svg viewBox="0 0 24 24" style="width:12px;height:12px;"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 11-2.12-9.36L23 10"/></svg> Refresh
+            </button>
+          </div>
+        </div>
 
-          <!-- Job Registry with multi-select -->
-          <div class="card" style="flex:1;min-height:300px;">
+        <!-- KPI tiles (click to filter the registry) -->
+        <div class="jm-kpis" id="jmKpis"></div>
+
+        <!-- Charts -->
+        <div class="jm-charts">
+          <div class="card jm-card">
+            <div class="jm-h">Job status</div>
+            <div id="jmDonut" class="jm-donut-wrap"><div class="jm-empty">No jobs yet</div></div>
+          </div>
+          <div class="card jm-card">
+            <div class="jm-h">Jobs by stage <span class="jm-h-sub">click to filter</span></div>
+            <div id="jmStages"><div class="jm-empty">No jobs yet</div></div>
+          </div>
+          <div class="card jm-card">
+            <div class="jm-h">Run activity · last 14 days <span class="jm-h-sub" id="jmActSrc"></span></div>
+            <div id="jmActivity"><div class="jm-empty">No runs yet</div></div>
+          </div>
+        </div>
+
+        <div class="jm-body">
+        <div class="l-col">
+          <!-- Job Registry -->
+          <div class="card" style="min-height:300px;">
             <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
               <div class="card-ico" style="color:var(--amber);"><svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></div>
               <div class="card-title">Job Registry</div>
-              <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-                <select class="inp" id="wfFilterStage" style="width:150px;font-size:11px;" onchange="wfRefreshJobs()">
-                  <option value="">All Stages</option>
-                  <option value="extract">Extract</option>
-                  <option value="landing_to_bronze">Landing → Bronze</option>
-                  <option value="bronze_to_silver">Bronze → Silver</option>
-                  <option value="dlt_bronze_silver">⚡ SDP Bronze+Silver</option>
-                </select>
-                <select class="inp" id="wfFilterStatus" style="width:120px;font-size:11px;" onchange="wfRefreshJobs()">
-                  <option value="">All Statuses</option>
-                  <option value="created">Created</option>
-                  <option value="running">Running</option>
-                  <option value="success">Success</option>
-                  <option value="failed">Failed</option>
-                </select>
-                <button class="btn btn-ghost btn-xs" onclick="wfRefreshJobs()">
-                  <svg viewBox="0 0 24 24" style="width:12px;height:12px;"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 11-2.12-9.36L23 10"/></svg>
-                </button>
+              <span class="sel-count" id="jmJobCount"></span>
+            </div>
+            <div class="jm-filters">
+              <div class="jm-search">
+                <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input class="inp" id="jmSearch" placeholder="Search job or table…" oninput="jmSetSearch(this.value)">
               </div>
+              <select class="inp" id="wfFilterStage" onchange="jmApplyFilters()">
+                <option value="">All Stages</option>
+                <option value="extract">Extract</option>
+                <option value="landing_to_bronze">Landing → Bronze</option>
+                <option value="bronze_to_silver">Bronze → Silver</option>
+                <option value="dlt_bronze_silver">⚡ SDP Bronze+Silver</option>
+              </select>
+              <select class="inp" id="wfFilterStatus" onchange="jmApplyFilters()">
+                <option value="">All Statuses</option>
+                <option value="created">Not run yet</option>
+                <option value="running">Running</option>
+                <option value="success">Success</option>
+                <option value="failed">Failed</option>
+              </select>
+              <select class="inp" id="jmSort" onchange="jmApplyFilters()" title="Sort order">
+                <option value="recent">Latest first</option>
+                <option value="created">Newest created</option>
+                <option value="failures">Most failures</option>
+                <option value="name">Name A–Z</option>
+              </select>
             </div>
             <!-- Multi-select toolbar -->
-            <div id="wfJobToolbar" style="display:none;padding:8px 12px;margin-bottom:8px;background:linear-gradient(135deg,#eff6ff,#eef2ff);border:1px solid #bfdbfe;border-radius:var(--r-sm);display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-              <label style="display:flex;align-items:center;gap:6px;font-size:11px;font-weight:600;color:var(--t2);cursor:pointer;">
-                <input type="checkbox" id="wfJobSelectAll" onchange="wfToggleAllJobs(this.checked)"> Select All
-              </label>
-              <span id="wfJobSelCount" style="font-size:11px;color:var(--t3);">0 selected</span>
+            <div id="wfJobToolbar" class="jm-seltb" style="display:none;">
+              <label><input type="checkbox" id="wfJobSelectAll" onchange="wfToggleAllJobs(this.checked)"> Select all shown</label>
+              <span id="wfJobSelCount">0 selected</span>
               <div style="margin-left:auto;display:flex;gap:6px;">
-                <button class="btn btn-primary btn-xs" id="btnWfRunSelectedJobs" style="display:none;padding:4px 12px;font-size:11px;" onclick="wfRunSelectedJobs()">
-                  <svg viewBox="0 0 24 24" style="width:10px;height:10px;"><polygon points="5 3 19 12 5 21 5 3"/></svg> Run Selected
-                </button>
-                <button class="btn btn-xs" id="btnWfRerunFailedJobs" style="display:none;padding:4px 12px;font-size:11px;background:#fee2e2;color:#dc2626;border:1px solid #fca5a5;" onclick="wfRerunFailedJobs()">
-                  <svg viewBox="0 0 24 24" style="width:10px;height:10px;"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 11-2.12-9.36L23 10"/></svg> Rerun Failed
-                </button>
+                <button class="btn btn-primary btn-xs" id="btnWfRunSelectedJobs" style="display:none;" onclick="wfRunSelectedJobs()">▶ Run Selected</button>
+                <button class="btn btn-xs jm-btn-danger" id="btnWfRerunFailedJobs" style="display:none;" onclick="wfRerunFailedJobs()">↺ Rerun Failed</button>
+                <button class="btn btn-ghost btn-xs" onclick="wfToggleAllJobs(false)">Clear</button>
               </div>
             </div>
-            <div style="overflow-x:auto;">
-              <table style="width:100%;border-collapse:collapse;font-size:12px;" id="wfJobTable">
-                <thead>
-                  <tr style="background:var(--surface-2);border-bottom:2px solid var(--border);">
-                    <th style="padding:8px 6px;text-align:center;width:30px;"><input type="checkbox" id="wfJobSelectAllHead" onchange="wfToggleAllJobs(this.checked)" title="Select all"></th>
-                    <th style="padding:8px 10px;text-align:left;font-weight:600;color:var(--t3);font-size:10px;text-transform:uppercase;">Job Name</th>
-                    <th style="padding:8px 10px;text-align:left;font-weight:600;color:var(--t3);font-size:10px;text-transform:uppercase;">Stage</th>
-                    <th style="padding:8px 10px;text-align:left;font-weight:600;color:var(--t3);font-size:10px;text-transform:uppercase;">Table</th>
-                    <th style="padding:8px 10px;text-align:left;font-weight:600;color:var(--t3);font-size:10px;text-transform:uppercase;">Load</th>
-                    <th style="padding:8px 10px;text-align:center;font-weight:600;color:var(--t3);font-size:10px;text-transform:uppercase;">Status</th>
-                    <th style="padding:8px 10px;text-align:center;font-weight:600;color:var(--t3);font-size:10px;text-transform:uppercase;">Last Run</th>
-                    <th style="padding:8px 10px;text-align:center;font-weight:600;color:var(--t3);font-size:10px;text-transform:uppercase;">Runs</th>
-                    <th style="padding:8px 10px;text-align:center;font-weight:600;color:var(--t3);font-size:10px;text-transform:uppercase;">Actions</th>
-                  </tr>
-                </thead>
-                <tbody id="wfJobTbody">
-                  <tr><td colspan="9" style="padding:32px;text-align:center;color:var(--t4);">No jobs created yet</td></tr>
-                </tbody>
-              </table>
+            <div class="jm-list-hd">
+              <span><input type="checkbox" id="wfJobSelectAllHead" onchange="wfToggleAllJobs(this.checked)" title="Select all shown"></span>
+              <span>Job</span><span>Last run</span><span>Runs</span><span>Status</span><span></span>
             </div>
+            <div id="wfJobList" class="jm-list"><div class="jm-skel"></div><div class="jm-skel"></div><div class="jm-skel"></div></div>
+            <div id="jmMore" class="jm-more"></div>
           </div>
 
           <!-- Execution History -->
@@ -2576,6 +2598,7 @@
             <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
               <div class="card-ico" style="color:var(--green);"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></div>
               <div class="card-title">Execution History</div>
+              <span class="jm-h-sub">latest first</span>
               <div style="margin-left:auto;display:flex;gap:6px;align-items:center;">
                 <select class="inp" id="wfHistFilterStatus" style="width:120px;font-size:11px;" onchange="wfRefreshHistory()">
                   <option value="">All Statuses</option>
@@ -2588,26 +2611,7 @@
                 </button>
               </div>
             </div>
-            <div style="overflow-x:auto;">
-              <table style="width:100%;border-collapse:collapse;font-size:12px;" id="wfHistoryTable">
-                <thead>
-                  <tr style="background:var(--surface-2);border-bottom:2px solid var(--border);">
-                    <th style="padding:8px 10px;text-align:left;font-weight:600;color:var(--t3);font-size:10px;text-transform:uppercase;">Run ID</th>
-                    <th style="padding:8px 10px;text-align:left;font-weight:600;color:var(--t3);font-size:10px;text-transform:uppercase;">Job Name</th>
-                    <th style="padding:8px 10px;text-align:left;font-weight:600;color:var(--t3);font-size:10px;text-transform:uppercase;">Stage</th>
-                    <th style="padding:8px 10px;text-align:left;font-weight:600;color:var(--t3);font-size:10px;text-transform:uppercase;">Table</th>
-                    <th style="padding:8px 10px;text-align:center;font-weight:600;color:var(--t3);font-size:10px;text-transform:uppercase;">Status</th>
-                    <th style="padding:8px 10px;text-align:center;font-weight:600;color:var(--t3);font-size:10px;text-transform:uppercase;">Duration</th>
-                    <th style="padding:8px 10px;text-align:center;font-weight:600;color:var(--t3);font-size:10px;text-transform:uppercase;">Rows</th>
-                    <th style="padding:8px 10px;text-align:left;font-weight:600;color:var(--t3);font-size:10px;text-transform:uppercase;">Started</th>
-                    <th style="padding:8px 10px;text-align:center;font-weight:600;color:var(--t3);font-size:10px;text-transform:uppercase;">Actions</th>
-                  </tr>
-                </thead>
-                <tbody id="wfHistoryTbody">
-                  <tr><td colspan="9" style="padding:24px;text-align:center;color:var(--t4);">No execution history yet — run a job to see results here</td></tr>
-                </tbody>
-              </table>
-            </div>
+            <div id="wfHistoryList" class="jm-timeline"><div class="jm-empty">No execution history yet — run a job to see results here</div></div>
           </div>
 
           <!-- Job Audit History (archived metadata) -->
@@ -2646,13 +2650,13 @@
         </div>
         <div class="r-col">
           <!-- Job Run Logs -->
-          <div class="card" style="flex:1;">
+          <div class="card jm-logs-card">
             <div class="card-hd">
               <div class="card-ico" style="color:var(--green);"><svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></div>
               <div class="card-title">Run Logs</div>
               <button class="btn btn-ghost btn-xs" onclick="wfRefreshRuns()" style="margin-left:auto;">Refresh</button>
             </div>
-            <div id="wfRunLogs" style="flex:1;overflow-y:auto;background:#1e1e2e;border-radius:var(--r-sm);padding:12px;font-family:var(--font-mono);font-size:11px;color:#cdd6f4;min-height:300px;max-height:500px;">
+            <div id="wfRunLogs" style="flex:1;overflow-y:auto;background:#1e1e2e;border-radius:var(--r-sm);padding:12px;font-family:var(--font-mono);font-size:11px;color:#cdd6f4;min-height:260px;max-height:460px;">
               <div style="color:#6c7086;">// Execution logs will appear here when you run a job…</div>
             </div>
           </div>
@@ -2667,6 +2671,7 @@
               <div style="color:var(--t4);text-align:center;padding:12px;">No watermarks — use incremental loads to track</div>
             </div>
           </div>
+        </div>
         </div>
     </div>
 
@@ -4598,7 +4603,7 @@
      ════════════════════════════════════════════════════════════════════════════ -->
 <script src="/api/v1/sources/registry.js"></script>
 <script src="/static/sources.js?v=1"></script>
-<script src="/static/main.js?v=11122026s"></script>
+<script src="/static/main.js?v=11122026j"></script>
 <script src="/static/discovery.js?v=34"></script>
 
 <!-- Post-diagnostic: runs AFTER the main script to verify & add fallback listeners -->
@@ -4641,7 +4646,7 @@
   </div>
 </div>
 <script src="/static/supplementary.js?v=43"></script>
-<script src="/static/validate.js?v=4"></script>
+<script src="/static/validate.js?v=5"></script>
 <script src="/static/finops.js?v=2"></script>
 <script src="/static/preflight.js?v=1"></script>
 <script src="/static/genie-mcp.js?v=2"></script>
