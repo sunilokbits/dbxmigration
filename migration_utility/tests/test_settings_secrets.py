@@ -95,17 +95,95 @@ class TestSecretsSettingsRoutes(unittest.TestCase):
 
     @patch("routes.auth.get_current_user", return_value={"email": "admin@test.com", "role": "Admin", "display_name": "A"})
     @patch("audit.log_action")
-    @patch("secrets_helper.set_secret", return_value=True)
+    @patch("secrets_helper.store_secret", return_value=(True, "databricks", ""))
     def test_post_updates_whitelisted_key(self, mock_set, mock_log, mock_user):
         client = self._client_as("Admin")
         resp = client.post("/api/v1/settings/secrets", json={"key": "source-sql-password", "value": "real-pw"})
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.get_json()["success"])
+        self.assertEqual(resp.get_json()["stored"], "databricks")
         mock_set.assert_called_once_with("source-sql-password", "real-pw")
         mock_log.assert_called_once()
         _, kwargs = mock_log.call_args
         self.assertEqual(kwargs.get("resource_id"), "source-sql-password")
         self.assertNotIn("real-pw", str(kwargs))
+
+
+    @patch("routes.auth.get_current_user", return_value={"email": "admin@test.com", "role": "Admin", "display_name": "A"})
+    @patch("audit.log_action")
+    def test_post_reports_a_rejected_write(self, mock_log, mock_user):
+        """A scope that rejects the write must not come back as 'saved' (it used to)."""
+        ws = MagicMock()
+        ws.secrets.put_secret.side_effect = RuntimeError("PERMISSION_DENIED: User does not have WRITE permission on scope")
+        with patch("secrets_helper._get_ws_client", return_value=ws):
+            resp = self._client_as("Admin").post("/api/v1/settings/secrets",
+                                                 json={"key": "source-sql-password", "value": "real-pw"})
+        d = resp.get_json()
+        self.assertEqual(resp.status_code, 502)
+        self.assertFalse(d["success"])
+        self.assertIn("needs WRITE", d["error"])
+        self.assertNotIn("real-pw", d["error"])
+
+    @patch("routes.auth.get_current_user", return_value={"email": "admin@test.com", "role": "Admin", "display_name": "A"})
+    @patch("audit.log_action")
+    def test_post_writes_to_the_scope(self, mock_log, mock_user):
+        ws = MagicMock()
+        with patch("secrets_helper._get_ws_client", return_value=ws):
+            resp = self._client_as("Admin").post("/api/v1/settings/secrets",
+                                                 json={"key": "devops-pat", "value": "new-pat"})
+        self.assertEqual(resp.get_json()["stored"], "databricks")
+        ws.secrets.put_secret.assert_called_once()
+        self.assertEqual(ws.secrets.put_secret.call_args.kwargs["key"], "devops-pat")
+
+
+class TestStoreSecret(unittest.TestCase):
+    def setUp(self):
+        import secrets_helper as sh
+        self.sh = sh
+        self.addCleanup(lambda: [sh._cache.pop(k, None) for k in list(sh._cache) if k.endswith("/unit-test-key")])
+        self.addCleanup(lambda: os.environ.pop("SECRET_UNIT_TEST_KEY", None))
+
+    def test_failure_is_reported_and_not_cached(self):
+        ws = MagicMock()
+        ws.secrets.put_secret.side_effect = RuntimeError("PERMISSION_DENIED")
+        with patch("secrets_helper._get_ws_client", return_value=ws):
+            ok, where, err = self.sh.store_secret("unit-test-key", "v1")
+        self.assertEqual((ok, where), (False, ""))
+        self.assertIn("PERMISSION_DENIED", err)
+        self.assertNotIn(f"{self.sh._SECRET_SCOPE}/unit-test-key", self.sh._cache)
+
+    def test_missing_scope_is_created_then_written(self):
+        ws = MagicMock()
+        ws.secrets.put_secret.side_effect = [RuntimeError("RESOURCE_DOES_NOT_EXIST: scope"), None]
+        with patch("secrets_helper._get_ws_client", return_value=ws):
+            ok, where, _ = self.sh.store_secret("unit-test-key", "v2")
+        self.assertEqual((ok, where), (True, "databricks"))
+        ws.secrets.create_scope.assert_called_once()
+        self.assertEqual(ws.secrets.put_secret.call_count, 2)
+        self.assertEqual(self.sh._cache[f"{self.sh._SECRET_SCOPE}/unit-test-key"], "v2")
+
+    def test_local_dev_keeps_value_in_memory(self):
+        with patch("secrets_helper._get_ws_client", return_value=None):
+            self.assertEqual(self.sh.store_secret("unit-test-key", "v3"), (True, "memory", ""))
+
+
+class TestSecretVaultWiring(unittest.TestCase):
+    ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+    def test_save_button_handler_is_valid_html(self):
+        """JSON.stringify(key) inside a double-quoted onclick broke the Save button."""
+        js = open(os.path.join(self.ROOT, "migration_utility", "static", "main.js"), encoding="utf-8").read()
+        start = js.index("async function loadSecretVault(")
+        body = js[start:js.index("async function saveSecretVaultItem(", start)]
+        self.assertNotIn("saveSecretVaultItem('+JSON.stringify", body)
+        self.assertIn('onclick="saveSecretVaultItem(this.dataset.key,this)"', body)
+
+    def test_app_service_principal_can_write_the_scope(self):
+        yml = open(os.path.join(self.ROOT, "resources", "migration_app.yml"), encoding="utf-8").read()
+        import re
+        perms = re.findall(r"scope: migration-studio\s*\n\s*key: [^\n]+\n\s*permission: (\w+)", yml)
+        self.assertTrue(perms)
+        self.assertEqual(set(perms), {"WRITE"})
 
 
 if __name__ == "__main__":

@@ -32,62 +32,65 @@ resources:
             value: ${var.flask_secret_key}
           - name: GENIE_SPACE_ID
             value: ${var.genie_space_id}
+      # Secret resources are WRITE, not READ: the ACL applies to the whole
+      # migration-studio scope, and Settings > Secret Vault saves new values
+      # into it (routes/settings.py -> secrets_helper.store_secret).
       resources:
         - name: sec-databricks-token
           secret:
             scope: migration-studio
             key: databricks-token
-            permission: READ
+            permission: WRITE
         - name: sec-src-sql-pw
           secret:
             scope: migration-studio
             key: source-sql-password
-            permission: READ
+            permission: WRITE
         - name: sec-src-azuresql-pw
           secret:
             scope: migration-studio
             key: source-azuresql-password
-            permission: READ
+            permission: WRITE
         - name: sec-src-snowflake-pw
           secret:
             scope: migration-studio
             key: source-snowflake-password
-            permission: READ
+            permission: WRITE
         - name: sec-src-redshift-pw
           secret:
             scope: migration-studio
             key: source-redshift-password
-            permission: READ
+            permission: WRITE
         - name: sec-src-synapse-pw
           secret:
             scope: migration-studio
             key: source-synapse-password
-            permission: READ
+            permission: WRITE
         - name: sec-src-bigquery-pw
           secret:
             scope: migration-studio
             key: source-bigquery-password
-            permission: READ
+            permission: WRITE
         - name: sec-src-sharepoint-pw
           secret:
             scope: migration-studio
             key: source-sharepoint-password
-            permission: READ
+            permission: WRITE
         - name: sec-src-api-pw
           secret:
             scope: migration-studio
             key: source-api-password
-            permission: READ
+            permission: WRITE
         - name: sec-devops-pat
           secret:
             scope: migration-studio
             key: devops-pat
-            permission: READ
+            permission: WRITE
         - name: sec-flask-secret-key
           secret:
             scope: migration-studio
             key: flask-secret-key
-            permission: READ
+            permission: WRITE
       permissions:
         - level: CAN_USE
           group_name: users
