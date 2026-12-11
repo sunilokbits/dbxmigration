@@ -5,7 +5,8 @@
      • Analytics: Reports, Progress Tracker, Schema Comparison,
        Reconciliation Report, Data Quality
      • Dashboard, Discovery, MetadataFlow, Pipeline Studio, Job Scheduler,
-       Data Modeling, FinOps, System Health Check, Audit & Compliance
+       Data Modeling, FinOps, System Health Check, Audit & Compliance,
+       Settings, User Management
        (these also carry "ms-page",
        which keeps their own card padding)
    Chart styling: static/analytics-theme.js.
@@ -200,3 +201,41 @@
 .ms-analytics .mf-tbl-bar { height:4px; background:#EEF0F3; border-radius:99px; overflow:hidden; margin-top:6px; }
 .ms-analytics .mf-tbl-bar span { display:block; height:100%; width:0; border-radius:99px; background:#D30E8B; opacity:.75; transition:width .6s ease; }
 @media (max-width:1200px) { .ms-analytics .mf-steps { grid-template-columns:repeat(3,minmax(0,1fr)); } }
+
+/* ═══ Settings: configuration health ════════════════════════════════════════ */
+.ms-analytics .cfg-health { display:grid; grid-template-columns:minmax(230px,.9fr) minmax(0,3fr); gap:10px; margin-bottom:16px; }
+.ms-analytics .cfg-health-sum { display:flex; align-items:center; gap:14px; padding:14px 16px; background:#fff; border:1px solid #E8ECEF; border-radius:14px; box-shadow:0 1px 2px rgba(26,31,54,.04); }
+.ms-analytics .cfg-health-ring { width:84px; height:84px; border-radius:50%; flex-shrink:0; display:flex; align-items:center; justify-content:center; background:#EEF0F3; transition:background .4s; }
+.ms-analytics .cfg-health-hole { width:62px; height:62px; border-radius:50%; background:#fff; display:flex; flex-direction:column; align-items:center; justify-content:center; box-shadow:inset 0 0 0 1px #EEF0F3; }
+.ms-analytics .cfg-health-hole b { font-size:17px; color:var(--t1); line-height:1.1; }
+.ms-analytics .cfg-health-hole span { font-size:8.5px; color:var(--t4); text-transform:uppercase; letter-spacing:.05em; }
+.ms-analytics .cfg-health-t { font-size:13px; font-weight:700; color:var(--t1); }
+.ms-analytics .cfg-health-s { font-size:10.5px; color:var(--t3); margin-top:3px; line-height:1.4; }
+.ms-analytics .cfg-health .cfg-status-ribbon { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; margin:0; padding:0; background:none; border:none; }
+.ms-analytics .cfg-health .cfg-status-pill { position:relative; overflow:hidden; background:#fff !important; color:var(--t2) !important; border:1px solid #E8ECEF !important;
+  border-radius:12px; padding:10px 12px 10px 16px; gap:9px; cursor:pointer; transition:transform .15s, box-shadow .15s; }
+.ms-analytics .cfg-health .cfg-status-pill::before { content:''; position:absolute; left:0; top:0; bottom:0; width:4px; background:var(--pill-c,#94A3B8); }
+.ms-analytics .cfg-health .cfg-status-pill:hover { transform:translateY(-2px); box-shadow:0 8px 20px rgba(26,31,54,.08); }
+.ms-analytics .cfg-health .cfg-pill-ico { width:18px; height:18px; opacity:.85; stroke:var(--pill-c,#64748B); }
+.ms-analytics .cfg-pill-txt { display:flex; flex-direction:column; min-width:0; }
+.ms-analytics .cfg-pill-l { font-size:12px; font-weight:700; color:var(--t1); }
+.ms-analytics .cfg-pill-sub { font-size:10px; font-weight:600; color:var(--t4); }
+.ms-analytics .cfg-status-pill:has(.cfg-dot.ok) .cfg-pill-sub { color:#059669; }
+.ms-analytics .cfg-status-pill:has(.cfg-dot.partial) .cfg-pill-sub { color:#D97706; }
+.ms-analytics .cfg-health .cfg-dot { position:absolute; top:10px; right:10px; }
+@media (max-width:1100px) { .ms-analytics .cfg-health { grid-template-columns:1fr; } }
+
+/* ═══ User Management ═══════════════════════════════════════════════════════ */
+.ms-analytics .adm-kpis { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-bottom:16px; }
+.ms-analytics .kpi-role-dev { --kc:#2563EB; --kt:#DBEAFE; }
+.ms-analytics .adm-mix-wrap { display:flex; align-items:center; gap:14px; padding:10px 18px; border-bottom:1px solid var(--border); background:#FBFCFD; }
+.ms-analytics .adm-mix { flex:1; display:flex; gap:2px; height:10px; border-radius:99px; overflow:hidden; background:#EEF0F3; }
+.ms-analytics .adm-mix span { display:block; height:100%; cursor:pointer; transition:filter .15s; }
+.ms-analytics .adm-mix span:hover { filter:brightness(1.12); }
+.ms-analytics .adm-mix-leg { display:flex; gap:6px; flex-wrap:wrap; }
+.ms-analytics .adm-leg { display:flex; align-items:center; gap:6px; font-size:11px; color:var(--t2); padding:3px 8px; border-radius:99px; cursor:pointer; border:1px solid transparent; transition:background .12s; }
+.ms-analytics .adm-leg:hover { background:#F3F4F6; }
+.ms-analytics .adm-leg.on { border-color:#D30E8B; background:#FDF4FA; }
+.ms-analytics .adm-leg i { width:8px; height:8px; border-radius:50%; }
+.ms-analytics .adm-leg b { color:var(--t1); }
+@media (max-width:1000px) { .ms-analytics .adm-kpis { grid-template-columns:repeat(2,minmax(0,1fr)); } }

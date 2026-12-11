@@ -1,12 +1,12 @@
 """Dashboard, Discovery, MetadataFlow, Pipeline Studio, Job Scheduler, Data Modeling,
-FinOps, System Health Check and Audit & Compliance share the Analytics look; their charts and tiles drill in."""
+FinOps, System Health Check, Audit & Compliance, Settings and User Management share the Analytics look; their charts and tiles drill in."""
 
 import os
 import re
 import unittest
 
 _HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PANES = ("wf-dashboard", "wf-discovery", "wf-metadata", "wf-pipelines", "wf-scheduler", "wf-datamodel", "wf-finops", "healer", "wf-audit")
+PANES = ("wf-dashboard", "wf-discovery", "wf-metadata", "wf-pipelines", "wf-scheduler", "wf-datamodel", "wf-finops", "healer", "wf-audit", "wf-settings", "wf-admin")
 
 
 def _read(rel):
@@ -138,6 +138,36 @@ class TestPageVisuals(unittest.TestCase):
         # Metadata table tiles open the page that uses that table and get a share-of-rows bar.
         self.assertEqual(len(re.findall(r'class="wf-meta-tbl" onclick="switchTab\(', mf)), 7)
         self.assertIn("mfRenderTableBars();", self.main)
+
+    def test_settings_health_panel(self):
+        st = _pane(self.html, "wf-settings")
+        for el in ("cfgHealthRing", "cfgHealthPct", "cfgHealthCount", "cfgHealthNext"):
+            self.assertIn(f'id="{el}"', st)
+        # Six section tiles, each labelled, each opening (never closing) an existing accordion.
+        tiles = re.findall(r'class="cfg-status-pill" id="(cfgStat\w+)" data-label="[^"]+" onclick="cfgOpenSection\(\'(\w+)\'\)"', st)
+        self.assertEqual(len(tiles), 6)
+        for _, acc in tiles:
+            self.assertIn(f'id="{acc}"', st)
+        self.assertEqual(st.count('class="cfg-pill-sub"'), 6)
+        self.assertIn("window.cfgOpenSection=function(id)", self.main)
+        self.assertIn("el.classList.add('open');", self.main)
+        # The health panel re-renders whenever the section status dots change.
+        self.assertIn("  cfgRenderHealth();\n};", self.main)
+
+    def test_user_management_role_tiles_filter_the_list(self):
+        adm = _pane(self.html, "wf-admin")
+        for role in ("", "Admin", "Developer", "Viewer"):
+            self.assertIn(f'data-role="{role}" onclick="adminRoleFilter(\'{role}\')"', adm)
+        for el in ("adminStatTotal", "adminStatAdmins", "adminStatDevs", "adminStatViewers", "adminRoleMix", "adminRoleMixLeg"):
+            self.assertIn(f'id="{el}"', adm)
+        # Rows carry their role so the filter can match it; the filter combines role and search.
+        self.assertIn('<tr data-role="${_esc(u.role||\'\')}"', self.main)
+        self.assertIn("(!role||r.dataset.role===role)", self.main)
+        self.assertIn("adminRenderMix(users);", self.main)
+        # Every role the tiles use is one the Add/Edit user forms can assign.
+        roles = re.search(r'id="adminNewRole".*?</select>', adm, re.S).group(0)
+        for role in ("Admin", "Developer", "Viewer"):
+            self.assertIn(f'value="{role}"', roles)
 
     def test_panes_stay_balanced(self):
         for p in PANES:
