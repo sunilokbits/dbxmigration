@@ -141,6 +141,7 @@ function switchTab(id,btn){
     // Auto-sync hidden wfDbr* fields from Settings / deployconfig
     _wfSyncHiddenFields();
     if(id==='wf-dashboard'||id==='wf-pipelines') wfRefreshAll();
+    if(id==='wf-metadata') mfRefresh();
     if(id==='wf-dashboard') jmRefreshActivity();
     if(id==='wf-jobs') jmRefreshAll();
     if(id==='wf-settings'){loadDeployConfig();loadSecretVault();}
@@ -1533,10 +1534,51 @@ async function wfCheckMetaStatus(){
           else el.textContent='✕';
         }
       }
+      mfRenderTableBars();
     }else{
       dot.style.background='#6b7280';lbl.textContent='Not Configured';
     }
   }catch(e){console.error('wfCheckMetaStatus',e);}
+}
+
+/* ─── MetadataFlow: setup progress stepper + metadata table tiles ─── */
+async function mfRefresh(){
+  const st={conn:false,meta:false,nb:false,pipes:0,runs:0};
+  await Promise.all([
+    wfCheckMetaStatus(), wfCheckNbStatus(),
+    fetch('/api/v1/deploy-config').then(r=>r.json()).then(d=>{ st.conn=!!(d.success&&d.config&&d.config.databricks_host); }).catch(()=>{}),
+    fetch('/api/v1/workflow/stats').then(r=>r.json()).then(d=>{ const s=(d&&d.stats)||{};
+      st.pipes=Number(s.total_pipelines)||0; st.runs=(Number(s.success_jobs)||0)+(Number(s.failed_jobs)||0); }).catch(()=>{}),
+  ]);
+  st.meta=!!_wfMetaReady; st.nb=!!_wfNbDeployed;
+  mfRenderSteps(st); mfRenderTableBars();
+}
+function mfRenderSteps(st){
+  const el=G('mfSteps'); if(!el) return;
+  const steps=[
+    {done:st.conn,t:'Connect Databricks',s:st.conn?'Host and token saved':'Add host and token in Settings',go:"switchTab('wf-settings',G('nav-wf-settings'))"},
+    {done:st.meta,t:'Create MetadataFlow',s:st.meta?'Delta metadata tables ready':'Provision the metadata tables',go:"G('wfMetaCard').scrollIntoView({behavior:'smooth'})"},
+    {done:st.nb,t:'Deploy notebooks',s:st.nb?'Pipeline notebooks deployed':'Upload the pipeline notebooks',go:"(G('wfNotebookCard')&&G('wfNotebookCard').style.display!=='none'?G('wfNotebookCard'):G('wfMetaCard')).scrollIntoView({behavior:'smooth'})"},
+    {done:st.pipes>0,t:'Create pipelines',s:st.pipes?st.pipes+' pipeline'+(st.pipes!==1?'s':'')+' created':'Pick tables in Pipeline Studio',go:"switchTab('wf-pipelines',G('nav-wf-pipelines'))"},
+    {done:st.runs>0,t:'Run jobs',s:st.runs?st.runs+' job'+(st.runs!==1?'s':'')+' have run':'Run them from Job Manager',go:"switchTab('wf-jobs',G('nav-wf-jobs'))"},
+  ];
+  const n=steps.filter(x=>x.done).length, next=steps.findIndex(x=>!x.done);
+  const cnt=G('mfStepsCount'); if(cnt) cnt.textContent=n+' of '+steps.length+' done';
+  const bar=G('mfStepsBar'); if(bar) bar.style.width=(100*n/steps.length)+'%';
+  el.innerHTML=steps.map((x,i)=>`<div class="mf-step${x.done?' done':''}${i===next?' next':''}" onclick="${x.go}" title="${_esc(x.s)}">
+      <div class="mf-step-n">${x.done?'✓':i+1}</div>
+      <div class="mf-step-b"><div class="mf-step-t">${_esc(x.t)}</div><div class="mf-step-s">${_esc(x.s)}</div></div></div>`).join('');
+}
+/* Each metadata table tile gets a bar showing its share of all metadata rows. */
+function mfRenderTableBars(){
+  const tiles=[...document.querySelectorAll('#wfMetaTableGrid .wf-meta-tbl')];
+  const val=t=>{ const v=t.querySelector('[id^="wfMetaTbl"]'); const n=Number(v&&v.textContent); return isFinite(n)?n:0; };
+  const max=Math.max(1,...tiles.map(val));
+  tiles.forEach(t=>{
+    let b=t.querySelector('.mf-tbl-bar');
+    if(!b){ b=document.createElement('div'); b.className='mf-tbl-bar'; b.innerHTML='<span></span>'; t.appendChild(b); }
+    b.firstChild.style.width=(100*val(t)/max)+'%';
+  });
 }
 
 async function wfLoadMetadata(){
@@ -2586,10 +2628,69 @@ async function wfRefreshPipelines(){
     if(!d.success)return;
     _wfPipelineData=d.groups||[];
     _wfRenderFilteredPipelines();
+    psRenderOverview();
   }catch(e){console.error('wfRefreshPipelines',e);}
 }
 function wfFilterPipelineGroups(val){
   _wfRenderFilteredPipelines();
+  psRenderOverview();
+}
+
+/* ─── Pipeline Studio overview: KPI tiles, status donut, layer progress and
+   recent activity. Everything describes all pipelines and clicks filter the
+   Active Pipeline Groups list below (click again to clear). */
+const PS_KEYS=['success','in_progress','running','failed','created'];
+function psFilterStatus(st){
+  const sel=G('wfPipelineStatusFilter'); if(!sel) return;
+  sel.value=(st&&sel.value!==st)?st:'';
+  wfFilterPipelineGroups();
+  const list=G('wfPipelineList'); if(list&&st) list.scrollIntoView({behavior:'smooth',block:'nearest'});
+}
+function psFocusTable(t){
+  const q=G('wfPipelineFilter'); if(!q) return;
+  q.value=q.value===t?'':t;
+  wfFilterPipelineGroups();
+  const list=G('wfPipelineList'); if(list) list.scrollIntoView({behavior:'smooth',block:'nearest'});
+}
+function psRenderOverview(){
+  const kp=G('psKpis'); if(!kp) return;
+  const gs=_wfPipelineData||[], cur=(G('wfPipelineStatusFilter')||{}).value||'';
+  const c={}; PS_KEYS.forEach(k=>c[k]=gs.filter(g=>g.status===k).length);
+  const inc=gs.filter(g=>String(g.load_type||'').toLowerCase()==='incremental').length;
+  const sdp=gs.filter(g=>g.pipeline_mode==='dlt').length;
+  const tile=(key,label,val,sub,cls)=>`<div class="jm-kpi ${cls}${key&&cur===key?' on':''}" onclick="psFilterStatus('${key}')" title="${key?'Show '+label.toLowerCase()+' pipelines':'Show all pipelines'}">
+      <div class="jm-kpi-l">${label}</div><div class="jm-kpi-v">${val}</div><div class="jm-kpi-s">${sub}</div></div>`;
+  kp.innerHTML=
+    tile('','Pipelines',gs.length,gs.length?(inc+' incremental · '+(gs.length-inc)+' full'):'none created yet','jm-k-total')+
+    tile('success','Fully migrated',c.success,'all stages succeeded','jm-k-ok')+
+    tile('in_progress','Partly done',c.in_progress,'some stages done','jm-k-part')+
+    tile('running','Running',c.running,c.running?'live now':'idle','jm-k-run'+(c.running?' jm-pulse':''))+
+    tile('failed','Failed',c.failed,c.failed?'needs attention':'none failing','jm-k-fail')+
+    tile('created','Not run yet',c.created,sdp?(sdp+' on SDP · '+(gs.length-sdp)+' on Spark'):'created, never run','jm-k-new');
+  const dn=G('psDonut'); if(dn) dn.innerHTML=_msDonutHtml(gs, PS_KEYS, 'psFilterStatus', 'No pipelines yet', 'migrated');
+  const ly=G('psLayers');
+  if(ly){
+    if(!gs.length) ly.innerHTML='<div class="jm-empty">No pipelines yet</div>';
+    else ly.innerHTML=DB_LAYERS.map(L=>{
+      const reached=x=>gs.filter(g=>(g.jobs||[]).some(j=>L.stages.includes(j.stage)&&j.status===x)).length;
+      const done=reached('success'), failed=reached('failed'), pct=Math.round(100*done/gs.length);
+      return `<div class="db-layer" title="Pipelines whose ${_esc(L.label.toLowerCase())} job succeeded">
+        <div class="db-layer-t"><span>${_esc(L.label)}</span><b>${done}<small> / ${gs.length}</small></b></div>
+        <div class="db-layer-bar"><span style="width:${pct}%;background:${L.color}"></span></div>
+        <div class="db-layer-s">${pct}% of pipelines${failed?` · <em>${failed} failing</em>`:''}</div></div>`;
+    }).join('');
+  }
+  const rc=G('psRecent');
+  if(rc){
+    const ts=g=>Date.parse(g.last_activity||g.created_at||'')||0;
+    const top=[...gs].sort((a,b)=>ts(b)-ts(a)).slice(0,5);
+    const q=(G('wfPipelineFilter')||{}).value||'';
+    rc.innerHTML=top.length?top.map(g=>{const st=JM_STATUS[g.status]||JM_STATUS.created;
+      return `<div class="ps-recent${q===g.full_table?' on':''}" onclick="psFocusTable('${_esc(g.full_table||'')}')" title="Show only this pipeline">
+        <i style="background:${st.color}"></i><span class="ps-recent-n">${_esc(g.full_table||g.table_name||'')}</span>
+        <span class="ps-recent-t">${_jmAgo(g.last_activity||g.created_at)}</span></div>`;}).join('')
+      :'<div class="jm-empty">No pipelines yet</div>';
+  }
 }
 function _wfRenderFilteredPipelines(){
     const el=G('wfPipelineList');
@@ -2791,6 +2892,7 @@ const JM_STATUS={
   running:{label:'Running',color:'#2563EB'},
   success:{label:'Success',color:'#059669'},
   failed:{label:'Failed',color:'#DC2626'},
+  in_progress:{label:'Partly done',color:'#D97706'},
 };
 const JM_STAGE_COLORS={extract:'#7C3AED',landing_to_bronze:'#B45309',bronze_to_silver:'#64748B',dlt_bronze_silver:'#D30E8B'};
 let _jmShown=JM_PAGE, _jmSearch='', _jmSearchTimer=null, _jmAutoTimer=null, _jmFocusJob=null;
@@ -2888,17 +2990,19 @@ function jmRenderDonut(){
 }
 /* Status donut + legend for every job; `clickFn` is called with the status key. */
 function _jmDonutHtml(clickFn){
-  const total=_wfAllJobs.length;
-  if(!total) return '<div class="jm-empty">No jobs yet</div>';
-  const keys=['success','failed','running','created'];
+  return _msDonutHtml(_wfAllJobs, ['success','failed','running','created'], clickFn, 'No jobs yet', 'succeeded');
+}
+/* Conic-gradient donut + clickable legend for any list of items with a .status. */
+function _msDonutHtml(items, keys, clickFn, emptyText, okLabel){
+  const total=items.length;
+  if(!total) return `<div class="jm-empty">${emptyText}</div>`;
+  const count=k=>items.filter(x=>x.status===k).length;
   let acc=0; const stops=[];
-  keys.forEach(k=>{ const n=_wfAllJobs.filter(j=>j.status===k).length; if(!n) return;
+  keys.forEach(k=>{ const n=count(k); if(!n) return;
     const a=acc/total*360, b=(acc+n)/total*360; stops.push(`${JM_STATUS[k].color} ${a}deg ${b}deg`); acc+=n; });
   if(acc<total) stops.push(`#E2E8F0 ${acc/total*360}deg 360deg`);
-  const ok=_wfAllJobs.filter(j=>j.status==='success').length;
-  return `<div class="jm-donut" style="background:conic-gradient(${stops.join(',')})"><div class="jm-donut-hole"><b>${Math.round(100*ok/total)}%</b><span>succeeded</span></div></div>
-    <div class="jm-legend">${keys.map(k=>{const n=_wfAllJobs.filter(j=>j.status===k).length;
-      return `<div class="jm-leg" onclick="${clickFn}('${k}')" title="Show: ${JM_STATUS[k].label}"><i style="background:${JM_STATUS[k].color}"></i>${JM_STATUS[k].label}<b>${n}</b></div>`;}).join('')}</div>`;
+  return `<div class="jm-donut" style="background:conic-gradient(${stops.join(',')})"><div class="jm-donut-hole"><b>${Math.round(100*count('success')/total)}%</b><span>${okLabel}</span></div></div>
+    <div class="jm-legend">${keys.map(k=>`<div class="jm-leg" onclick="${clickFn}('${k}')" title="Show: ${JM_STATUS[k].label}"><i style="background:${JM_STATUS[k].color}"></i>${JM_STATUS[k].label}<b>${count(k)}</b></div>`).join('')}</div>`;
 }
 
 function jmRenderStages(){
