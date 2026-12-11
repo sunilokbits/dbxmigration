@@ -8,7 +8,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/static/main.css?v=59">
 <link rel="stylesheet" href="/static/supplementary.css?v=50">
-<link rel="stylesheet" href="/static/analytics.css?v=1">
+<link rel="stylesheet" href="/static/analytics.css?v=2">
 <style>
   /* Force light sidebar - overrides all cached CSS */
   /* Insight brand palette (sampled from insight.com's own logo mark):
@@ -687,7 +687,7 @@
     </div>
 
     <!-- ═══════════ SYSTEM HEALTH CHECK ═══════════ -->
-    <div id="pane-healer" class="tab-pane">
+    <div id="pane-healer" class="tab-pane ms-analytics ms-page">
       <div class="l-col">
         <!-- Health Dashboard -->
         <div class="card" style="flex-shrink:0;">
@@ -823,7 +823,7 @@
     </div>
 
     <!-- ═══════════ WORKFLOW MANAGER — DASHBOARD ═══════════ -->
-    <div id="pane-wf-dashboard" class="tab-pane" style="padding:16px 22px 20px;gap:12px;">
+    <div id="pane-wf-dashboard" class="tab-pane ms-analytics ms-page" style="padding:16px 22px 20px;gap:12px;">
       <!-- Page Header (compact) -->
       <div>
         <div style="display:flex;align-items:center;gap:12px;margin-bottom:0;">
@@ -843,35 +843,51 @@
 
       <!-- KPI Stats Row (compact) -->
       <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:10px;">
-        <div class="kpi-card kpi-blue" style="padding:14px 14px;">
+        <div class="kpi-card kpi-blue" style="padding:14px 14px;" onclick="switchTab('wf-pipelines',G('nav-wf-pipelines'))" title="Open Pipeline Studio">
           <div class="kpi-icon" style="width:28px;height:28px;top:10px;right:10px;"><svg viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg></div>
           <div class="kpi-label">Pipelines</div>
           <div class="kpi-value" id="wfStatPipelines" style="font-size:24px;">0</div>
           <div class="kpi-sub">Active pipelines</div>
         </div>
-        <div class="kpi-card kpi-indigo" style="padding:14px 14px;">
+        <div class="kpi-card kpi-indigo" style="padding:14px 14px;" onclick="dbGoJobs('')" title="Open Job Manager">
           <div class="kpi-icon" style="width:28px;height:28px;top:10px;right:10px;"><svg viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="14" rx="2" ry="2"/><path d="M16 21V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v16"/></svg></div>
           <div class="kpi-label">Total Jobs</div>
           <div class="kpi-value" id="wfStatJobs" style="font-size:24px;">0</div>
           <div class="kpi-sub">All registered jobs</div>
         </div>
-        <div class="kpi-card kpi-green" style="padding:14px 14px;">
+        <div class="kpi-card kpi-green" style="padding:14px 14px;" onclick="dbGoJobs('success')" title="Show succeeded jobs in Job Manager">
           <div class="kpi-icon" style="width:28px;height:28px;top:10px;right:10px;"><svg viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 11-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg></div>
           <div class="kpi-label">Succeeded</div>
           <div class="kpi-value" id="wfStatSuccess" style="font-size:24px;">0</div>
           <div class="kpi-sub">Completed successfully</div>
         </div>
-        <div class="kpi-card kpi-red" style="padding:14px 14px;">
+        <div class="kpi-card kpi-red" style="padding:14px 14px;" onclick="dbGoJobs('failed')" title="Show failed jobs in Job Manager">
           <div class="kpi-icon" style="width:28px;height:28px;top:10px;right:10px;"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg></div>
           <div class="kpi-label">Failed</div>
           <div class="kpi-value" id="wfStatFailed" style="font-size:24px;">0</div>
           <div class="kpi-sub">Needs attention</div>
         </div>
-        <div class="kpi-card kpi-amber" style="padding:14px 14px;">
+        <div class="kpi-card kpi-amber" style="padding:14px 14px;" onclick="switchTab('wf-progress',G('nav-wf-progress'))" title="Open Progress Tracker">
           <div class="kpi-icon" style="width:28px;height:28px;top:10px;right:10px;"><svg viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg></div>
           <div class="kpi-label">Tables Migrated</div>
           <div class="kpi-value" id="wfStatRows" style="font-size:24px;">0</div>
           <div class="kpi-sub" id="wfStatRowsSub">Fully reached Silver</div>
+        </div>
+      </div>
+
+      <!-- ══ At a glance (same visuals as Job Manager; click to drill in) ══ -->
+      <div class="db-overview">
+        <div class="card jm-card card-lb card-lb-green">
+          <div class="jm-h" title="Status of each job's last run. Click a row to open those jobs in Job Manager.">Job health <span class="ma-hint">click to drill in</span></div>
+          <div id="dbDonut" class="jm-donut-wrap"><div class="jm-empty">Loading…</div></div>
+        </div>
+        <div class="card jm-card card-lb card-lb-blue">
+          <div class="jm-h">Run activity · last 14 days <span class="jm-h-sub" id="dbActSrc"></span></div>
+          <div id="dbActivity"><div class="jm-empty">Loading…</div></div>
+        </div>
+        <div class="card jm-card card-lb card-lb-purple">
+          <div class="jm-h" title="Tables whose latest job for that layer succeeded">Migration progress <span class="jm-h-sub">tables per layer</span></div>
+          <div id="dbLayers" class="db-layers"><div class="jm-empty">Loading…</div></div>
         </div>
       </div>
 
@@ -3002,7 +3018,7 @@
     <!-- ═══════════════════════════════════════════════════════════════════════
          AUDIT & COMPLIANCE LOG PANE
          ═══════════════════════════════════════════════════════════════════════ -->
-    <div id="pane-wf-audit" class="tab-pane" style="flex-direction:column;">
+    <div id="pane-wf-audit" class="tab-pane ms-analytics ms-page" style="flex-direction:column;">
         <!-- Breadcrumb -->
         <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;">
           <button class="btn btn-ghost btn-xs" onclick="switchTab('wf-dashboard',G('nav-wf-dashboard'))" style="padding:4px 8px;">
@@ -3017,19 +3033,19 @@
 
         <!-- Summary KPI Cards -->
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;">
-          <div class="kpi-card kpi-indigo">
+          <div class="kpi-card kpi-indigo" onclick="auditKpiFilter('')" title="Show all events in the log">
             <div class="kpi-icon"><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></div>
             <div class="kpi-label">Total Events</div>
             <div class="kpi-value" id="auditTotalEvents">0</div>
             <div class="kpi-sub">All tracked actions</div>
           </div>
-          <div class="kpi-card kpi-amber">
+          <div class="kpi-card kpi-amber" onclick="auditKpiFilter('config')" title="Filter the log to config changes">
             <div class="kpi-icon"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div>
             <div class="kpi-label">Config Changes</div>
             <div class="kpi-value" id="auditConfigChanges">0</div>
             <div class="kpi-sub">Configuration updates</div>
           </div>
-          <div class="kpi-card kpi-blue">
+          <div class="kpi-card kpi-blue" onclick="auditKpiFilter('access')" title="Filter the log to access events">
             <div class="kpi-icon"><svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/></svg></div>
             <div class="kpi-label">Access Events</div>
             <div class="kpi-value" id="auditAccessEvents">0</div>
@@ -3173,7 +3189,7 @@
     <!-- ═══════════════════════════════════════════════════════════════════════
          JOB SCHEDULER PANE
          ═══════════════════════════════════════════════════════════════════════ -->
-    <div id="pane-wf-scheduler" class="tab-pane" style="flex-direction:column;">
+    <div id="pane-wf-scheduler" class="tab-pane ms-analytics ms-page" style="flex-direction:column;">
         <!-- Breadcrumb -->
         <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;">
           <button class="btn btn-ghost btn-xs" onclick="switchTab('wf-dashboard',G('nav-wf-dashboard'))" style="padding:4px 8px;">
@@ -3779,7 +3795,7 @@
 <!-- ════════════════════════════════════════════════════════════════════════════
      FINOPS PANE — cost of migration workloads (static/finops.js)
      ════════════════════════════════════════════════════════════════════════════ -->
-<div id="pane-wf-finops" class="tab-pane" style="flex-direction:column;">
+<div id="pane-wf-finops" class="tab-pane ms-analytics ms-page" style="flex-direction:column;">
   <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;flex-wrap:wrap;">
     <button class="btn btn-ghost btn-xs" onclick="switchTab('wf-dashboard',G('nav-wf-dashboard'))" style="padding:4px 8px;">
       <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
@@ -3916,7 +3932,7 @@
 <!-- ════════════════════════════════════════════════════════════════════════════
      DATA MODELING PANE — Star / Snowflake Schema Builder
      ════════════════════════════════════════════════════════════════════════════ -->
-<div id="pane-wf-datamodel" class="tab-pane" style="flex-direction:column;">
+<div id="pane-wf-datamodel" class="tab-pane ms-analytics ms-page" style="flex-direction:column;">
   <!-- Breadcrumb -->
   <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;">
     <button class="btn btn-ghost btn-xs" onclick="switchTab('wf-dashboard',G('nav-wf-dashboard'))" style="padding:4px 8px;">
@@ -3935,21 +3951,25 @@
       <div class="kpi-icon"><svg viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 21V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v16"/></svg></div>
       <div class="kpi-label">Tables Selected</div>
       <div class="kpi-value" id="dmKpiTables">0</div>
+      <div class="kpi-sub">Selected for the model</div>
     </div>
     <div class="kpi-card kpi-blue">
       <div class="kpi-icon"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="3" x2="9" y2="21"/></svg></div>
       <div class="kpi-label">Fact Tables</div>
       <div class="kpi-value" id="dmKpiFacts">0</div>
+      <div class="kpi-sub">Measures &amp; events</div>
     </div>
     <div class="kpi-card kpi-green">
       <div class="kpi-icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></div>
       <div class="kpi-label">Dimensions</div>
       <div class="kpi-value" id="dmKpiDims">0</div>
+      <div class="kpi-sub">Descriptive context</div>
     </div>
-    <div class="kpi-card" style="background:linear-gradient(135deg,#FFFBEB,#FEF3C7);border:1px solid rgba(245,158,11,.2);">
-      <div class="kpi-icon" style="color:#F59E0B;"><svg viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></div>
+    <div class="kpi-card kpi-amber">
+      <div class="kpi-icon"><svg viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></div>
       <div class="kpi-label">Schema Type</div>
-      <div class="kpi-value" id="dmKpiSchema" style="font-size:16px;">—</div>
+      <div class="kpi-value" id="dmKpiSchema">—</div>
+      <div class="kpi-sub">Star or Snowflake</div>
     </div>
   </div>
 
@@ -4306,7 +4326,7 @@
     <!-- ═════════════════════════════════════════════════════════════════════
          DISCOVERY TAB
          ═════════════════════════════════════════════════════════════════════ -->
-    <div id="pane-wf-discovery" class="tab-pane" style="display:none;flex-direction:column;">
+    <div id="pane-wf-discovery" class="tab-pane ms-analytics ms-page" style="display:none;flex-direction:column;">
       <style>
         /* ── Discovery-scoped styles ── */
         #pane-wf-discovery.active{display:flex!important;flex-direction:column!important;}
@@ -4448,36 +4468,36 @@
 
         <!-- 2. KPI Cards — Object Inventory (9 cards) -->
         <div class="disc-kpi-row" style="grid-template-columns:repeat(auto-fill,minmax(120px,1fr));">
-          <div class="disc-kpi-card dkc-blue">
+          <div class="disc-kpi-card dkc-blue" data-dk="type:all" onclick="discKpiFilter('type','all')" title="Show all objects (clears the filters)">
             <div class="disc-k-n" id="discKpiTotal">0</div><div class="disc-k-l">Total Objects</div>
             <div class="disc-k-ico"><svg viewBox="0 0 24 24" style="width:24px;height:24px;stroke:#3B82F6;fill:none;stroke-width:2;"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg></div>
           </div>
-          <div class="disc-kpi-card dkc-indigo">
+          <div class="disc-kpi-card dkc-indigo" data-dk="type:stored_procedure" onclick="discKpiFilter('type','stored_procedure')" title="Filter the Bill of Materials">
             <div class="disc-k-n" id="discKpiSP">0</div><div class="disc-k-l">Stored Procs</div>
             <div class="disc-k-ico"><svg viewBox="0 0 24 24" style="width:24px;height:24px;stroke:#6366F1;fill:none;stroke-width:2;"><path d="M4 17l6-6-6-6"/><line x1="12" y1="19" x2="20" y2="19"/></svg></div>
           </div>
-          <div class="disc-kpi-card dkc-teal">
+          <div class="disc-kpi-card dkc-teal" data-dk="type:view" onclick="discKpiFilter('type','view')" title="Filter the Bill of Materials">
             <div class="disc-k-n" id="discKpiViews">0</div><div class="disc-k-l">Views</div>
             <div class="disc-k-ico"><svg viewBox="0 0 24 24" style="width:24px;height:24px;stroke:#14B8A6;fill:none;stroke-width:2;"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></div>
           </div>
-          <div class="disc-kpi-card dkc-purple">
+          <div class="disc-kpi-card dkc-purple" data-dk="type:udf" onclick="discKpiFilter('type','udf')" title="Filter the Bill of Materials">
             <div class="disc-k-n" id="discKpiUDFs">0</div><div class="disc-k-l">UDFs</div>
             <div class="disc-k-ico"><svg viewBox="0 0 24 24" style="width:24px;height:24px;stroke:#8B5CF6;fill:none;stroke-width:2;"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></div>
           </div>
-          <div class="disc-kpi-card dkc-amber">
+          <div class="disc-kpi-card dkc-amber" data-dk="type:table" onclick="discKpiFilter('type','table')" title="Filter the Bill of Materials">
             <div class="disc-k-n" id="discKpiTables">0</div><div class="disc-k-l">Tables</div>
             <div class="disc-k-ico"><svg viewBox="0 0 24 24" style="width:24px;height:24px;stroke:#D97706;fill:none;stroke-width:2;"><ellipse cx="12" cy="6" rx="9" ry="3"/><path d="M3 6v6c0 1.66 4.03 3 9 3s9-1.34 9-3V6"/><path d="M3 12v6c0 1.66 4.03 3 9 3s9-1.34 9-3v-6"/></svg></div>
           </div>
-          <div class="disc-kpi-card dkc-green">
+          <div class="disc-kpi-card dkc-green" data-dk="tier:Simple" onclick="discKpiFilter('tier','Simple')" title="Filter the Bill of Materials">
             <div class="disc-k-n" id="discKpiSimple">0</div><div class="disc-k-l">Simple</div>
           </div>
-          <div class="disc-kpi-card dkc-yellow">
+          <div class="disc-kpi-card dkc-yellow" data-dk="tier:Moderate" onclick="discKpiFilter('tier','Moderate')" title="Filter the Bill of Materials">
             <div class="disc-k-n" id="discKpiModerate">0</div><div class="disc-k-l">Moderate</div>
           </div>
-          <div class="disc-kpi-card dkc-orange">
+          <div class="disc-kpi-card dkc-orange" data-dk="tier:Complex" onclick="discKpiFilter('tier','Complex')" title="Filter the Bill of Materials">
             <div class="disc-k-n" id="discKpiComplex">0</div><div class="disc-k-l">Complex</div>
           </div>
-          <div class="disc-kpi-card dkc-red">
+          <div class="disc-kpi-card dkc-red" data-dk="tier:Very Complex" onclick="discKpiFilter('tier','Very Complex')" title="Filter the Bill of Materials">
             <div class="disc-k-n" id="discKpiVComplex">0</div><div class="disc-k-l">Very Complex</div>
           </div>
         </div>
@@ -4610,8 +4630,8 @@
      ════════════════════════════════════════════════════════════════════════════ -->
 <script src="/api/v1/sources/registry.js"></script>
 <script src="/static/sources.js?v=1"></script>
-<script src="/static/main.js?v=11122026j"></script>
-<script src="/static/discovery.js?v=34"></script>
+<script src="/static/main.js?v=11122026k"></script>
+<script src="/static/discovery.js?v=35"></script>
 
 <!-- Post-diagnostic: runs AFTER the main script to verify & add fallback listeners -->
 <script src="/static/charts.js?v=19"></script>
@@ -4620,11 +4640,11 @@
 <script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js" defer onerror="console.warn('D3 CDN failed to load')"></script>
 <!-- Chart.js for Reports & Analytics -->
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer onerror="console.warn('Chart.js CDN failed to load')"></script>
-<script src="/static/analytics-theme.js?v=1" defer></script>
+<script src="/static/analytics-theme.js?v=3" defer></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js" defer onerror="console.warn('JSZip CDN failed to load')"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.2/jspdf.umd.min.js" defer onerror="console.warn('jsPDF CDN failed to load')"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.4/jspdf.plugin.autotable.min.js" defer onerror="console.warn('jsPDF autotable CDN failed to load')"></script>
-<script src="/static/reports.js?v=24"></script>
+<script src="/static/reports.js?v=25"></script>
 
 <!-- ═══════ ACCELERATOR VIDEO MODAL ═══════ -->
 <div class="vid-overlay" id="vidOverlay" onclick="if(event.target===this)closeAcceleratorVideo()">
@@ -4655,7 +4675,7 @@
 </div>
 <script src="/static/supplementary.js?v=43"></script>
 <script src="/static/validate.js?v=5"></script>
-<script src="/static/finops.js?v=2"></script>
+<script src="/static/finops.js?v=4"></script>
 <script src="/static/preflight.js?v=1"></script>
 <script src="/static/genie-mcp.js?v=2"></script>
 

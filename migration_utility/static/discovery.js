@@ -242,6 +242,7 @@ function _discRenderKPI(){
 function _discRenderBOM(){
   const tbody = G('discBomBody');
   if(!tbody) return;
+  _discMarkKpis();
   const objs = _discReport.objects || [];
   const fType = G('discFilterType')?.value || 'all';
   const fTier = G('discFilterTier')?.value || 'all';
@@ -285,6 +286,24 @@ function _discRenderBOM(){
   </tr>`}).join('');
 }
 
+/* ── Tiles & charts filter the Bill of Materials (click again to clear) ── */
+function discKpiFilter(kind, value){
+  const sel = G(kind==='tier' ? 'discFilterTier' : 'discFilterType');
+  if(!sel) return;
+  if(value==='all'){
+    ['discFilterType','discFilterTier','discFilterRisk'].forEach(id=>{ const e=G(id); if(e) e.value='all'; });
+    const q=G('discSearch'); if(q) q.value='';
+  } else sel.value = sel.value===value ? 'all' : value;
+  _discRenderBOM();
+}
+function _discMarkKpis(){
+  const t=(G('discFilterType')||{}).value||'all', r=(G('discFilterTier')||{}).value||'all';
+  document.querySelectorAll('.disc-kpi-card[data-dk]').forEach(el=>{
+    const [k,v]=el.dataset.dk.split(':');
+    el.classList.toggle('ma-on', v!=='all' && (k==='type'?t:r)===v);
+  });
+}
+
 /* ── Charts (Chart.js) ── */
 let _discDonut = null;
 let _discBar   = null;
@@ -309,8 +328,11 @@ function _discRenderDonut(){
     },
     options: {
       responsive:true, maintainAspectRatio:false,
-      plugins:{legend:{position:'bottom',labels:{color:'#4a5568',font:{size:11}}}},
+      plugins:{legend:{position:'bottom',labels:{color:'#4a5568',font:{size:11}}},
+        msAnalyticsTheme:{centreLabel:'objects',emptyText:'No objects scanned yet',emptyHint:'Run a discovery scan'}},
       cutout:'60%',
+      onClick:(evt, els)=>{ if(els && els.length) discKpiFilter('tier', ['Simple','Moderate','Complex','Very Complex'][els[0].index]); },
+      onHover:(evt, els)=>{ const t=evt.native&&evt.native.target; if(t) t.style.cursor=els&&els.length?'pointer':'default'; },
     },
   });
 }
@@ -334,8 +356,12 @@ function _discRenderBar(){
     },
     options: {
       indexAxis:'y', responsive:true, maintainAspectRatio:false,
-      plugins:{legend:{display:false}},
-      scales:{x:{grid:{color:'#e2e8f020'},ticks:{color:'#718096'}},y:{ticks:{color:'#4a5568',font:{size:11}}}},
+      plugins:{legend:{display:false},msAnalyticsTheme:{emptyText:'No objects scanned yet',emptyHint:'Run a discovery scan'}},
+      scales:{x:{grid:{color:'#e2e8f020'},ticks:{color:'#718096'}},y:{grid:{display:false},ticks:{color:'#4a5568',autoSkip:false,font:{size:10}}}},
+      // Click a bar to find that object in the Bill of Materials.
+      onClick:(evt, els)=>{ if(!els || !els.length) return; const o=objs[els[0].index], q=G('discSearch');
+        if(o && q){ q.value = q.value===o.name ? '' : o.name; _discRenderBOM(); q.scrollIntoView({behavior:'smooth',block:'center'}); } },
+      onHover:(evt, els)=>{ const t=evt.native&&evt.native.target; if(t) t.style.cursor=els&&els.length?'pointer':'default'; },
     },
   });
 }

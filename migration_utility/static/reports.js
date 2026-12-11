@@ -803,8 +803,6 @@ function auditRenderChecklist(events, stats){
   const score=Math.round((passedCount/checks.length)*100);
   const scoreEl=G('auditComplianceScore');
   scoreEl.textContent=score+'%';
-  // On gradient card, always white text
-  scoreEl.style.color='#fff';
 
   G('auditChecklist').innerHTML=checks.map(c=>`
     <div style="display:flex;align-items:center;gap:10px;padding:8px 10px;background:var(--surface-2);border-radius:var(--r);border-left:3px solid ${c.passed?'var(--green)':'var(--surface-3)'};">
@@ -834,8 +832,10 @@ function auditRenderVolumeChart(events){
   const data=Object.values(byDate);
   auditVolumeChart=new Chart(ctx,{
     type:'bar',
-    data:{labels,datasets:[{label:'Events',data,backgroundColor:'rgba(99,102,241,.6)',borderColor:'rgb(99,102,241)',borderWidth:1,borderRadius:4}]},
-    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{x:{ticks:{maxTicksLimit:10,font:{size:9}}},y:{beginAtZero:true,ticks:{stepSize:1}}}}
+    data:{labels:labels.map(l=>{const d=new Date(l);return isNaN(d)?l:d.toLocaleDateString('en-US',{month:'short',day:'numeric'});}),
+      datasets:[{label:'Events',data,backgroundColor:'rgba(99,102,241,.6)',borderColor:'rgb(99,102,241)',borderWidth:1,borderRadius:4}]},
+    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},msAnalyticsTheme:{emptyText:'No events in the last 30 days',emptyHint:'Run or configure a migration to log events'}},
+      scales:{x:{grid:{display:false},ticks:{maxTicksLimit:10,maxRotation:0,font:{size:10}}},y:{beginAtZero:true,ticks:{precision:0}}}}
   });
 }
 
@@ -849,9 +849,10 @@ function auditRenderCategoryChart(events){
   const colors=['rgba(59,130,246,.7)','rgba(245,158,11,.7)','rgba(16,185,129,.7)','rgba(239,68,68,.7)','rgba(139,92,246,.7)','rgba(236,72,153,.7)'];
   auditCategoryChart=new Chart(ctx,{
     type:'doughnut',
-    data:{labels,datasets:[{data,backgroundColor:colors.slice(0,labels.length),borderWidth:2,borderColor:'var(--surface-1)'}]},
-    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'right',labels:{font:{size:11},padding:12}}}}
+    data:{labels:labels.map(l=>l.charAt(0).toUpperCase()+l.slice(1)),datasets:[{data,backgroundColor:colors.slice(0,labels.length),borderWidth:2,borderColor:'var(--surface-1)'}]},
+    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'right',labels:{font:{size:11},padding:12}},msAnalyticsTheme:{centreLabel:'events'}}}
   });
+  maChartFilter(auditCategoryChart, 'auditFilterCategory', labels, auditFilterLog);
 }
 
 function auditRenderSeverityChart(events){
@@ -859,16 +860,18 @@ function auditRenderSeverityChart(events){
   if(auditSeverityChart){auditSeverityChart.destroy();}
   const sevMap={info:0,warning:0,error:0,critical:0};
   events.forEach(e=>{if(e.severity in sevMap) sevMap[e.severity]++;});
+  // Horizontal bars read more accurately than a polar area chart; click a bar to filter the log.
   auditSeverityChart=new Chart(ctx,{
-    type:'polarArea',
+    type:'bar',
     data:{
       labels:['Info','Warning','Error','Critical'],
-      datasets:[{data:[sevMap.info,sevMap.warning,sevMap.error,sevMap.critical],
-        backgroundColor:['rgba(59,130,246,.5)','rgba(245,158,11,.5)','rgba(239,68,68,.5)','rgba(220,38,38,.7)'],
-        borderWidth:1}]
+      datasets:[{label:'Events',data:[sevMap.info,sevMap.warning,sevMap.error,sevMap.critical],
+        backgroundColor:['#3B82F6','#F59E0B','#EF4444','#991B1B']}]
     },
-    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'right',labels:{font:{size:11},padding:12}}},scales:{r:{ticks:{stepSize:1}}}}
+    options:{indexAxis:'y',responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},msAnalyticsTheme:{emptyText:'No events yet'}},
+      scales:{x:{beginAtZero:true,ticks:{precision:0}},y:{grid:{display:false}}}}
   });
+  maChartFilter(auditSeverityChart, 'auditFilterSeverity', ['info','warning','error','critical'], auditFilterLog);
 }
 
 function auditSeverityBadge(sev){
@@ -1047,6 +1050,15 @@ function auditShowDbxLogDetail(tr){
 function escHtml(s){
   if(!s) return '';
   const d=document.createElement('div');d.textContent=s;return d.innerHTML;
+}
+
+/* Audit KPI tiles: click to filter the event log by category (again to clear). */
+function auditKpiFilter(cat){
+  const c=G('auditFilterCategory'), sv=G('auditFilterSeverity'), q=G('auditSearch');
+  if(!c) return;
+  if(!cat){ c.value=''; if(sv) sv.value=''; if(q) q.value=''; }
+  else c.value = c.value===cat ? '' : cat;
+  auditFilterLog();
 }
 
 function auditFilterLog(){
