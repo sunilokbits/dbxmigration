@@ -152,17 +152,25 @@
     var byDay=d.by_day||[];
     $('foTrendEmpty').style.display=byDay.length?'none':'';
     if(charts.trend)charts.trend.destroy();
+    // Daily bars plus a running total, so the page shows both pace and spend to date.
+    var run=0, cum=byDay.map(function(x){run+=Number(x.cost)||0;return Math.round(run*100)/100;});
     charts.trend=new Chart($('foTrend'),{type:'bar',
-      data:{labels:byDay.map(function(x){return x.date;}),datasets:[{label:'Cost (USD)',data:byDay.map(function(x){return x.cost;}),backgroundColor:'#10B981',borderRadius:3,maxBarThickness:28}]},
-      options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},tooltip:{callbacks:{label:function(c){return money(c.parsed.y)+(d.mode==='estimate'?' (est.)':'');}}}},
-        scales:{x:{grid:{display:false},ticks:{maxRotation:0,autoSkip:true,maxTicksLimit:10,font:{size:10}}},y:{beginAtZero:true,ticks:{callback:function(v){return '$'+v;},font:{size:10}}}}}});
+      data:{labels:byDay.map(function(x){return x.date;}),datasets:[
+        {label:'Daily cost',data:byDay.map(function(x){return x.cost;}),backgroundColor:'#10B981',borderRadius:3,maxBarThickness:28,yAxisID:'y',order:2},
+        {type:'line',label:'Cumulative',data:cum,borderColor:'#7C3AED',fill:false,yAxisID:'y2',order:1}]},
+      options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:true,position:'top',align:'end'},tooltip:{callbacks:{label:function(c){return c.dataset.label+': '+money(c.parsed.y)+(d.mode==='estimate'?' (est.)':'');}}},
+          msAnalyticsTheme:{emptyText:'No migration runs in this period',emptyHint:'Pick a longer period above'}},
+        scales:{x:{grid:{display:false},ticks:{maxRotation:0,autoSkip:true,maxTicksLimit:10,font:{size:10}}},
+          y:{beginAtZero:true,ticks:{callback:function(v){return '$'+v;},font:{size:10}}},
+          y2:{beginAtZero:true,position:'right',grid:{display:false},ticks:{callback:function(v){return '$'+v;},font:{size:10}}}}}});
     var cats=d.by_category||[];
     $('foCatsEmpty').style.display=cats.length?'none':'';
     if(charts.cats)charts.cats.destroy();
     var pal=['#10B981','#3B82F6','#8B5CF6','#F59E0B','#EF4444','#0EA5E9','#64748B'];
     charts.cats=new Chart($('foCats'),{type:'doughnut',
       data:{labels:cats.map(function(x){return x.name;}),datasets:[{data:cats.map(function(x){return x.cost;}),backgroundColor:pal,borderWidth:2,borderColor:'#fff'}]},
-      options:{responsive:true,maintainAspectRatio:false,cutout:'62%',plugins:{legend:{position:'bottom',labels:{boxWidth:10,font:{size:10}}},tooltip:{callbacks:{label:function(c){return c.label+': '+money(c.parsed);}}}}}});
+      options:{responsive:true,maintainAspectRatio:false,cutout:'62%',plugins:{legend:{position:'bottom',labels:{boxWidth:10,font:{size:10}}},tooltip:{callbacks:{label:function(c){return c.label+': '+money(c.parsed)+(d.mode==='estimate'?' (est.)':'');}}},
+        msAnalyticsTheme:{legendPosition:'bottom',centre:function(t){return money(t);},centreLabel:d.mode==='estimate'?'est. total':'total'}}}});
   }
 
   function mini(d){

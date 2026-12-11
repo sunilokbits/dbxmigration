@@ -141,6 +141,7 @@ function switchTab(id,btn){
     // Auto-sync hidden wfDbr* fields from Settings / deployconfig
     _wfSyncHiddenFields();
     if(id==='wf-dashboard'||id==='wf-pipelines') wfRefreshAll();
+    if(id==='wf-dashboard') jmRefreshActivity();
     if(id==='wf-jobs') jmRefreshAll();
     if(id==='wf-settings'){loadDeployConfig();loadSecretVault();}
     if(id==='wf-admin' && typeof adminRefresh==='function') adminRefresh();
@@ -2857,7 +2858,7 @@ async function wfRefreshJobs(){
     // Forget selections for jobs that no longer exist.
     const ids=new Set(_wfAllJobs.map(j=>j.job_id));
     [..._wfSelectedJobs].forEach(id=>{ if(!ids.has(id)) _wfSelectedJobs.delete(id); });
-    jmRenderJobs(); jmRenderKpis(); jmRenderDonut(); jmRenderStages();
+    jmRenderJobs(); jmRenderKpis(); jmRenderDonut(); jmRenderStages(); dbRenderOverview();
     const up=G('jmUpdated'); if(up) up.textContent='Updated '+new Date().toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
     const dot=G('jmLiveDot'); if(dot) dot.classList.toggle('on', _wfAllJobs.some(j=>j.status==='running'));
     _wfScheduleAutoRefresh();
@@ -2883,18 +2884,21 @@ function jmRenderKpis(){
 }
 
 function jmRenderDonut(){
-  const el=G('jmDonut'); if(!el) return;
+  const el=G('jmDonut'); if(el) el.innerHTML=_jmDonutHtml('jmFilterStatus');
+}
+/* Status donut + legend for every job; `clickFn` is called with the status key. */
+function _jmDonutHtml(clickFn){
   const total=_wfAllJobs.length;
-  if(!total){ el.innerHTML='<div class="jm-empty">No jobs yet</div>'; return; }
+  if(!total) return '<div class="jm-empty">No jobs yet</div>';
   const keys=['success','failed','running','created'];
   let acc=0; const stops=[];
   keys.forEach(k=>{ const n=_wfAllJobs.filter(j=>j.status===k).length; if(!n) return;
     const a=acc/total*360, b=(acc+n)/total*360; stops.push(`${JM_STATUS[k].color} ${a}deg ${b}deg`); acc+=n; });
   if(acc<total) stops.push(`#E2E8F0 ${acc/total*360}deg 360deg`);
   const ok=_wfAllJobs.filter(j=>j.status==='success').length;
-  el.innerHTML=`<div class="jm-donut" style="background:conic-gradient(${stops.join(',')})"><div class="jm-donut-hole"><b>${Math.round(100*ok/total)}%</b><span>succeeded</span></div></div>
+  return `<div class="jm-donut" style="background:conic-gradient(${stops.join(',')})"><div class="jm-donut-hole"><b>${Math.round(100*ok/total)}%</b><span>succeeded</span></div></div>
     <div class="jm-legend">${keys.map(k=>{const n=_wfAllJobs.filter(j=>j.status===k).length;
-      return `<div class="jm-leg" onclick="jmFilterStatus('${k}')" title="Filter: ${JM_STATUS[k].label}"><i style="background:${JM_STATUS[k].color}"></i>${JM_STATUS[k].label}<b>${n}</b></div>`;}).join('')}</div>`;
+      return `<div class="jm-leg" onclick="${clickFn}('${k}')" title="Show: ${JM_STATUS[k].label}"><i style="background:${JM_STATUS[k].color}"></i>${JM_STATUS[k].label}<b>${n}</b></div>`;}).join('')}</div>`;
 }
 
 function jmRenderStages(){
@@ -2913,24 +2917,60 @@ function jmRenderStages(){
 }
 
 async function jmRefreshActivity(){
-  const el=G('jmActivity'); if(!el) return;
+  if(!G('jmActivity')&&!G('dbActivity')) return;
   try{
     const r=await fetch('/api/v1/workflow/runs/activity?days=14');const d=await r.json();
     if(!d.success) return;
-    const days=d.days||[];
-    const src=G('jmActSrc'); if(src) src.textContent=d.source==='delta'?'from run history':'this app instance only';
-    const tot=days.reduce((a,x)=>a+x.success+x.failed+x.running+x.other,0);
-    if(!tot){ el.innerHTML='<div class="jm-empty">No runs in the last 14 days</div>'; return; }
-    const max=Math.max(...days.map(x=>x.success+x.failed+x.running+x.other),1);
-    const okAll=days.reduce((a,x)=>a+x.success,0), failAll=days.reduce((a,x)=>a+x.failed,0);
-    el.innerHTML=`<div class="jm-act">${days.map(x=>{
-        const n=x.success+x.failed+x.running+x.other, h=v=>(100*v/max).toFixed(1)+'%';
-        const lbl=new Date(x.date+'T00:00:00').toLocaleDateString('en-US',{month:'short',day:'numeric'});
-        return `<div class="jm-act-col" title="${lbl}: ${n} run${n!==1?'s':''} · ${x.success} ok · ${x.failed} failed${x.running?' · '+x.running+' running':''}">
-          <div class="jm-act-stack">${x.failed?`<span class="f" style="height:${h(x.failed)}"></span>`:''}${x.running+x.other?`<span class="r" style="height:${h(x.running+x.other)}"></span>`:''}${x.success?`<span class="s" style="height:${h(x.success)}"></span>`:''}</div>
-          <div class="jm-act-d">${lbl.split(' ')[1]}</div></div>`;}).join('')}</div>
-      <div class="jm-act-foot"><span><i class="s"></i>${okAll} succeeded</span><span><i class="f"></i>${failAll} failed</span><span style="margin-left:auto;">${tot} runs</span></div>`;
+    const html=_jmActivityHtml(d.days||[]), src=d.source==='delta'?'from run history':'this app instance only';
+    [['jmActivity','jmActSrc'],['dbActivity','dbActSrc']].forEach(([id,srcId])=>{
+      const el=G(id); if(el) el.innerHTML=html;
+      const s=G(srcId); if(s) s.textContent=src;
+    });
   }catch(e){console.error('jmRefreshActivity',e);}
+}
+/* Stacked daily bars (succeeded / running / failed) with a totals footer. */
+function _jmActivityHtml(days){
+  const tot=days.reduce((a,x)=>a+x.success+x.failed+x.running+x.other,0);
+  if(!tot) return '<div class="jm-empty">No runs in the last 14 days</div>';
+  const max=Math.max(...days.map(x=>x.success+x.failed+x.running+x.other),1);
+  const okAll=days.reduce((a,x)=>a+x.success,0), failAll=days.reduce((a,x)=>a+x.failed,0);
+  return `<div class="jm-act">${days.map(x=>{
+      const n=x.success+x.failed+x.running+x.other, h=v=>(100*v/max).toFixed(1)+'%';
+      const lbl=new Date(x.date+'T00:00:00').toLocaleDateString('en-US',{month:'short',day:'numeric'});
+      return `<div class="jm-act-col" title="${lbl}: ${n} run${n!==1?'s':''} · ${x.success} ok · ${x.failed} failed${x.running?' · '+x.running+' running':''}">
+        <div class="jm-act-stack">${x.failed?`<span class="f" style="height:${h(x.failed)}"></span>`:''}${x.running+x.other?`<span class="r" style="height:${h(x.running+x.other)}"></span>`:''}${x.success?`<span class="s" style="height:${h(x.success)}"></span>`:''}</div>
+        <div class="jm-act-d">${lbl.split(' ')[1]}</div></div>`;}).join('')}</div>
+    <div class="jm-act-foot"><span><i class="s"></i>${okAll} succeeded</span><span><i class="f"></i>${failAll} failed</span><span style="margin-left:auto;">${tot} runs</span></div>`;
+}
+
+/* ─── Dashboard overview: the same visuals as Job Manager, one click away ───
+   Every tile, legend row and bar opens Job Manager with that filter applied. */
+const DB_LAYERS=[
+  {key:'extract',label:'Extracted to Landing',stages:['extract'],color:'#7C3AED'},
+  {key:'bronze',label:'Loaded to Bronze',stages:['landing_to_bronze','dlt_bronze_silver'],color:'#B45309'},
+  {key:'silver',label:'Cleansed to Silver',stages:['bronze_to_silver','dlt_bronze_silver'],color:'#059669'},
+];
+function dbGoJobs(status, stage){
+  const st=G('wfFilterStatus'); if(st) st.value=status||'';
+  const sg=G('wfFilterStage'); if(sg) sg.value=stage||'';
+  switchTab('wf-jobs',G('nav-wf-jobs'));
+}
+function dbRenderOverview(){
+  const d=G('dbDonut'); if(d) d.innerHTML=_jmDonutHtml('dbGoJobs');
+  const el=G('dbLayers'); if(!el) return;
+  const tables=new Set(_wfAllJobs.map(j=>j.full_table||j.table_name).filter(Boolean));
+  if(!tables.size){ el.innerHTML='<div class="jm-empty">No pipelines yet</div>'; return; }
+  const n=tables.size;
+  el.innerHTML=DB_LAYERS.map(L=>{
+    const done=new Set(_wfAllJobs.filter(j=>L.stages.includes(j.stage)&&j.status==='success').map(j=>j.full_table||j.table_name)).size;
+    const failed=new Set(_wfAllJobs.filter(j=>L.stages.includes(j.stage)&&j.status==='failed').map(j=>j.full_table||j.table_name)).size;
+    const pct=Math.round(100*done/n), stg=L.stages.find(x=>_wfAllJobs.some(j=>j.stage===x))||L.stages[0];
+    return `<div class="db-layer" onclick="dbGoJobs('', '${stg}')" title="Open ${_esc(L.label)} jobs in Job Manager">
+      <div class="db-layer-t"><span>${_esc(L.label)}</span><b>${done}<small> / ${n}</small></b></div>
+      <div class="db-layer-bar"><span style="width:${pct}%;background:${L.color}"></span></div>
+      <div class="db-layer-s">${pct}% of tables${failed?` · <em>${failed} failing</em>`:''}</div>
+    </div>`;
+  }).join('');
 }
 
 function jmRenderJobs(){

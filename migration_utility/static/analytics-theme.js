@@ -1,15 +1,17 @@
 // ═══════════════════════════════════════════════════════════════════════════
-//  ANALYTICS CHART THEME — one look for every Chart.js chart on the Analytics
-//  pages (Reports, Progress Tracker, Schema Comparison, Reconciliation, Data
-//  Quality). Scoped to canvases inside a ".ms-analytics" pane, so charts on
-//  other pages (FinOps, Discovery) are untouched. Loaded with `defer` right
-//  after Chart.js. Pages keep building their charts as before; this plugin
-//  restyles them just before the first render:
+//  CHART THEME — one look for every Chart.js chart on the panes that carry
+//  class ".ms-analytics" (Analytics pages, Dashboard, Discovery, FinOps,
+//  Audit & Compliance, …; see static/analytics.css). Charts elsewhere are
+//  untouched. Loaded with `defer` right after Chart.js. Pages keep building
+//  their charts as before; this plugin restyles them before the first render:
 //    • Inter font, muted axes, light grid, no axis borders
 //    • dark rounded tooltips with point-style swatches
 //    • rounded bars, donuts instead of pies (with the total in the middle)
 //    • smooth lines with a gradient fill and hover-only points
 //    • a friendly empty state when a chart has nothing to show
+//  Per-chart options (options.plugins.msAnalyticsTheme):
+//    centre(total) → text for the donut centre (e.g. a currency), centreLabel,
+//    legendPosition for donuts (default right), emptyText / emptyHint.
 // ═══════════════════════════════════════════════════════════════════════════
 (function(){
   if(typeof Chart === 'undefined') return;
@@ -109,16 +111,21 @@
       o.interaction = Object.assign({mode: round ? 'nearest' : 'index', intersect: round}, o.interaction || {});
       o.animation = Object.assign({duration: 700, easing: 'easeOutQuart'}, isObj(o.animation) ? o.animation : {});
       const p = ensure(o, 'plugins');
+      const own = isObj(p.msAnalyticsTheme) ? p.msAnalyticsTheme : {};
       const lg = ensure(p, 'legend');
       if(lg.display !== false){
-        if(round) lg.position = 'right';
+        if(round) lg.position = own.legendPosition || 'right';
         const l = ensure(lg, 'labels');
         Object.assign(l, {usePointStyle: true, pointStyle: 'circle', boxWidth: 8, boxHeight: 8, padding: 14, color: '#3C4257'});
         Object.assign(ensure(l, 'font'), {family: FONT, size: 11.5, weight: '600'});
         // Line points are hollow (white fill); give legend swatches the line colour.
         if(!round && !l.generateLabels){
           const base = Chart.defaults.plugins.legend.labels.generateLabels;
-          l.generateLabels = c => base(c).map(i => { if(typeof i.strokeStyle === 'string') i.fillStyle = i.strokeStyle; return i; });
+          l.generateLabels = c => base(c).map(i => {
+            const ds = c.data.datasets[i.datasetIndex] || {};
+            if((ds.type || c.config.type) === 'line' && typeof i.strokeStyle === 'string') i.fillStyle = i.strokeStyle;
+            return i;
+          });
         }
       }
       const tt = ensure(p, 'tooltip');
@@ -131,8 +138,9 @@
       styleDatasets(chart);
     },
     // Donuts: total (or the hovered slice) in the centre.
-    afterDraw(chart){
+    afterDraw(chart, args, opts){
       if(!inScope(chart)) return;
+      opts = opts || {};
       const area = chart.chartArea; if(!area) return;
       const c = chart.ctx;
       if(isEmpty(chart)){
@@ -141,9 +149,9 @@
         c.textAlign = 'center'; c.textBaseline = 'middle';
         c.fillStyle = MUTED; c.font = `600 12.5px ${FONT}`;
         const cx = (area.left + area.right) / 2, cy = (area.top + area.bottom) / 2;
-        c.fillText('No data yet', cx, cy - 8);
+        c.fillText(opts.emptyText || 'No data yet', cx, cy - 8);
         c.fillStyle = '#A0A8B8'; c.font = `400 11px ${FONT}`;
-        c.fillText('Run a migration to see this chart fill in', cx, cy + 10);
+        c.fillText(opts.emptyHint || 'Run a migration to see this chart fill in', cx, cy + 10);
         c.restore();
         return;
       }
@@ -154,7 +162,8 @@
       const visible = vals.filter((v, i) => chart.getDataVisibility(i));
       const total = visible.reduce((a, b) => a + b, 0);
       const active = chart.getActiveElements ? chart.getActiveElements() : [];
-      let big = total.toLocaleString(), small = 'TOTAL';
+      let big = typeof opts.centre === 'function' ? String(opts.centre(total)) : total.toLocaleString();
+      let small = String(opts.centreLabel || 'TOTAL').toUpperCase();
       if(active.length){
         const i = active[0].index, v = Number(chart.data.datasets[0].data[i]) || 0;
         big = total ? Math.round(100 * v / total) + '%' : '0%';

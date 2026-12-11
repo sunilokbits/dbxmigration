@@ -25,8 +25,8 @@ class TestAnalyticsWiring(unittest.TestCase):
     def test_every_analytics_pane_is_scoped(self):
         for p in PANES:
             self.assertRegex(self.html, rf'<div id="pane-wf-{p}" class="tab-pane ms-analytics"')
-        # Other pages keep their own look.
-        self.assertNotRegex(self.html, r'id="pane-wf-(finops|jobs|audit)" class="[^"]*ms-analytics')
+        # Job Manager keeps its own (jm-*) styling.
+        self.assertNotRegex(self.html, r'id="pane-wf-jobs" class="[^"]*ms-analytics')
 
     def test_assets_load_in_the_right_order(self):
         sup = self.html.index("/static/supplementary.css")
@@ -34,10 +34,10 @@ class TestAnalyticsWiring(unittest.TestCase):
         chart = self.html.index("chart.umd.min.js")
         theme = self.html.index('<script src="/static/analytics-theme.js')
         self.assertGreater(theme, chart)
-        self.assertIn("analytics-theme.js?v=1\" defer", self.html)
+        self.assertRegex(self.html, r'analytics-theme\.js\?v=\d+" defer')
 
     def test_palette_is_defined_for_analytics_panes(self):
-        # main.css's :root never applies (double-encoded BOM), so the panes define it.
+        # The panes pin the palette their badges and tiles use.
         for var in ("--green-light", "--red-fg", "--amber-border", "--blue-fg", "--t1", "--surface-2"):
             self.assertRegex(self.css, rf"\.ms-analytics \{{[^}}]*{re.escape(var)}:")
 
