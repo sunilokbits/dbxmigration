@@ -8,7 +8,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/static/main.css?v=59">
 <link rel="stylesheet" href="/static/supplementary.css?v=50">
-<link rel="stylesheet" href="/static/analytics.css?v=2">
+<link rel="stylesheet" href="/static/analytics.css?v=3">
 <style>
   /* Force light sidebar - overrides all cached CSS */
   /* Insight brand palette (sampled from insight.com's own logo mark):
@@ -1999,7 +1999,7 @@
     </div>
 
     <!-- ═══════════ WORKFLOW MANAGER — METADATAFLOW ═══════════ -->
-    <div id="pane-wf-metadata" class="tab-pane">
+    <div id="pane-wf-metadata" class="tab-pane ms-analytics ms-page">
 
       <!-- Page Header -->
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;">
@@ -2011,6 +2011,14 @@
           <span style="margin:0 4px;">/</span>
           <span style="color:var(--t1);font-weight:600;">MetadataFlow</span>
         </div>
+        <button class="btn btn-ghost btn-xs" onclick="mfRefresh()" style="margin-left:auto;" title="Re-check every setup step">&#8635; Refresh</button>
+      </div>
+
+      <!-- Setup progress: each step checks live state and links to where it is done -->
+      <div class="card mf-progress card-lb card-lb-indigo">
+        <div class="jm-h">Setup progress <span class="jm-h-sub" id="mfStepsCount"></span><span class="ma-hint">click a step to go there</span></div>
+        <div class="mf-progress-bar"><span id="mfStepsBar"></span></div>
+        <div class="mf-steps" id="mfSteps"><div class="jm-empty">Checking…</div></div>
       </div>
 
       <!-- ──── STEP 0: Databricks MetadataFlow Provisioning ──── -->
@@ -2087,37 +2095,37 @@
         <div id="wfMetaTablesInfo" style="display:none;margin-top:12px;padding:10px;background:var(--surface-2);border-radius:var(--r-sm);border:1px solid var(--border);">
           <div style="font-size:11px;font-weight:600;color:var(--t2);margin-bottom:8px;">📋 Metadata Delta Tables</div>
           <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;" id="wfMetaTableGrid">
-            <div class="wf-meta-tbl" style="padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-xs);text-align:center;">
+            <div class="wf-meta-tbl" onclick="switchTab('wf-pipelines',G('nav-wf-pipelines'))" title="Open Pipeline Studio" style="padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-xs);text-align:center;">
               <div style="font-size:10px;font-weight:600;color:var(--blue);">wf_pipeline_metadata</div>
               <div style="font-size:18px;font-weight:800;color:var(--t1);margin:4px 0;" id="wfMetaTblPipelines">—</div>
               <div style="font-size:9px;color:var(--t4);">Pipelines</div>
             </div>
-            <div class="wf-meta-tbl" style="padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-xs);text-align:center;">
+            <div class="wf-meta-tbl" onclick="switchTab('wf-jobs',G('nav-wf-jobs'))" title="Open Job Manager" style="padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-xs);text-align:center;">
               <div style="font-size:10px;font-weight:600;color:var(--green);">wf_job_metadata</div>
               <div style="font-size:18px;font-weight:800;color:var(--t1);margin:4px 0;" id="wfMetaTblJobs">—</div>
               <div style="font-size:9px;color:var(--t4);">Jobs</div>
             </div>
-            <div class="wf-meta-tbl" style="padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-xs);text-align:center;">
+            <div class="wf-meta-tbl" onclick="switchTab('wf-jobs',G('nav-wf-jobs'))" title="Open Job Manager" style="padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-xs);text-align:center;">
               <div style="font-size:10px;font-weight:600;color:var(--amber);">wf_job_metadatahis</div>
               <div style="font-size:18px;font-weight:800;color:var(--t1);margin:4px 0;" id="wfMetaTblJobHis">—</div>
               <div style="font-size:9px;color:var(--t4);">Job History</div>
             </div>
-            <div class="wf-meta-tbl" style="padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-xs);text-align:center;">
+            <div class="wf-meta-tbl" onclick="switchTab('wf-jobs',G('nav-wf-jobs'))" title="Open Job Manager" style="padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-xs);text-align:center;">
               <div style="font-size:10px;font-weight:600;color:var(--amber);">wf_run_history</div>
               <div style="font-size:18px;font-weight:800;color:var(--t1);margin:4px 0;" id="wfMetaTblRuns">—</div>
               <div style="font-size:9px;color:var(--t4);">Run History</div>
             </div>
-            <div class="wf-meta-tbl" style="padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-xs);text-align:center;">
+            <div class="wf-meta-tbl" onclick="switchTab('wf-pipelines',G('nav-wf-pipelines'))" title="Open Pipeline Studio" style="padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-xs);text-align:center;">
               <div style="font-size:10px;font-weight:600;color:var(--red);">wf_source_tables</div>
               <div style="font-size:18px;font-weight:800;color:var(--t1);margin:4px 0;" id="wfMetaTblSrc">—</div>
               <div style="font-size:9px;color:var(--t4);">Source Tables</div>
             </div>
-            <div class="wf-meta-tbl" style="padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-xs);text-align:center;">
+            <div class="wf-meta-tbl" onclick="switchTab('wf-scheduler',G('nav-wf-scheduler'))" title="Open Job Scheduler" style="padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-xs);text-align:center;">
               <div style="font-size:10px;font-weight:600;color:var(--blue);">wf_scheduler_config</div>
               <div style="font-size:18px;font-weight:800;color:var(--t1);margin:4px 0;" id="wfMetaTblSchCfg">—</div>
               <div style="font-size:9px;color:var(--t4);">Schedules</div>
             </div>
-            <div class="wf-meta-tbl" style="padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-xs);text-align:center;">
+            <div class="wf-meta-tbl" onclick="switchTab('wf-scheduler',G('nav-wf-scheduler'))" title="Open Job Scheduler" style="padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-xs);text-align:center;">
               <div style="font-size:10px;font-weight:600;color:var(--amber);">wf_scheduler_history</div>
               <div style="font-size:18px;font-weight:800;color:var(--t1);margin:4px 0;" id="wfMetaTblSchHis">—</div>
               <div style="font-size:9px;color:var(--t4);">Sch. History</div>
@@ -2277,7 +2285,31 @@
     </div>
 
     <!-- ═══════════ WORKFLOW MANAGER — PIPELINE STUDIO ═══════════ -->
-    <div id="pane-wf-pipelines" class="tab-pane">
+    <div id="pane-wf-pipelines" class="tab-pane ms-analytics ms-page">
+
+        <!-- Overview (Job Manager style): tiles, donut and lists filter Active Pipeline Groups -->
+        <div class="ps-head">
+          <div>
+            <div class="ps-title">Pipeline Studio</div>
+            <div class="ps-sub">Create 3-stage medallion pipelines and follow each table from Landing to Bronze to Silver</div>
+          </div>
+          <button class="btn btn-ghost btn-xs" onclick="wfRefreshPipelines()" style="margin-left:auto;" title="Reload pipelines">&#8635; Refresh</button>
+        </div>
+        <div class="jm-kpis" id="psKpis"></div>
+        <div class="ps-charts">
+          <div class="card jm-card card-lb card-lb-green">
+            <div class="jm-h">Pipeline status <span class="ma-hint">click to filter</span></div>
+            <div id="psDonut" class="jm-donut-wrap"><div class="jm-empty">Loading…</div></div>
+          </div>
+          <div class="card jm-card card-lb card-lb-purple">
+            <div class="jm-h" title="Pipelines whose job for that layer succeeded">Medallion progress <span class="jm-h-sub">pipelines per layer</span></div>
+            <div id="psLayers" class="db-layers"><div class="jm-empty">Loading…</div></div>
+          </div>
+          <div class="card jm-card card-lb card-lb-blue">
+            <div class="jm-h">Recently active <span class="ma-hint">click to show one</span></div>
+            <div id="psRecent" class="ps-recents"><div class="jm-empty">Loading…</div></div>
+          </div>
+        </div>
 
         <!-- Layer → Catalog.Schema Mapping (TOP of Pipeline Studio) -->
         <div class="card" style="padding:12px 14px;border:1px solid #c7d2fe;background:linear-gradient(135deg,#faf5ff 0%,#eef2ff 100%);">
@@ -2464,6 +2496,7 @@
                   <option value="">All Status</option>
                   <option value="created">Created</option>
                   <option value="running">Running</option>
+                  <option value="in_progress">Partly done</option>
                   <option value="success">Success</option>
                   <option value="failed">Failed</option>
                 </select>
@@ -4630,7 +4663,7 @@
      ════════════════════════════════════════════════════════════════════════════ -->
 <script src="/api/v1/sources/registry.js"></script>
 <script src="/static/sources.js?v=1"></script>
-<script src="/static/main.js?v=11122026k"></script>
+<script src="/static/main.js?v=11122026l"></script>
 <script src="/static/discovery.js?v=35"></script>
 
 <!-- Post-diagnostic: runs AFTER the main script to verify & add fallback listeners -->

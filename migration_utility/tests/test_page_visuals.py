@@ -1,12 +1,12 @@
-"""Dashboard, Discovery, Job Scheduler, Data Modeling, FinOps, System Health Check
-and Audit & Compliance share the Analytics look; their charts and tiles drill in."""
+"""Dashboard, Discovery, MetadataFlow, Pipeline Studio, Job Scheduler, Data Modeling,
+FinOps, System Health Check and Audit & Compliance share the Analytics look; their charts and tiles drill in."""
 
 import os
 import re
 import unittest
 
 _HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PANES = ("wf-dashboard", "wf-discovery", "wf-scheduler", "wf-datamodel", "wf-finops", "healer", "wf-audit")
+PANES = ("wf-dashboard", "wf-discovery", "wf-metadata", "wf-pipelines", "wf-scheduler", "wf-datamodel", "wf-finops", "healer", "wf-audit")
 
 
 def _read(rel):
@@ -107,6 +107,37 @@ class TestPageVisuals(unittest.TestCase):
         self.assertIn('<div class="kpi-card kpi-amber">', dm)
         self.assertNotIn('<div class="kpi-card" style="background:linear-gradient', dm)
         self.assertEqual(dm.count('class="kpi-sub"'), 4)
+
+    def test_pipeline_studio_overview_filters_the_group_list(self):
+        ps = _pane(self.html, "wf-pipelines")
+        for el in ("psKpis", "psDonut", "psLayers", "psRecent"):
+            self.assertIn(f'id="{el}"', ps)
+        self.assertIn("_wfRenderFilteredPipelines();\n    psRenderOverview();", self.main)
+        self.assertIn("function psFilterStatus(st)", self.main)
+        self.assertIn("function psFocusTable(t)", self.main)
+        # Every status a tile or donut row can pick is an option of the list's status filter,
+        # including the "in_progress" status list_pipeline_groups() returns.
+        keys = re.search(r"const PS_KEYS=\[([^\]]*)\]", self.main).group(1)
+        sel = re.search(r'id="wfPipelineStatusFilter".*?</select>', ps, re.S).group(0)
+        for k in re.findall(r"'([a-z_]+)'", keys):
+            self.assertIn(f'value="{k}"', sel)
+            self.assertIn(f"{k}:{{label:", self.main)  # JM_STATUS has a label/colour for it
+        self.assertIn("_msDonutHtml(gs, PS_KEYS, 'psFilterStatus'", self.main)
+
+    def test_metadataflow_setup_progress(self):
+        mf = _pane(self.html, "wf-metadata")
+        for el in ("mfSteps", "mfStepsCount", "mfStepsBar"):
+            self.assertIn(f'id="{el}"', mf)
+        self.assertIn("if(id==='wf-metadata') mfRefresh();", self.main)
+        self.assertIn("async function mfRefresh()", self.main)
+        # Every step links somewhere that exists.
+        for target in ("wf-settings", "wf-pipelines", "wf-jobs"):
+            self.assertIn(f"switchTab('{target}',G('nav-{target}'))", self.main)
+        for el in ("wfMetaCard", "wfNotebookCard"):
+            self.assertIn(f'id="{el}"', mf)
+        # Metadata table tiles open the page that uses that table and get a share-of-rows bar.
+        self.assertEqual(len(re.findall(r'class="wf-meta-tbl" onclick="switchTab\(', mf)), 7)
+        self.assertIn("mfRenderTableBars();", self.main)
 
     def test_panes_stay_balanced(self):
         for p in PANES:
