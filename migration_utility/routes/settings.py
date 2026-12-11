@@ -702,7 +702,7 @@ def list_secret_status():
 @_admin_required
 def update_secret():
     """Update one secret's value. Admin-only, audited, whitelisted keys only."""
-    from secrets_helper import set_secret, is_masked
+    from secrets_helper import store_secret, is_masked, _SECRET_SCOPE
     from audit import log_action
 
     data = request.get_json(force=True) or {}
@@ -714,14 +714,20 @@ def update_secret():
     if not value or is_masked(value):
         return jsonify({"success": False, "error": "A real, non-empty value is required"}), 400
 
-    ok = set_secret(key, value)
+    ok, where, err = store_secret(key, value)
     # Never log the secret value itself — only that this key was changed and by whom.
     log_action("update_secret", resource_type="secret", resource_id=key,
-               details={"description": ALLOWED_SECRET_KEYS[key]})
+               details={"description": ALLOWED_SECRET_KEYS[key], "stored": where or "failed"})
 
     if not ok:
-        return jsonify({"success": False, "error": f"Failed to store secret '{key}'"}), 500
-    return jsonify({"success": True, "message": f"'{key}' updated"})
+        msg = f"Could not save '{key}' to secret scope '{_SECRET_SCOPE}': {err}"
+        if "PERMISSION" in err.upper() or "403" in err:
+            msg += (f" — the app's service principal needs WRITE on scope '{_SECRET_SCOPE}'. Redeploy the "
+                    f"bundle (the app's secret resources grant WRITE) or ask a workspace admin to run: "
+                    f"databricks secrets put-acl {_SECRET_SCOPE} <app-service-principal-client-id> WRITE")
+        return jsonify({"success": False, "error": msg}), 502
+    note = "" if where == "databricks" else " (local dev: kept in memory only, not written to Databricks)"
+    return jsonify({"success": True, "stored": where, "message": f"'{key}' updated{note}"})
 
 
 @settings_bp.route("/settings/clean-metadata", methods=["POST"])

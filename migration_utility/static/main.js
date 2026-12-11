@@ -4628,8 +4628,10 @@ async function loadSecretVault(){
         +'<div style="flex:0 0 200px;"><div style="font-size:11px;font-weight:700;color:var(--t1);">'+_esc(k.key)+'</div>'
         +'<div style="font-size:9px;color:var(--t4);">'+_esc(k.description||'')+'</div></div>'
         +cfgBadge
-        +'<input class="inp" type="password" placeholder="set new value…" id="cfgSecretIn_'+_esc(k.key)+'" style="flex:1;height:32px;">'
-        +'<button class="btn btn-primary btn-xs" style="height:32px;" onclick="saveSecretVaultItem('+JSON.stringify(k.key)+')">Save</button>'
+        // data-key + this.dataset.key: JSON.stringify(key) here put double quotes inside the
+        // double-quoted onclick attribute, which broke the handler (Save did nothing).
+        +'<input class="inp" type="password" placeholder="set new value…" id="cfgSecretIn_'+_esc(k.key)+'" data-key="'+_esc(k.key)+'" autocomplete="new-password" onkeydown="if(event.key===\'Enter\'){event.preventDefault();saveSecretVaultItem(this.dataset.key,this.parentNode.querySelector(\'button\'));}" style="flex:1;height:32px;">'
+        +'<button type="button" class="btn btn-primary btn-xs" style="height:32px;" data-key="'+_esc(k.key)+'" onclick="saveSecretVaultItem(this.dataset.key,this)">Save</button>'
         +'</div>';
     }).join('')||'<div style="font-size:11px;color:var(--t4);">No known secret keys.</div>';
   }catch(e){
@@ -4637,23 +4639,28 @@ async function loadSecretVault(){
   }
 }
 
-async function saveSecretVaultItem(key){
-  const input=G('cfgSecretIn_'+key);
+async function saveSecretVaultItem(key,btn){
+  const input=document.getElementById('cfgSecretIn_'+key);
   const value=input?input.value:'';
-  if(!value){toast('Enter a value first','terr');return;}
+  if(!value){toast('Enter a value first','terr');if(input)input.focus();return;}
+  const label=btn?btn.textContent:'';
+  if(btn){btn.disabled=true;btn.textContent='Saving…';}
   try{
     const r=await fetch('/api/v1/settings/secrets',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({key,value})});
-    const d=await r.json();
-    if(d.success){
-      toast('\''+key+'\' updated in the Databricks secret scope.','tok');
+    let d={};
+    try{d=await r.json();}catch(_){d={success:false,error:'HTTP '+r.status};}
+    if(r.ok&&d.success){
+      toast(d.stored==='databricks'?('\''+key+'\' saved to the Databricks secret scope.'):(d.message||'Saved'),d.stored==='databricks'?'tok':'twarn');
       if(input) input.value='';
       loadSecretVault();
     }else{
-      toast(d.error||'Failed to save secret','terr');
+      toast(d.error||('Failed to save secret (HTTP '+r.status+')'),'terr',10000);
     }
   }catch(e){
-    toast(e.message,'terr');
+    toast('Failed to save secret: '+e.message,'terr');
+  }finally{
+    if(btn){btn.disabled=false;btn.textContent=label||'Save';}
   }
 }
 

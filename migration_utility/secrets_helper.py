@@ -100,7 +100,8 @@ def get_secret(key: str, scope: str | None = None) -> str:
 
 
 def _try_self_grant_acl(scope: str) -> bool:
-    """One-shot attempt: grant this SP READ on the scope via the scope owner."""
+    """One-shot attempt: grant this SP WRITE on the scope (read at runtime, write from
+    Settings > Secret Vault)."""
     ws = _get_ws_client()
     if ws is None:
         return False
@@ -108,8 +109,8 @@ def _try_self_grant_acl(scope: str) -> bool:
     if not sp_id:
         return False
     try:
-        ws.secrets.put_acl(scope=scope, principal=sp_id, permission="READ")
-        logger.info("Self-granted READ ACL on scope %s for SP %s", scope, sp_id)
+        ws.secrets.put_acl(scope=scope, principal=sp_id, permission="WRITE")
+        logger.info("Self-granted WRITE ACL on scope %s for SP %s", scope, sp_id)
         return True
     except Exception as e:
         logger.warning("Could not self-grant ACL on %s: %s", scope, e)
@@ -241,6 +242,43 @@ def set_secret(key: str, value: str, scope: str | None = None) -> bool:
     except Exception as exc:
         logger.warning("Failed to store secret %s/%s remotely: %s (kept in-memory)", scope, key, exc)
         return True
+
+
+def store_secret(key: str, value: str, scope: str | None = None) -> tuple[bool, str, str]:
+    """Write a secret and report what really happened: (ok, where, error).
+
+    Unlike set_secret() (which falls back to memory and always returns True),
+    this fails loudly when the Databricks secret scope rejects the write — e.g.
+    the app's service principal only has READ on the scope — so the Settings
+    page never says "saved" for a value that only lives in one worker's memory.
+    ``where`` is "databricks" or, for local dev without a WorkspaceClient, "memory".
+    """
+    scope = scope or _SECRET_SCOPE
+    cache_key = f"{scope}/{key}"
+    env_key = f"SECRET_{key.upper().replace('-', '_')}"
+    ws = _get_ws_client()
+    if ws is None:
+        with _cache_lock:
+            _cache[cache_key] = value
+        os.environ[env_key] = value
+        logger.info("Secret %s kept in memory only (no WorkspaceClient)", key)
+        return True, "memory", ""
+    try:
+        try:
+            ws.secrets.put_secret(scope=scope, key=key, string_value=value)
+        except Exception as e:
+            if "RESOURCE_DOES_NOT_EXIST" not in str(e) and "does not exist" not in str(e).lower():
+                raise
+            ws.secrets.create_scope(scope=scope)
+            ws.secrets.put_secret(scope=scope, key=key, string_value=value)
+    except Exception as exc:
+        logger.warning("Failed to store secret %s/%s: %s", scope, key, exc)
+        return False, "", str(exc)[:400]
+    with _cache_lock:
+        _cache[cache_key] = value
+    os.environ[env_key] = value
+    logger.info("Secret %s/%s stored in Databricks", scope, key)
+    return True, "databricks", ""
 
 
 def ensure_scope_exists(scope: str | None = None) -> dict:
