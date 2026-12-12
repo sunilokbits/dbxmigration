@@ -12,6 +12,7 @@ Designed to run against live SQL Server / Azure SQL / Synapse via sql_pool,
 and against an in-memory demo dataset (derived from stored_procedures.SQL_TABLES)
 so the feature works end-to-end with zero DB setup.
 """
+from security import bracket_ident, dquote_ident, safe_source_name, source_literal
 import re
 import time
 import random
@@ -227,7 +228,7 @@ def profile_table_live(source_config: dict, table: str, schema: str = "dbo",
             SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE,
                    CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE,
                    ORDINAL_POSITION
-            FROM {database}.INFORMATION_SCHEMA.COLUMNS
+            FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.COLUMNS
             WHERE TABLE_SCHEMA = '{schema}' AND TABLE_NAME = '{table}'
             ORDER BY ORDINAL_POSITION
         """)
@@ -242,7 +243,7 @@ def profile_table_live(source_config: dict, table: str, schema: str = "dbo",
             columns.append(col)
         row_count = 0
         try:
-            sf_cur.execute(f'SELECT COUNT(*) FROM "{schema}"."{table}"')
+            sf_cur.execute(f'SELECT COUNT(*) FROM {dquote_ident(schema)}.{dquote_ident(table)}')
             row_count = sf_cur.fetchone()[0] or 0
         except Exception:
             pass
@@ -281,7 +282,7 @@ def profile_table_live(source_config: dict, table: str, schema: str = "dbo",
             columns.append(col)
         row_count = 0
         try:
-            rs_cur.execute(f'SELECT COUNT(*) FROM "{schema}"."{table}"')
+            rs_cur.execute(f'SELECT COUNT(*) FROM {dquote_ident(schema)}.{dquote_ident(table)}')
             row_count = rs_cur.fetchone()[0] or 0
         except Exception:
             pass
@@ -322,7 +323,7 @@ def profile_table_live(source_config: dict, table: str, schema: str = "dbo",
     except Exception:
         pass
 
-    fq = f"[{schema}].[{table}]"
+    fq = f"{bracket_ident(schema)}.{bracket_ident(table)}"
     # Row count
     try:
         cur.execute(f"SELECT COUNT_BIG(*) FROM {fq} WITH (NOLOCK)")
@@ -389,10 +390,10 @@ def profile_table_live(source_config: dict, table: str, schema: str = "dbo",
             # Null count + distinct + min/max in one pass
             q = f"""
                 SELECT
-                  SUM(CASE WHEN [{cname}] IS NULL THEN 1 ELSE 0 END) AS null_cnt,
-                  COUNT(DISTINCT [{cname}]) AS dist_cnt,
-                  MIN(TRY_CAST([{cname}] AS NVARCHAR(200))) AS v_min,
-                  MAX(TRY_CAST([{cname}] AS NVARCHAR(200))) AS v_max
+                  SUM(CASE WHEN {bracket_ident(cname)} IS NULL THEN 1 ELSE 0 END) AS null_cnt,
+                  COUNT(DISTINCT {bracket_ident(cname)}) AS dist_cnt,
+                  MIN(TRY_CAST({bracket_ident(cname)} AS NVARCHAR(200))) AS v_min,
+                  MAX(TRY_CAST({bracket_ident(cname)} AS NVARCHAR(200))) AS v_max
                 FROM {fq}{sample_clause}
             """
             cur.execute(q)
@@ -407,10 +408,10 @@ def profile_table_live(source_config: dict, table: str, schema: str = "dbo",
             # Top-N values (skip if huge dataset + low-selectivity text column)
             if dist_cnt and dist_cnt <= 100000:
                 q2 = f"""
-                    SELECT TOP {sample_top_n} [{cname}] AS v, COUNT_BIG(*) AS c
+                    SELECT TOP {sample_top_n} {bracket_ident(cname)} AS v, COUNT_BIG(*) AS c
                     FROM {fq}{sample_clause}
-                    WHERE [{cname}] IS NOT NULL
-                    GROUP BY [{cname}]
+                    WHERE {bracket_ident(cname)} IS NOT NULL
+                    GROUP BY {bracket_ident(cname)}
                     ORDER BY COUNT_BIG(*) DESC
                 """
                 cur.execute(q2)
@@ -616,13 +617,13 @@ def list_profilable_tables(source_config: dict = None, mode: str = "demo", schem
                 role=source_config.get("role", ""),
             )
             cur = conn.cursor()
-            _sf_where = f"AND TABLE_SCHEMA = '{schema_filter}'" if schema_filter else "AND TABLE_SCHEMA != 'INFORMATION_SCHEMA'"
+            _sf_where = f"AND TABLE_SCHEMA = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else "AND TABLE_SCHEMA != 'INFORMATION_SCHEMA'"
             cur.execute(f"""
                 SELECT TABLE_SCHEMA || '.' || TABLE_NAME AS full_name,
                        TABLE_SCHEMA, TABLE_NAME, ROW_COUNT,
-                       (SELECT COUNT(*) FROM {database}.INFORMATION_SCHEMA.COLUMNS c
+                       (SELECT COUNT(*) FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.COLUMNS c
                         WHERE c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME) AS col_count
-                FROM {database}.INFORMATION_SCHEMA.TABLES t
+                FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.TABLES t
                 WHERE TABLE_TYPE = 'BASE TABLE' {_sf_where}
                 ORDER BY TABLE_NAME
             """)
@@ -646,7 +647,7 @@ def list_profilable_tables(source_config: dict = None, mode: str = "demo", schem
                 row_counts = {(r[0], r[1]): int(r[2] or 0) for r in cur.fetchall()}
             except Exception:
                 pass
-            _rs_where = f"AND table_schema = '{schema_filter}'" if schema_filter else "AND table_schema NOT IN ('pg_catalog', 'information_schema')"
+            _rs_where = f"AND table_schema = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else "AND table_schema NOT IN ('pg_catalog', 'information_schema')"
             cur.execute(f"""
                 SELECT table_schema || '.' || table_name AS full_name, table_schema, table_name,
                        (SELECT COUNT(*) FROM information_schema.columns c
@@ -672,7 +673,7 @@ def list_profilable_tables(source_config: dict = None, mode: str = "demo", schem
         )
         cur = conn.cursor()
         cur.execute("SET NOCOUNT ON; SET ANSI_WARNINGS OFF")
-        _sf_where = f"AND s.name = '{schema_filter}'" if schema_filter else ""
+        _sf_where = f"AND s.name = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else ""
         cur.execute(f"""
             SELECT s.name + '.' + t.name AS full_name, s.name, t.name,
                    ISNULL(p.row_count, 0) AS row_count,

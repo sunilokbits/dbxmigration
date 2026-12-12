@@ -752,8 +752,29 @@ function discProfileClose(){
   ov.style.display = 'none';
 }
 
+/* ── Apply detected PII to Unity Catalog (tags + optional masks) ───────── */
+var _discLastProfile = null;
+async function discProfileApplyPii(){
+  const prof = _discLastProfile; if(!prof) return;
+  const cols = (prof.columns||[]).filter(c=>(c.pii_tags||[]).length>0)
+    .map(c=>({name:c.name, data_type:c.data_type||'', pii_tags:(c.pii_tags||[]).map(p=>p.tag||p.name||p)}));
+  const guess = String(prof.table||'').split('.').pop().replace(/[\[\]"`]/g,'').toLowerCase();
+  const target = prompt('Unity Catalog table to tag (catalog.schema.table):', guess ? 'catalog.schema.'+guess : '');
+  if(!target) return;
+  const group = prompt('Optional: account group allowed to see unmasked values.\nLeave empty to apply tags only (no masks).', '');
+  if(group===null) return;
+  try{
+    const r = await fetch('/api/v1/discovery/pii/apply',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({target_table:target.trim(), columns:cols, mask_group:(group||'').trim()})});
+    const d = await r.json();
+    if(d.success){ toast('PII governance applied: '+d.applied+' statement(s)'+((d.notes||[]).length?' — '+d.notes.join('; '):''),'tok'); }
+    else { toast('PII governance: '+(d.error || ((d.applied||0)+'/'+(d.total||0)+' applied — '+(d.errors||[]).join('; '))),'terr'); }
+  }catch(e){ toast('PII governance failed: '+e.message,'terr'); }
+}
+
 /* ── Render the slide-in profile panel ─────────────────────────────────── */
 function _discRenderProfilePanel(prof){
+  _discLastProfile = prof;
   const panel = G('discProfilePanel');
   const totalRules = (prof.columns||[]).reduce((a,c)=>a+(c.suggested_rules||[]).length,0);
   const totalPII   = (prof.columns||[]).filter(c=>(c.pii_tags||[]).length>0).length;
@@ -767,8 +788,8 @@ function _discRenderProfilePanel(prof){
   html += '<div style="font-size:10px;color:#EC4899;font-weight:800;letter-spacing:.12em;text-transform:uppercase;">📊 Data Profile</div>';
   html += '<button onclick="discProfileClose()" style="margin-left:auto;background:#fff;border:1px solid var(--border);border-radius:6px;padding:4px 10px;font-size:11px;color:var(--t2);cursor:pointer;">✕ Close</button>';
   html += '</div>';
-  html += '<div style="font-size:22px;font-weight:700;color:var(--t1);margin-top:10px;font-family:\'SF Mono\',Consolas,monospace;line-height:1.25;word-break:break-all;">'+prof.table+'</div>';
-  html += '<div style="font-size:11px;color:var(--t3);margin-top:4px;">'+(prof.description||'')+'</div>';
+  html += '<div style="font-size:22px;font-weight:700;color:var(--t1);margin-top:10px;font-family:\'SF Mono\',Consolas,monospace;line-height:1.25;word-break:break-all;">'+_he(prof.table)+'</div>';
+  html += '<div style="font-size:11px;color:var(--t3);margin-top:4px;">'+_he(prof.description||'')+'</div>';
   // KPI strip
   html += '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:14px;">';
   html += _profKpi('Rows', Number(prof.row_count||0).toLocaleString(), '#3B82F6');
@@ -779,6 +800,7 @@ function _discRenderProfilePanel(prof){
   // Actions
   html += '<div style="display:flex;gap:8px;margin-top:12px;">';
   html += '<button class="btn btn-primary btn-xs" onclick="discProfilePromoteAll()" style="background:#EC4899;border-color:#EC4899;">✓ Promote All '+totalRules+' Rules to DQ</button>';
+  if(totalPII>0) html += '<button class="btn btn-ghost btn-xs" onclick="discProfileApplyPii()" title="Tag the PII columns (and optionally mask them) on the migrated Unity Catalog table">🏷 Apply PII tags in UC</button>';
   html += '<button class="btn btn-ghost btn-xs" onclick="discProfileExport()">⬇ Export JSON</button>';
   html += '<button class="btn btn-ghost btn-xs" onclick="discProfileExportCSV()">📊 Export CSV</button>';
   html += '</div>';

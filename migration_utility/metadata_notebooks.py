@@ -228,14 +228,16 @@ def _sql_esc(val):
     """Escape a value for safe SQL string interpolation (no surrounding quotes)."""
     if val is None:
         return "NULL"
-    s = str(val).replace("\\x00", "").replace("'", "''").replace("\\n", " ").replace("\\r", " ")
-    return s[:500]
+    # Backslash first: Databricks SQL treats it as an escape character.
+    # Truncate before escaping so the cut can never split an escape sequence.
+    s = str(val).replace("\\x00", "")[:500]
+    return s.replace("\\\\", "\\\\\\\\").replace("'", "\\\\'").replace("\\n", " ").replace("\\r", " ")
 
 def _esc(v):
     """Escape a value as a quoted SQL literal (NULL or 'escaped value')."""
     if v is None:
         return "NULL"
-    return "'" + str(v).replace("'", "''") + "'"
+    return "'" + str(v).replace("\\\\", "\\\\\\\\").replace("'", "\\\\'") + "'"
 
 def _resolve_bronze_table(target_config, metadata_catalog, metadata_schema, table_name, pipeline_mode):
     """Resolve the fully-qualified Bronze table name for a job from its
@@ -1338,8 +1340,11 @@ except Exception as e:
         try:
             spark.sql(f"RESTORE TABLE {{bronze_table}} TO VERSION AS OF {{restore_version}}")
             print(f"🔄 Restored to v{{restore_version}} after failure")
-        except Exception:
-            pass
+        except Exception as restore_e:
+            # Never hide a failed rollback: the table may now hold partial
+            # data, so say so in the output and in the recorded error.
+            print(f"❌ RESTORE of {{bronze_table}} to v{{restore_version}} FAILED: {{restore_e}} -- table may contain partial data")
+            e = RuntimeError(f"{{e}} | ROLLBACK FAILED (RESTORE to v{{restore_version}}): {{restore_e}}")
     # Record the FAILED run in dq_metrics so the dashboard shows it honestly
     try:
         dq_tbl = f"`{{CATALOG}}`.`dataquality`.`dq_metrics`"
@@ -1731,8 +1736,11 @@ except Exception as e:
         try:
             spark.sql(f"RESTORE TABLE {{silver_table}} TO VERSION AS OF {{restore_version}}")
             print(f"🔄 Restored to v{{restore_version}}")
-        except Exception:
-            pass
+        except Exception as restore_e:
+            # Never hide a failed rollback: the table may now hold partial
+            # data, so say so in the output and in the recorded error.
+            print(f"❌ RESTORE of {{silver_table}} to v{{restore_version}} FAILED: {{restore_e}} -- table may contain partial data")
+            e = RuntimeError(f"{{e}} | ROLLBACK FAILED (RESTORE to v{{restore_version}}): {{restore_e}}")
     try:
         spark.sql(f"""
             INSERT INTO {{run_log_tbl}} (run_id, status, error_message, completed_at, logged_at)

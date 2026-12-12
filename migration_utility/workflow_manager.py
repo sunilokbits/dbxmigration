@@ -20,6 +20,7 @@ import requests
 import time
 from datetime import datetime, timedelta, timezone
 from collections import OrderedDict
+from security import dbsql_like_contains
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 logger = logging.getLogger(__name__)
@@ -1193,10 +1194,9 @@ def get_metadata_status() -> dict:
 #  SYNC IN-MEMORY → DATABRICKS (called after each CRUD operation)
 # ─────────────────────────────────────────────────────────────────────────────
 def _esc(val):
-    """Escape single quotes for SQL string literals."""
-    if val is None:
-        return "NULL"
-    return "'" + str(val).replace("'", "''") + "'"
+    """Quoted Databricks SQL string literal (backslashes and quotes escaped)."""
+    from security import dbsql_literal
+    return dbsql_literal(val)
 
 
 def _exec_sql_checked(sql: str, context: str, attempts: int = 3) -> bool:
@@ -2030,9 +2030,9 @@ def _archive_existing_jobs(table_name: str, reason: str = "load_type_change", ma
 
     _extra_filter = ""
     if mapping_tag:
-        _extra_filter += f" AND target_config LIKE '%{mapping_tag}%'"
+        _extra_filter += f" AND target_config LIKE {dbsql_like_contains(mapping_tag)}"
     if source_tag:
-        _extra_filter += f" AND source_config LIKE '%{source_tag}%'"
+        _extra_filter += f" AND source_config LIKE {dbsql_like_contains(source_tag)}"
 
     try:
         # 1. Copy matching rows from wf_job_metadata -> wf_job_metadatahis.
@@ -3036,7 +3036,7 @@ def _execute_job_run(run_id: str, job_id: str):
                     _grp = job.get("group_id", "")
                     _sql = (
                         f"SELECT target_config FROM `{cat}`.`{sch}`.wf_job_metadata "
-                        f"WHERE group_id = '{_grp}' AND target_config IS NOT NULL "
+                        f"WHERE group_id = {_esc(_grp)} AND target_config IS NOT NULL "
                         f"AND LENGTH(TRIM(target_config)) > 2 LIMIT 1"
                     )
                     _sr = requests.post(
@@ -4478,7 +4478,7 @@ def run_pipeline_on_databricks(
             import requests as _req
             _sql = (
                 f"SELECT target_config FROM `{cat}`.`{sch}`.wf_job_metadata "
-                f"WHERE group_id = '{group_id}' AND target_config IS NOT NULL "
+                f"WHERE group_id = {_esc(group_id)} AND target_config IS NOT NULL "
                 f"AND LENGTH(TRIM(target_config)) > 2 LIMIT 1"
             )
             _whid = dcfg.get("warehouse_id", "")

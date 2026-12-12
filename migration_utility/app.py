@@ -550,6 +550,16 @@ def api_compat_redirect(subpath):
 def health():
     return jsonify({"status": "ok", "app": "migration-studio"}), 200
 
+# ── CSRF guard ────────────────────────────────────────────────────────────────
+@app.before_request
+def _csrf_guard():
+    from security import csrf_error
+    err = csrf_error(request.method, request.path, request.headers, request.host)
+    if err:
+        logger.warning("Blocked possible CSRF %s %s: %s", request.method, request.path, err)
+        return jsonify({"success": False, "error": f"Request blocked ({err}). Reload the page and try again."}), 403
+
+
 # ── Identity middleware ───────────────────────────────────────────────────────
 @app.before_request
 def _inject_user_identity():

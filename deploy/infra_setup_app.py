@@ -151,7 +151,7 @@ def step2_access_connector(cfg):
     sub, rg, loc = cfg["subscription_id"], cfg["resource_group"], cfg["region"]
     ac_name = cfg["access_connector"]
     sa = cfg["storage_account"]
-    role = cfg.get("role_assignment", "Storage Blob Data Owner")
+    role = cfg.get("role_assignment", "Storage Blob Data Contributor")
 
     dbr = AzureDatabricksManagementClient(cred, sub)
     try:
@@ -174,7 +174,7 @@ def step2_access_connector(cfg):
     auth = AuthorizationManagementClient(cred, sub)
 
     roles_to_assign = [
-        "Storage Blob Data Owner",
+        "Storage Blob Data Contributor",
         "Storage Account Contributor",
         "EventGrid EventSubscription Contributor",
         "Storage Queue Data Contributor",
@@ -359,7 +359,7 @@ def api_run():
         "container": container,
         "access_connector": ac,
         "storage_credential_name": sc,
-        "role_assignment": data.get("role_assignment", "Storage Blob Data Owner"),
+        "role_assignment": data.get("role_assignment", "Storage Blob Data Contributor"),
         "external_location_name": data.get("external_location_name", "").strip(),
         "folders": [landing_f, bronze_f, silver_f,
                    f"{env}/uc-managed/volumes", f"{env}/uc-managed/admin",

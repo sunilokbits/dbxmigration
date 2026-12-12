@@ -1494,3 +1494,41 @@ def generate_all_medallion_notebooks(
             ],
         },
     }
+
+
+# ── Input validation ──────────────────────────────────────────────────────────
+# Table / schema / column names are pasted into generated Python and SQL
+# (string literals, docstrings, f-strings, def names). A name containing a
+# quote, brace, backslash or line break could close a literal and inject code
+# that runs when the pipeline runs, so names are limited to a safe set.
+import functools as _functools
+import inspect as _inspect
+import re as _re
+
+_SAFE_NAME = _re.compile(r"^[A-Za-z0-9_ .\-$#@]{1,128}$")
+
+
+def _check_tables(tables) -> None:
+    for t in tables or []:
+        for key in ("table", "schema", "incremental_col"):
+            val = (t or {}).get(key)
+            if val in (None, "") and key != "table":
+                continue
+            if not isinstance(val, str) or not _SAFE_NAME.match(val):
+                raise ValueError(f"Unsupported characters in {key} name {val!r}: "
+                                 "use letters, digits, spaces and _ . - $ # @ only")
+
+
+def _validated(fn):
+    sig = _inspect.signature(fn)
+
+    @_functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        _check_tables(sig.bind_partial(*args, **kwargs).arguments.get("tables"))
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+for _name in ("generate_landing_zone", "generate_bronze", "generate_silver",
+              "generate_orchestrator", "generate_all_medallion_notebooks"):
+    globals()[_name] = _validated(globals()[_name])

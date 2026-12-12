@@ -4,6 +4,7 @@ Validates, previews, and executes PySpark notebooks targeting Unity Catalog tabl
 Uses Databricks SDK + SQL Statement Execution API.
 """
 
+from security import bq, dbsql_literal
 import os
 import time
 from datetime import datetime
@@ -172,7 +173,7 @@ class UnityCatalogExecutor:
             if not running_wh:
                 return {"success": False, "message": "No SQL Warehouse available"}
             result = self._execute_statement(
-                f"SHOW TABLES IN `{self.catalog}`.`{self.schema}`",
+                f"SHOW TABLES IN {bq(self.catalog)}.{bq(self.schema)}",
                 running_wh["id"],
             )
             return {"success": True, "sql_result": result, "fallback": True}
@@ -183,7 +184,7 @@ class UnityCatalogExecutor:
     def describe_table(self, table_name: str, warehouse_id: str) -> dict:
         """Return schema and stats for a Unity Catalog table."""
         try:
-            sql = f"DESCRIBE EXTENDED `{self.catalog}`.`{self.schema}`.`{table_name}`"
+            sql = f"DESCRIBE EXTENDED {bq(self.catalog)}.{bq(self.schema)}.{bq(table_name)}"
             data = self._execute_statement(sql, warehouse_id)
             stmt_id = data.get("statement_id")
             if not stmt_id:
@@ -206,7 +207,7 @@ class UnityCatalogExecutor:
     def preview_table(self, table_name: str, warehouse_id: str, limit: int = 20) -> dict:
         """Run SELECT on a Unity Catalog table and return preview data."""
         try:
-            sql = f"SELECT * FROM `{self.catalog}`.`{self.schema}`.`{table_name}` LIMIT {limit}"
+            sql = f"SELECT * FROM {bq(self.catalog)}.{bq(self.schema)}.{bq(table_name)} LIMIT {limit}"
             data = self._execute_statement(sql, warehouse_id)
             stmt_id = data.get("statement_id")
             if not stmt_id:
@@ -217,7 +218,7 @@ class UnityCatalogExecutor:
                 columns = [col.get("name") for col in result.get("manifest", {}).get("schema", {}).get("columns", [])]
                 rows = result.get("result", {}).get("data_array", [])
                 row_count_resp = self._execute_statement(
-                    f"SELECT COUNT(*) AS cnt FROM `{self.catalog}`.`{self.schema}`.`{table_name}`",
+                    f"SELECT COUNT(*) AS cnt FROM {bq(self.catalog)}.{bq(self.schema)}.{bq(table_name)}",
                     warehouse_id,
                 )
                 count_id = row_count_resp.get("statement_id")
@@ -275,9 +276,9 @@ class UnityCatalogExecutor:
 
             check_sql = f"""
                 SELECT COUNT(*) AS cnt
-                FROM `{self.catalog}`.INFORMATION_SCHEMA.TABLES
-                WHERE table_name = '{table_name}'
-                  AND table_schema = '{self.schema}'
+                FROM {bq(self.catalog)}.INFORMATION_SCHEMA.TABLES
+                WHERE table_name = {dbsql_literal(table_name)}
+                  AND table_schema = {dbsql_literal(self.schema)}
             """
             resp = self._execute_statement(check_sql, warehouse_id)
             sid = resp.get("statement_id")
@@ -325,7 +326,7 @@ class UnityCatalogExecutor:
                 })
 
             opt_resp = self._execute_statement(
-                f"OPTIMIZE `{self.catalog}`.`{self.schema}`.`{table_name}`",
+                f"OPTIMIZE {bq(self.catalog)}.{bq(self.schema)}.{bq(table_name)}",
                 warehouse_id,
             )
             opt_sid = opt_resp.get("statement_id")

@@ -1,5 +1,6 @@
 """Workflow blueprint — AI workflow manager endpoints."""
 from flask import Blueprint, request, jsonify
+from security import safe_source_name, source_literal, bq
 import json
 
 from .auth import login_required
@@ -66,7 +67,7 @@ def wf_list_tables():
                 )
                 schema_filter = (d.get("schema_filter") or "").strip()
                 cursor = conn.cursor()
-                _sf_where = f"AND TABLE_SCHEMA = '{schema_filter}'" if schema_filter else "AND TABLE_SCHEMA != 'INFORMATION_SCHEMA'"
+                _sf_where = f"AND TABLE_SCHEMA = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else "AND TABLE_SCHEMA != 'INFORMATION_SCHEMA'"
                 cursor.execute(f"""
                     SELECT TABLE_SCHEMA, TABLE_NAME,
                            (SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS c
@@ -853,7 +854,7 @@ def wf_recon_data():
         if not wh_id:
             return jsonify({"success": False, "rows": [], "error": "No SQL Warehouse available."})
 
-        fqn = f"`{recon_cat}`.`{recon_sch}`.`{recon_tbl}`"
+        fqn = f"{bq(recon_cat)}.{bq(recon_sch)}.{bq(recon_tbl)}"
         sql = f"SELECT * FROM {fqn} ORDER BY recon_timestamp DESC LIMIT 2000"
         result = uc._execute_statement(sql, wh_id, wait_timeout="30s")
         if result.get("error"):
@@ -922,7 +923,7 @@ def update_layer_mapping():
         cfg = get_config()
         meta_cat = cfg.get("metadata_catalog", "admin_source")
         meta_sch = cfg.get("metadata_schema", "configtables")
-        fqn = f"`{meta_cat}`.`{meta_sch}`.wf_job_metadata"
+        fqn = f"{bq(meta_cat)}.{bq(meta_sch)}.wf_job_metadata"
 
         from dbsql_client import execute_query, execute_write
 

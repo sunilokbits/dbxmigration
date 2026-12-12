@@ -14,6 +14,7 @@ Final fallback (if no staging available):
   Batch INSERT VALUES (2 000 rows/statement)
 """
 
+from security import bq, bracket_ident, dbsql_literal
 import io, csv, base64, time, threading, uuid, traceback, re, hashlib
 from datetime import datetime, date as _date_type
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -333,15 +334,17 @@ class DataMigrator:
         Returns:
             number of rows successfully inserted
         """
-        safe_cols = ", ".join(f"`{c}`" for c in col_names)
+        safe_cols = ", ".join(bq(c) for c in col_names)
         inserted  = 0
         pending: list = []   # list of (statement_id, batch_size)
 
         def _esc(v):
+            # Source row values: backslashes must be escaped too, or "\'"
+            # in the data ends the literal (and plain backslashes get eaten).
             if v is None:
                 return "NULL"
             s = str(v)
-            return "NULL" if s == "" else "'" + s.replace("'", "''") + "'"
+            return "NULL" if s == "" else dbsql_literal(s)
 
         def _submit_batch(batch):
             vals = ", ".join(
@@ -427,7 +430,7 @@ class DataMigrator:
         """Create the managed staging volume once per session."""
         if self._volume_ready:
             return True, ""
-        vol = f"`{self.catalog}`.`{self.schema}`.`{self.STAGING_VOLUME}`"
+        vol = f"{bq(self.catalog)}.{bq(self.schema)}.{bq(self.STAGING_VOLUME)}"
         sql = (f"CREATE VOLUME IF NOT EXISTS {vol} "
                "COMMENT 'Auto-created staging area for SQL→Databricks migration'")
         res   = self._exec_sql(sql, warehouse_id)
@@ -532,7 +535,7 @@ class DataMigrator:
                 }
                 for r in cur.fetchall()
             ]
-            cur.execute(f"SELECT COUNT(*) FROM [{schema}].[{table}]")
+            cur.execute(f"SELECT COUNT(*) FROM {bracket_ident(schema)}.{bracket_ident(table)}")
             row_count = cur.fetchone()[0]
         return {"columns": cols, "row_count": row_count}
 
@@ -548,8 +551,8 @@ class DataMigrator:
             if on_progress:
                 on_progress(msg)
 
-        safe_src    = f"[{src_schema}].[{src_table}]"
-        target      = f"`{self.catalog}`.`{self.schema}`.`{src_table}`"
+        safe_src    = f"{bracket_ident(src_schema)}.{bracket_ident(src_table)}"
+        target      = f"{bq(self.catalog)}.{bq(self.schema)}.{bq(src_table)}"
 
         try:
             # ── 1. Describe source ────────────────────────────────────────────
@@ -571,7 +574,7 @@ class DataMigrator:
 
             nl = ",\n  "
             col_defs = nl.join(
-                f'`{dn}` {c["delta_type"]}'
+                f'{bq(dn)} {c["delta_type"]}'
                 + ("" if c["nullable"] else " NOT NULL")
                 for dn, c in zip(delta_names, cols)
             )
@@ -799,8 +802,8 @@ class DataMigrator:
             if on_progress:
                 on_progress(msg)
 
-        safe_src = f"[{src_schema}].[{src_table}]"
-        target   = f"`{self.catalog}`.`{self.schema}`.`{src_table}`"
+        safe_src = f"{bracket_ident(src_schema)}.{bracket_ident(src_table)}"
+        target   = f"{bq(self.catalog)}.{bq(self.schema)}.{bq(src_table)}"
 
         try:
             # ── 1. Describe source ────────────────────────────────────────
@@ -819,7 +822,7 @@ class DataMigrator:
             # ── 2. Create Delta table with _row_hash column ──────────────
             nl = ",\n  "
             col_defs = nl.join(
-                f'`{dn}` {c["delta_type"]}'
+                f'{bq(dn)} {c["delta_type"]}'
                 + ("" if c["nullable"] else " NOT NULL")
                 for dn, c in zip(delta_names, cols)
             )

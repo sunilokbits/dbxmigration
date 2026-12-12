@@ -5,6 +5,7 @@ Scans SQL objects (live DB via ODBC or static demo), performs multi-dimension
 complexity analysis, builds dependency graphs, and generates migration reports.
 """
 
+from security import safe_source_name, source_literal
 import re
 import uuid
 import csv
@@ -645,15 +646,15 @@ def _scan_live_snowflake(source_config: dict, password: str, schema_filter: str 
     )
     cursor = conn.cursor()
     objects = []
-    _sf = f"AND PROCEDURE_SCHEMA = '{schema_filter}'" if schema_filter else "AND PROCEDURE_SCHEMA != 'INFORMATION_SCHEMA'"
-    _sv = f"AND TABLE_SCHEMA = '{schema_filter}'" if schema_filter else "AND TABLE_SCHEMA != 'INFORMATION_SCHEMA'"
-    _sfn = f"AND FUNCTION_SCHEMA = '{schema_filter}'" if schema_filter else "AND FUNCTION_SCHEMA != 'INFORMATION_SCHEMA'"
+    _sf = f"AND PROCEDURE_SCHEMA = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else "AND PROCEDURE_SCHEMA != 'INFORMATION_SCHEMA'"
+    _sv = f"AND TABLE_SCHEMA = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else "AND TABLE_SCHEMA != 'INFORMATION_SCHEMA'"
+    _sfn = f"AND FUNCTION_SCHEMA = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else "AND FUNCTION_SCHEMA != 'INFORMATION_SCHEMA'"
 
     # Stored Procedures
     try:
         cursor.execute(f"""
             SELECT PROCEDURE_SCHEMA, PROCEDURE_NAME, PROCEDURE_DEFINITION
-            FROM {database}.INFORMATION_SCHEMA.PROCEDURES
+            FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.PROCEDURES
             WHERE 1=1 {_sf}
             ORDER BY PROCEDURE_NAME
         """)
@@ -666,7 +667,7 @@ def _scan_live_snowflake(source_config: dict, password: str, schema_filter: str 
     try:
         cursor.execute(f"""
             SELECT TABLE_SCHEMA, TABLE_NAME, VIEW_DEFINITION
-            FROM {database}.INFORMATION_SCHEMA.VIEWS
+            FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.VIEWS
             WHERE 1=1 {_sv}
             ORDER BY TABLE_NAME
         """)
@@ -679,7 +680,7 @@ def _scan_live_snowflake(source_config: dict, password: str, schema_filter: str 
     try:
         cursor.execute(f"""
             SELECT FUNCTION_SCHEMA, FUNCTION_NAME, FUNCTION_DEFINITION
-            FROM {database}.INFORMATION_SCHEMA.FUNCTIONS
+            FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.FUNCTIONS
             WHERE 1=1 {_sfn}
             ORDER BY FUNCTION_NAME
         """)
@@ -690,13 +691,13 @@ def _scan_live_snowflake(source_config: dict, password: str, schema_filter: str 
 
     # Tables
     try:
-        _st = f"AND t.TABLE_SCHEMA = '{schema_filter}'" if schema_filter else "AND t.TABLE_SCHEMA != 'INFORMATION_SCHEMA'"
+        _st = f"AND t.TABLE_SCHEMA = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else "AND t.TABLE_SCHEMA != 'INFORMATION_SCHEMA'"
         cursor.execute(f"""
             SELECT t.TABLE_SCHEMA, t.TABLE_NAME,
-                   (SELECT COUNT(*) FROM {database}.INFORMATION_SCHEMA.COLUMNS c
+                   (SELECT COUNT(*) FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.COLUMNS c
                     WHERE c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME) AS col_count,
                    t.ROW_COUNT
-            FROM {database}.INFORMATION_SCHEMA.TABLES t
+            FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.TABLES t
             WHERE t.TABLE_TYPE = 'BASE TABLE' {_st}
             ORDER BY t.TABLE_NAME
         """)
@@ -734,8 +735,8 @@ def _scan_live_redshift(source_config: dict, password: str, schema_filter: str =
     cursor = conn.cursor()
     objects = []
     _schema_safe = schema_filter.replace("'", "''") if schema_filter else ''
-    _ns_filter = f"AND n.nspname = '{_schema_safe}'" if schema_filter else "AND n.nspname NOT IN ('pg_catalog', 'information_schema')"
-    _sv_filter = f"AND table_schema = '{_schema_safe}'" if schema_filter else "AND table_schema NOT IN ('pg_catalog', 'information_schema')"
+    _ns_filter = f"AND n.nspname = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else "AND n.nspname NOT IN ('pg_catalog', 'information_schema')"
+    _sv_filter = f"AND table_schema = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else "AND table_schema NOT IN ('pg_catalog', 'information_schema')"
 
     # Stored Procedures
     try:
@@ -778,7 +779,7 @@ def _scan_live_redshift(source_config: dict, password: str, schema_filter: str =
 
     # Tables
     try:
-        _tbl_filter = f"AND table_schema = '{_schema_safe}'" if schema_filter else "AND table_schema NOT IN ('pg_catalog', 'information_schema')"
+        _tbl_filter = f"AND table_schema = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else "AND table_schema NOT IN ('pg_catalog', 'information_schema')"
         cursor.execute(f"""
             SELECT table_schema, table_name,
                    (SELECT COUNT(*) FROM information_schema.columns c
@@ -937,8 +938,8 @@ def scan_live_source(source_config: dict, schema_filter: str = "") -> list:
     cursor = conn.cursor()
     objects = []
     _schema_safe = schema_filter.replace("'", "''") if schema_filter else ''
-    _sp_filter = f"AND SCHEMA_NAME(schema_id) = '{_schema_safe}'" if schema_filter else ""
-    _tbl_filter = f"AND SCHEMA_NAME(t.schema_id) = '{_schema_safe}'" if schema_filter else ""
+    _sp_filter = f"AND SCHEMA_NAME(schema_id) = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else ""
+    _tbl_filter = f"AND SCHEMA_NAME(t.schema_id) = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else ""
 
     # Stored Procedures
     cursor.execute(f"""

@@ -4,6 +4,7 @@ This module mirrors the SQL Server flow in source.py but targets Snowflake.
 It uses the snowflake-connector-python library for direct connections,
 and falls back to JDBC via SQL Warehouse when the library is unavailable.
 """
+from security import safe_source_name, source_literal
 import threading
 from log_config import get_logger
 
@@ -96,7 +97,7 @@ def test_connection_via_warehouse(account: str, database: str,
         jdbc_url = f"jdbc:snowflake://{account}.snowflakecomputing.com/"
         jdbc_props = f"user={username};password={password}"
         if database:
-            jdbc_props += f";db={database}"
+            jdbc_props += f";db={safe_source_name(database, 'database')}"
         if warehouse:
             jdbc_props += f";warehouse={warehouse}"
         if role:
@@ -240,7 +241,7 @@ def load_objects_via_warehouse(account: str, username: str, password: str,
         if not wh:
             return {"success": False, "error": "No SQL Warehouse available"}
 
-        jdbc_url = f"jdbc:snowflake://{account}.snowflakecomputing.com/?db={database}"
+        jdbc_url = f"jdbc:snowflake://{account}.snowflakecomputing.com/?db={safe_source_name(database, 'database')}"
         if warehouse:
             jdbc_url += f"&warehouse={warehouse}"
         if role:
@@ -250,9 +251,9 @@ def load_objects_via_warehouse(account: str, username: str, password: str,
         errors = []
 
         queries = {
-            "stored_procedure": f"SELECT PROCEDURE_SCHEMA || '.' || PROCEDURE_NAME, PROCEDURE_NAME, COALESCE(PROCEDURE_DEFINITION, '') FROM {database}.INFORMATION_SCHEMA.PROCEDURES WHERE PROCEDURE_CATALOG = '{database}' ORDER BY PROCEDURE_NAME",
-            "view": f"SELECT TABLE_SCHEMA || '.' || TABLE_NAME, TABLE_NAME, COALESCE(VIEW_DEFINITION, '') FROM {database}.INFORMATION_SCHEMA.VIEWS WHERE TABLE_CATALOG = '{database}' AND TABLE_SCHEMA != 'INFORMATION_SCHEMA' ORDER BY TABLE_NAME",
-            "udf": f"SELECT FUNCTION_SCHEMA || '.' || FUNCTION_NAME, FUNCTION_NAME, COALESCE(FUNCTION_DEFINITION, '') FROM {database}.INFORMATION_SCHEMA.FUNCTIONS WHERE FUNCTION_CATALOG = '{database}' AND FUNCTION_SCHEMA != 'INFORMATION_SCHEMA' ORDER BY FUNCTION_NAME",
+            "stored_procedure": f"SELECT PROCEDURE_SCHEMA || '.' || PROCEDURE_NAME, PROCEDURE_NAME, COALESCE(PROCEDURE_DEFINITION, '') FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.PROCEDURES WHERE PROCEDURE_CATALOG = {source_literal(safe_source_name(database, 'database'))} ORDER BY PROCEDURE_NAME",
+            "view": f"SELECT TABLE_SCHEMA || '.' || TABLE_NAME, TABLE_NAME, COALESCE(VIEW_DEFINITION, '') FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.VIEWS WHERE TABLE_CATALOG = {source_literal(safe_source_name(database, 'database'))} AND TABLE_SCHEMA != 'INFORMATION_SCHEMA' ORDER BY TABLE_NAME",
+            "udf": f"SELECT FUNCTION_SCHEMA || '.' || FUNCTION_NAME, FUNCTION_NAME, COALESCE(FUNCTION_DEFINITION, '') FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.FUNCTIONS WHERE FUNCTION_CATALOG = {source_literal(safe_source_name(database, 'database'))} AND FUNCTION_SCHEMA != 'INFORMATION_SCHEMA' ORDER BY FUNCTION_NAME",
         }
 
         def _esc(val: str) -> str:

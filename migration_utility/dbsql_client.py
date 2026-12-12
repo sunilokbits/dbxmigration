@@ -357,7 +357,13 @@ def ensure_tables():
                 response_status INT,
                 created_at TIMESTAMP DEFAULT current_timestamp()
             ) USING DELTA
-            TBLPROPERTIES ('delta.logRetentionDuration' = 'interval 90 days', 'delta.feature.allowColumnDefaults' = 'supported')""",
+            TBLPROPERTIES ('delta.logRetentionDuration' = 'interval 90 days', 'delta.feature.allowColumnDefaults' = 'supported',
+                           'delta.appendOnly' = 'true')""",
+
+            # Audit rows must never be edited or deleted. appendOnly makes Delta
+            # reject UPDATE/DELETE/MERGE on the table; ALTER covers tables
+            # created before this property was added (idempotent).
+            f"""ALTER TABLE {catalog}.{schema}.audit_log SET TBLPROPERTIES ('delta.appendOnly' = 'true')""",
 
             f"""CREATE TABLE IF NOT EXISTS {catalog}.{schema}.job_schedules (
                 schedule_id STRING NOT NULL,
