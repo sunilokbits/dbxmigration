@@ -4,6 +4,7 @@ from functools import wraps
 
 from flask import Blueprint, jsonify, request, session, Response
 from .auth import login_required
+from security import bq
 from config_cache import get_config, get_databricks_token, normalize_host
 from log_config import get_logger
 
@@ -614,7 +615,7 @@ def list_schemas():
             wh_id = warehouses[0].get("id")
         if not wh_id:
             return jsonify({"success": False, "schemas": [], "error": "No SQL Warehouse available."})
-        result = uc._execute_statement(f"SHOW SCHEMAS IN `{catalog}`", wh_id, wait_timeout="30s")
+        result = uc._execute_statement(f"SHOW SCHEMAS IN {bq(catalog)}", wh_id, wait_timeout="30s")
         if result.get("error"):
             return jsonify({"success": False, "schemas": [], "error": result["error"]})
         data_array = result.get("result", {}).get("data_array", [])

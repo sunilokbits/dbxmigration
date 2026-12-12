@@ -23,6 +23,25 @@ os.environ["MIGRATION_STUDIO_AI_USAGE_PERSIST"] = "0"
 
 import dbsql_client
 
+# The browser UI sends the CSRF header on every same-origin request
+# (static/csrf.js); Flask test clients behave the same unless a test sets the
+# header itself (e.g. to check that a request without it is blocked).
+from flask.testing import FlaskClient
+from werkzeug.datastructures import Headers
+
+_orig_client_open = FlaskClient.open
+
+
+def _open_with_csrf_header(self, *args, **kwargs):
+    headers = Headers(kwargs.get("headers") or {})
+    if "X-Requested-With" not in headers:
+        headers["X-Requested-With"] = "MigrationStudio"
+    kwargs["headers"] = headers
+    return _orig_client_open(self, *args, **kwargs)
+
+
+FlaskClient.open = _open_with_csrf_header
+
 _SQL_WAREHOUSE_ENV = (
     "DATABRICKS_SERVER_HOSTNAME",
     "DATABRICKS_HTTP_PATH",

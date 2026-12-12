@@ -4,6 +4,7 @@ import os, sys, json
 from datetime import datetime
 
 from .auth import login_required
+from security import bq
 from log_config import get_logger
 from config_cache import get_config, get_databricks_token, get_source_password
 from sql_pool import build_sql_conn_str, get_connection
@@ -174,7 +175,7 @@ def _fetch_target_columns(host, token, catalog, schema_name):
             wh_id = warehouses[0].get("id")
         if wh_id:
             show_result = uc._execute_statement(
-                f"SHOW TABLES IN `{catalog}`.`{schema_name}`", wh_id
+                f"SHOW TABLES IN {bq(catalog)}.{bq(schema_name)}", wh_id
             )
             for chunk in show_result.get("result", {}).get("data_array", []):
                 if len(chunk) >= 2:
@@ -194,7 +195,7 @@ def _fetch_target_columns(host, token, catalog, schema_name):
 
     result = {}
     for tbl in table_names:
-        fqn = f"`{catalog}`.`{schema_name}`.`{tbl}`"
+        fqn = f"{bq(catalog)}.{bq(schema_name)}.{bq(tbl)}"
         desc = uc._execute_statement(f"DESCRIBE TABLE {fqn}", wh_id)
         cols = []
         for row in desc.get("result", {}).get("data_array", []):
@@ -415,7 +416,7 @@ def get_recon_data():
     limit = min(int(data.get("limit", 500)), 5000)
     offset = max(int(data.get("offset", 0)), 0)
 
-    fqn = f"`{recon_cat}`.`{recon_sch}`.`{recon_tbl}`"
+    fqn = f"{bq(recon_cat)}.{bq(recon_sch)}.{bq(recon_tbl)}"
     sql = f"SELECT * FROM {fqn} ORDER BY recon_timestamp DESC LIMIT {limit} OFFSET {offset}"
     result = uc._execute_statement(sql, wh_id, wait_timeout="50s")
 

@@ -503,7 +503,10 @@ def create_access_connector(cfg):
             f"/subscriptions/{sub}/resourceGroups/{rg}"
             f"/providers/Microsoft.Storage/storageAccounts/{sa}"
         )
-        ac_role = "Storage Blob Data Owner"
+        # Least privilege: Unity Catalog needs read/write/delete on blobs,
+        # which Contributor grants; Owner would also let it change POSIX ACLs
+        # and ownership on the whole storage account.
+        ac_role = "Storage Blob Data Contributor"
         _log(f"Assigning '{ac_role}' role to Access Connector on storage account…")
 
         auth_client = AuthorizationManagementClient(credential, sub)

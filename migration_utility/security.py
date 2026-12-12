@@ -309,3 +309,87 @@ def stored_source_password_for(server: str | None, source_type: str = "") -> str
         return ""
     from config_cache import get_source_password
     return get_source_password(source_type=source_type)
+
+
+# ── SQL quoting ───────────────────────────────────────────────────────────────
+# Databricks SQL treats backslash as an escape character inside string
+# literals, so doubling single quotes alone is not enough: "\'" ends the
+# literal. These helpers are the one place SQL text gets quoted.
+
+def dbsql_literal(value) -> str:
+    """A Databricks SQL string literal (or NULL)."""
+    if value is None:
+        return "NULL"
+    s = str(value).replace("\x00", "")
+    return "'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def dbsql_like_contains(value) -> str:
+    """A LIKE pattern literal matching values that contain ``value`` verbatim."""
+    s = str(value or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return dbsql_literal("%" + s + "%")
+
+
+def bq(name) -> str:
+    """Backtick-quoted Databricks identifier."""
+    return "`" + str(name or "").replace("`", "``") + "`"
+
+
+def bracket_ident(name) -> str:
+    """[bracket]-quoted T-SQL identifier."""
+    return "[" + str(name or "").replace("]", "]]") + "]"
+
+
+def dquote_ident(name) -> str:
+    """"double-quoted" identifier (Snowflake, Redshift, Postgres)."""
+    return '"' + str(name or "").replace('"', '""') + '"'
+
+
+_SOURCE_NAME_RE = re.compile(r"^[A-Za-z0-9_$#@\-]{1,128}$")
+
+
+def safe_source_name(value, what: str = "name") -> str:
+    """Database / schema names that get placed into source-system SQL.
+
+    Letters, digits and _ $ # @ - only: no quotes, spaces, dots, semicolons
+    or brackets, so the value can never change the statement around it."""
+    v = (value or "").strip()
+    if v and not _SOURCE_NAME_RE.match(v):
+        raise ValueError(f"Invalid {what} '{value}': use letters, digits and _ $ # @ - only")
+    return v
+
+
+def source_literal(value) -> str:
+    """'quoted' literal for source systems (T-SQL / Snowflake / Postgres):
+    single quotes doubled, NULs removed. Use it for values that already
+    passed safe_source_name (Snowflake also treats backslash as an escape)."""
+    if value is None:
+        return "NULL"
+    s = str(value).replace("\x00", "")
+    return "'" + s.replace("'", "''") + "'"
+
+
+# ── CSRF ──────────────────────────────────────────────────────────────────────
+CSRF_HEADER = "X-Requested-With"
+CSRF_VALUE = "MigrationStudio"
+
+
+def csrf_error(method: str, path: str, headers, host: str) -> str:
+    """Why a state-changing API request looks cross-site ("" when it's fine).
+
+    static/csrf.js adds the custom header to every same-origin request; a
+    cross-site form or fetch can't add it without a CORS preflight, which this
+    app never grants. An Origin header, when present, must match this host.
+    """
+    if (method or "").upper() not in _MUTATING_METHODS or not path.startswith("/api/"):
+        return ""
+    if headers.get(CSRF_HEADER) != CSRF_VALUE:
+        return "Missing request header"
+    origin = headers.get("Origin")
+    if origin and origin != "null":
+        allowed = {host_key(host), host_key(headers.get("X-Forwarded-Host", ""))} - {""}
+        if host_key(origin) not in allowed:
+            return "Cross-origin request"
+    elif origin == "null":
+        return "Cross-origin request"
+    return ""

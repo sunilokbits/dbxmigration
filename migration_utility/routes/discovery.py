@@ -1,4 +1,5 @@
 """Discovery blueprint — scan, analyse, export SQL object inventory."""
+from security import safe_source_name, source_literal
 import json, os, tempfile
 from flask import Blueprint, request, jsonify, Response
 
@@ -145,7 +146,7 @@ def discovery_schemas():
                 role=src_cfg.get("role", ""),
             )
             cur = conn.cursor()
-            cur.execute(f"SELECT SCHEMA_NAME FROM {database}.INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME != 'INFORMATION_SCHEMA' ORDER BY SCHEMA_NAME")
+            cur.execute(f"SELECT SCHEMA_NAME FROM {safe_source_name(database, "database")}.INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME != 'INFORMATION_SCHEMA' ORDER BY SCHEMA_NAME")
             schemas = [r[0] for r in cur.fetchall()]
             cur.close(); conn.close()
         else:
@@ -289,3 +290,30 @@ def discovery_profile_rules(table):
     for col in prof.get("columns", []):
         rules.extend(col.get("suggested_rules", []))
     return jsonify({"success": True, "rules": rules, "table": table})
+
+
+@discovery_bp.route("/discovery/pii/apply", methods=["POST"])
+@login_required
+def discovery_pii_apply():
+    """Tag (and optionally mask) the profiled PII columns on the target
+    Unity Catalog table. Body: {target_table, columns, mask_group?}."""
+    from pii_governance import build_statements
+    from dbsql_client import execute_write
+    from audit import log_action
+    data = request.get_json(silent=True) or {}
+    target = (data.get("target_table") or "").strip()
+    try:
+        stmts, notes = build_statements(target, data.get("columns") or [], data.get("mask_group") or "")
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+    done, errors = 0, []
+    for sql in stmts:
+        try:
+            execute_write(sql)
+            done += 1
+        except Exception as e:  # report every failure; keep going
+            errors.append(f"{sql.split(' SET ')[0][:120]}: {str(e)[:200]}")
+    log_action("pii_governance_applied", "table", target,
+               {"statements": done, "failed": len(errors), "mask_group": data.get("mask_group") or ""})
+    return jsonify({"success": not errors, "applied": done, "total": len(stmts),
+                    "errors": errors, "notes": notes})
