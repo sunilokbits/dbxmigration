@@ -6182,7 +6182,7 @@ function dmOpenTableEditor(node, mode){
 }
 
 // Helper for HTML entity escaping in editor
-function _escAttr(s){return String(s||'').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');}
+function _escAttr(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/'/g,'&#39;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
 function _escHtml(s){return (s==null||s===false?'':String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 // For values inside a JS string literal in an inline handler (onclick="f('…')"):
 // no quote, &, < or line break survives, so neither the HTML attribute nor the

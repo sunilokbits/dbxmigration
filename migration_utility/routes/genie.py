@@ -1229,6 +1229,9 @@ def fm_chat():
     optimize_tokens = bool(data.get("optimize_tokens"))
     if not endpoint_name or not content:
         return jsonify({"error": "endpoint and content are required"}), 400
+    from security import allowed_model_endpoints
+    if endpoint_name not in allowed_model_endpoints():
+        return jsonify({"error": "This model endpoint is not enabled for the app."}), 400
 
     top_n = 6 if optimize_tokens else 15
     history_n = 4 if optimize_tokens else 10

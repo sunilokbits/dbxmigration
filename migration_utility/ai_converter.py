@@ -237,6 +237,8 @@ def _invoke_chat(payload: dict, model: str, feature: str = "ai_convert"):
     Shared by ai_convert, the Deploy page's AI validation review and FinOps chat;
     ``feature`` labels the call in the AI usage meter (FinOps page)."""
     from config_cache import get_config, get_serving_endpoint_token
+    from security import check_model_endpoint
+    model = check_model_endpoint(model)
     host = (get_config().get("databricks_host") or "").strip().rstrip("/")
     # Serving endpoints declared as app.yml resources get CAN_QUERY
     # granted to the app's own service principal, not to whatever PAT

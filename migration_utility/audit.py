@@ -81,19 +81,52 @@ def _flush_buffer():
     threading.Thread(target=_write_events, args=(events,), daemon=True).start()
 
 
+_MAX_ATTEMPTS = 3        # tries per event before it goes to the fallback log
+_MAX_REQUEUE = 2000      # cap on events held for retry
+
+
 def _write_events(events: list[dict]):
-    """Background write of audit events to Delta table."""
+    """Background write of audit events to Delta table.
+
+    Events that fail are put back in the buffer and retried on a later flush.
+    After _MAX_ATTEMPTS they are written to the server log as one JSON line
+    each (prefix AUDIT_FALLBACK) so the record is never silently dropped.
+    """
+    failed: list[dict] = []
+    error = None
     try:
         fqn = _fqn()
-        for event in events:
-            execute_write(
-                f"""INSERT INTO {fqn}
-                    (event_id, user_email, user_name, action, resource_type, resource_id, details_json, ip_address, response_status, created_at)
-                    VALUES (%(event_id)s, %(user_email)s, %(user_name)s, %(action)s, %(resource_type)s, %(resource_id)s, %(details_json)s, %(ip_address)s, %(response_status)s, current_timestamp())""",
-                event,
-            )
     except Exception as exc:
-        logger.warning("Audit write failed (events lost): %s", exc)
+        fqn, error, failed = None, exc, list(events)
+    if fqn:
+        for i, event in enumerate(events):
+            try:
+                execute_write(
+                    f"""INSERT INTO {fqn}
+                        (event_id, user_email, user_name, action, resource_type, resource_id, details_json, ip_address, response_status, created_at)
+                        VALUES (%(event_id)s, %(user_email)s, %(user_name)s, %(action)s, %(resource_type)s, %(resource_id)s, %(details_json)s, %(ip_address)s, %(response_status)s, current_timestamp())""",
+                    {k: v for k, v in event.items() if not k.startswith("_")},
+                )
+            except Exception as exc:
+                error = exc
+                failed = list(events[i:])  # this one and the rest; earlier ones are written
+                break
+    if not failed:
+        return
+    retry, give_up = [], []
+    for ev in failed:
+        ev["_attempts"] = ev.get("_attempts", 0) + 1
+        (give_up if ev["_attempts"] >= _MAX_ATTEMPTS else retry).append(ev)
+    for ev in give_up:
+        logger.error("AUDIT_FALLBACK %s", json.dumps({k: v for k, v in ev.items() if not k.startswith("_")}, default=str))
+    if retry:
+        with _BUFFER_LOCK:
+            room = max(0, _MAX_REQUEUE - len(_BUFFER))
+            for ev in retry[room:]:
+                logger.error("AUDIT_FALLBACK %s", json.dumps({k: v for k, v in ev.items() if not k.startswith("_")}, default=str))
+            _BUFFER[:0] = retry[:room]
+    logger.warning("Audit write failed (%d event(s) queued for retry, %d logged as AUDIT_FALLBACK): %s",
+                   min(len(retry), _MAX_REQUEUE), len(give_up), error)
 
 
 def register_audit_hooks(app: Flask):
