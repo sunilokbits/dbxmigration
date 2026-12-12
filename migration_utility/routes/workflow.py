@@ -11,6 +11,7 @@ import workflow_manager as wfm
 from data_migrator import DataMigrator, _build_conn_str
 from keyvault_helper import is_masked
 from security import stored_databricks_token_for, stored_source_password_for
+from security import check_landing_path, default_landing_path
 
 logger = get_logger(__name__)
 workflow_bp = Blueprint("workflow", __name__, url_prefix="/api/v1")
@@ -303,13 +304,17 @@ def wf_metadata_save_sources():
 @login_required
 def wf_deploy_notebooks():
     d = request.get_json() or {}
+    try:
+        landing = check_landing_path(d.get("landing_path") or default_landing_path())
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
     token = d.get("token", "").strip()
     if not token or is_masked(token):
         token = stored_databricks_token_for(d.get("host", ""))
     return jsonify(wfm.deploy_metadata_notebooks(
         host=d.get("host", "").strip(), token=token,
         catalog=d.get("catalog", "main").strip(), schema=d.get("schema", "default").strip(),
-        landing_path=d.get("landing_path", "/mnt/landing").strip(),
+        landing_path=landing,
         workspace_path=d.get("workspace_path", "/Shared/DBX/MetadataPipeline").strip(),
         pipeline_mode=d.get("pipeline_mode", "standard").strip(),
         cdc_mode=d.get("cdc_mode", "watermark").strip(),
@@ -329,13 +334,17 @@ def wf_generate_notebooks():
     """Generate metadata notebooks code without deploying — for DevOps push."""
     from metadata_notebooks import generate_metadata_notebooks
     d = request.get_json() or {}
+    try:
+        landing = check_landing_path(d.get("landing_path") or default_landing_path())
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
     cfg = get_config()
     catalogs = cfg.get("catalogs", {})
     default_catalog = list(catalogs.keys())[0] if catalogs else "main"
     gen_result = generate_metadata_notebooks(
         catalog=d.get("catalog", default_catalog).strip(),
         schema=d.get("schema", "default").strip(),
-        landing_path=d.get("landing_path", "/mnt/landing").strip(),
+        landing_path=landing,
         workspace_path=d.get("workspace_path", "/Shared/DBX/MetadataPipeline").strip(),
         pipeline_mode=d.get("pipeline_mode", "standard").strip(),
         cdc_mode=d.get("cdc_mode", "watermark").strip(),
@@ -414,7 +423,7 @@ def wf_run_on_databricks(group_id):
         load_type=d.get("load_type", "").strip(), password=password,
         workspace_path=d.get("workspace_path", "").strip(),
         catalog=d.get("catalog", "").strip(), schema=d.get("schema", "").strip(),
-        landing_path=d.get("landing_path", "/mnt/landing").strip(),
+        landing_path=(d.get("landing_path") or default_landing_path()).strip(),
     )
     if result.get("success"):
         log_action("pipeline_run_databricks", "pipeline", group_id,

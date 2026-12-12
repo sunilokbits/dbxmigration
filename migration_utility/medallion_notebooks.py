@@ -1383,7 +1383,8 @@ def generate_all_medallion_notebooks(
         bronze_table_prefix = ""       # No prefix — catalog IS the layer
         silver_table_prefix = ""
     else:
-        effective_landing_path = landing_path
+        from security import check_landing_path
+        effective_landing_path = check_landing_path(landing_path)
         bronze_table_prefix = "bronze_"
         silver_table_prefix = "silver_"
 

@@ -21,7 +21,7 @@ dbutils.widgets.text("load_type", "", "Load Type Override (full/incremental, bla
 dbutils.widgets.text("password_b64", "", "Source DB Password (base64)")
 dbutils.widgets.text("catalog", "main", "Metadata Catalog")
 dbutils.widgets.text("schema", "default", "Metadata Schema")
-dbutils.widgets.text("landing_path", "/mnt/landing", "Landing Base Path")
+dbutils.widgets.text("landing_path", "", "Landing Base Path (UC volume, e.g. /Volumes/<catalog>/<schema>/landing)")
 dbutils.widgets.text("workspace_path", "/Shared/MetadataPipeline", "Notebook Workspace Path")
 dbutils.widgets.text("recon_catalog", "reconciliation", "Reconciliation Catalog")
 dbutils.widgets.text("recon_schema", "hr", "Reconciliation Schema")
@@ -36,6 +36,10 @@ PASSWORD_B64   = dbutils.widgets.get("password_b64").strip()
 CATALOG        = dbutils.widgets.get("catalog").strip()
 SCHEMA         = dbutils.widgets.get("schema").strip()
 LANDING_PATH   = dbutils.widgets.get("landing_path").strip()
+# Landing data must stay inside Unity Catalog: DBFS mounts / DBFS root have no
+# UC grants, lineage or audit.
+if not LANDING_PATH or LANDING_PATH.lower() == "/mnt" or LANDING_PATH.lower().startswith(("/mnt/", "dbfs:", "/dbfs")):
+    raise ValueError(f"landing_path '{LANDING_PATH}' must be a Unity Catalog volume such as /Volumes/<catalog>/<schema>/landing")
 WORKSPACE_PATH = dbutils.widgets.get("workspace_path").strip()
 RECON_CATALOG  = dbutils.widgets.get("recon_catalog").strip()
 RECON_SCHEMA   = dbutils.widgets.get("recon_schema").strip()

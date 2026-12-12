@@ -8,7 +8,7 @@ from databricks_connector import DatabricksConnector
 from medallion_notebooks import generate_all_medallion_notebooks
 from config_cache import get_databricks_token
 from keyvault_helper import is_masked
-from security import stored_databricks_token_for
+from security import stored_databricks_token_for, check_landing_path, default_landing_path
 
 logger = get_logger(__name__)
 medallion_bp = Blueprint("medallion", __name__, url_prefix="/api/v1")
@@ -26,7 +26,7 @@ def medallion_generate():
         tables = d.get("tables", [])
         catalog = d.get("catalog", "main").strip()
         schema = d.get("schema", "default").strip()
-        landing_path = d.get("landing_path", "/mnt/landing").strip()
+        landing_path = (d.get("landing_path") or default_landing_path()).strip()
         workspace_path = d.get("workspace_path", "/Shared/Medallion").strip()
         volumes_catalog = d.get("volumes_catalog", "").strip()
         bronze_catalog = d.get("bronze_catalog", "").strip()
