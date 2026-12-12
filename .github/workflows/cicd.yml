@@ -136,6 +136,16 @@ jobs:
         run: |
           sed -i "/^  - name: DATABRICKS_SQL_WAREHOUSE_ID/{n;s|value: .*|value: \"$SQL_WAREHOUSE_ID\"|;}" app.yml
           echo "Injected DATABRICKS_SQL_WAREHOUSE_ID=$SQL_WAREHOUSE_ID into app.yml"
+      - name: Inject operator Admin emails into app.yml
+        env:
+          APP_ADMIN_EMAILS: ${{ vars.APP_ADMIN_EMAILS }}
+        run: |
+          if [ -n "$APP_ADMIN_EMAILS" ]; then
+            sed -i "/^  - name: APP_ADMIN_EMAILS/{n;s|value: .*|value: \"$APP_ADMIN_EMAILS\"|;}" app.yml
+            echo "Injected APP_ADMIN_EMAILS from this environment's variable"
+          else
+            echo "APP_ADMIN_EMAILS variable not set for this environment; Admins come from user_roles and workspace groups"
+          fi
       - name: Grant SP warehouse access
         env:
           DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
@@ -313,6 +323,16 @@ jobs:
         run: |
           sed -i "/^  - name: DATABRICKS_SQL_WAREHOUSE_ID/{n;s|value: .*|value: \"$SQL_WAREHOUSE_ID\"|;}" app.yml
           echo "Injected DATABRICKS_SQL_WAREHOUSE_ID=$SQL_WAREHOUSE_ID into app.yml"
+      - name: Inject operator Admin emails into app.yml
+        env:
+          APP_ADMIN_EMAILS: ${{ vars.APP_ADMIN_EMAILS }}
+        run: |
+          if [ -n "$APP_ADMIN_EMAILS" ]; then
+            sed -i "/^  - name: APP_ADMIN_EMAILS/{n;s|value: .*|value: \"$APP_ADMIN_EMAILS\"|;}" app.yml
+            echo "Injected APP_ADMIN_EMAILS from this environment's variable"
+          else
+            echo "APP_ADMIN_EMAILS variable not set for this environment; Admins come from user_roles and workspace groups"
+          fi
       - name: Grant SP warehouse access
         env:
           DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
