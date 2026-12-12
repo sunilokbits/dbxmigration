@@ -9,7 +9,10 @@ from log_config import get_logger
 logger = get_logger(__name__)
 
 _USER_CACHE: dict[str, dict] = {}
-_CACHE_TTL = 300  # 5 minutes
+# Short on purpose: a role change or removal must take effect quickly. Each
+# gunicorn worker has its own cache, so clearing it from User Management only
+# reaches one worker; the TTL bounds how long the others keep the old role.
+_CACHE_TTL = 60  # seconds
 _cache_lock = threading.Lock()
 
 # Databricks workspace groups → app roles
@@ -263,9 +266,12 @@ def get_current_user() -> dict | None:
         g._dbx_user = user
         return user
 
-    # Local development fallback
+    # Local development fallback -- never inside Databricks Apps, where an
+    # unauthenticated request must not silently become this Admin user.
     dev_user = os.environ.get("DEV_USER_EMAIL")
-    if dev_user:
+    # (Databricks Apps always injects DATABRICKS_APP_NAME / DATABRICKS_APP_PORT.)
+    on_apps = os.environ.get("DATABRICKS_APP_NAME") or os.environ.get("DATABRICKS_APP_PORT")
+    if dev_user and not on_apps:
         user = {
             "email": dev_user,
             "display_name": os.environ.get("DEV_USER_NAME", dev_user.split("@")[0]),
@@ -285,6 +291,8 @@ def clear_user_cache(email: str | None = None):
     """Clear cached user info. If email is None, clear all."""
     with _cache_lock:
         if email:
-            _USER_CACHE.pop(email, None)
+            target = email.strip().lower()
+            for key in [k for k in _USER_CACHE if k.lower() == target]:
+                _USER_CACHE.pop(key, None)
         else:
             _USER_CACHE.clear()

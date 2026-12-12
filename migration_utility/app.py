@@ -306,6 +306,9 @@ def _fm_chat_sdk_override():
     if len(endpoint_name) > 256 or len(content_text) > 16000:
         return jfy({"error": "endpoint or content exceeds the supported length"}), 400
     endpoint_name = endpoint_name.strip()
+    from security import allowed_model_endpoints
+    if endpoint_name not in allowed_model_endpoints():
+        return jfy({"error": "This model endpoint is not enabled for the app."}), 400
     # Keep content EXACT, including case, spaces and words, for payload and cache.
     messages = _safe_fm_history(data.get("messages", []))
     optimize_tokens = data.get("optimize_tokens") is True
@@ -511,9 +514,15 @@ def _fm_execute_sql():
         return jsonify({"error": "No SQL warehouse is configured for this app."}), 400
     try:
         from databricks.sdk import WorkspaceClient
-        w = WorkspaceClient()
+        from security import sql_user_token, app_workspace_host
+        user_tok = sql_user_token()
+        # With SQL_RUN_AS_USER=true the query runs with the user's own token
+        # (their Unity Catalog permissions); otherwise as the app.
+        w = (WorkspaceClient(host=app_workspace_host(), token=user_tok, auth_type="pat")
+             if user_tok else WorkspaceClient())
         from audit import log_action
-        log_action("fm_sql_executed", "sql", "genie", {"sql": sql_text[:500]})
+        log_action("fm_sql_executed", "sql", "genie",
+                   {"sql": sql_text[:500], "run_as": "user" if user_tok else "app"})
         stmt = w.statement_execution.execute_statement(
             warehouse_id=warehouse_id,
             statement=sql_text,
@@ -656,4 +665,8 @@ if __name__ == "__main__":
     # sandboxed/CI terminals where Ctrl+C is broadcast to the whole console
     # process group (kills the child). Debugger/auto-reload on save is lost,
     # but manual restarts still work fine.
-    app.run(host="0.0.0.0", port=port, debug=True, threaded=True, use_reloader=False)
+    # Local runs only (Databricks Apps uses gunicorn). Loopback by default and
+    # no debugger unless asked: the Werkzeug debugger allows code execution.
+    app.run(host=os.environ.get("HOST", "127.0.0.1"), port=port,
+            debug=os.environ.get("FLASK_DEBUG", "").lower() in ("1", "true"),
+            threaded=True, use_reloader=False)

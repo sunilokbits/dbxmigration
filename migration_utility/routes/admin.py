@@ -11,6 +11,7 @@ from functools import wraps
 from .auth import login_required
 from log_config import get_logger
 from dbsql_client import execute_query, execute_write, get_catalog_schema
+from identity import clear_user_cache
 from audit import log_action
 
 logger = get_logger(__name__)
@@ -133,6 +134,7 @@ def create_user():
         logger.error("create_user insert failed against %s.%s.user_roles: %s", cat, sch, exc)
         return jsonify({"success": False, "error": f"Could not write to user_roles in {cat}.{sch} — {str(exc)[:200]}"}), 500
 
+    clear_user_cache(email)
     log_action("user_role_created", "user", email, {"role": role})
     logger.info("Role '%s' assigned to '%s' by '%s'", role, email, admin_email)
     return jsonify({"success": True, "username": email, "role": role, "display_name": display_name}), 201
@@ -181,6 +183,7 @@ def update_user(user_email):
             params,
         )
 
+    clear_user_cache(user_email)  # new role applies on this worker at once
     log_action("user_role_updated", "user", user_email, data)
     logger.info("User '%s' updated by '%s'", user_email, session.get("user"))
     return jsonify({"success": True, "username": user_email, "role": new_role or existing[0]["role"]})
@@ -215,6 +218,7 @@ def delete_user(user_email):
         {"email": user_email},
     )
 
+    clear_user_cache(user_email)
     log_action("user_role_deleted", "user", user_email)
     logger.info("User '%s' role removed by '%s'", user_email, session.get("user"))
     return jsonify({"success": True})

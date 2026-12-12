@@ -248,6 +248,14 @@ def execute_uc_table():
             ok, why = is_read_only_sql(execute_sql)
             if not ok:
                 return jsonify({"success": False, "error": why + " (Admins can run write statements)."}), 403
+        # Opt-in (SQL_RUN_AS_USER=true): typed SQL runs with the user's own
+        # token, so Unity Catalog checks their permissions, not the app's.
+        from security import sql_user_token, app_workspace_host, host_key
+        user_tok = sql_user_token() if execute_sql else ""
+        if user_tok and host_key(host) == host_key(app_workspace_host()):
+            token = user_tok
+        else:
+            user_tok = ""
         executor = UnityCatalogExecutor(host, token, catalog, schema)
         if table_name == '__custom__':
             if not execute_sql:
@@ -257,7 +265,7 @@ def execute_uc_table():
             result = executor.execute_table_pipeline(table_name, warehouse_id, execute_sql or None)
         log_action("uc_sql_executed", "table", table_name,
                    {"catalog": catalog, "schema": schema, "success": bool(result.get("success")),
-                    "sql": (execute_sql or "")[:500]})
+                    "sql": (execute_sql or "")[:500], "run_as": "user" if user_tok else "app"})
         return jsonify(result)
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500

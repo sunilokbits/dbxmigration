@@ -79,6 +79,18 @@ env:
   - name: GENIE_SPACE_ID
     value: ""
 
+  # Run SQL typed in the SQL Editor / Genie with the signed-in user's own
+  # token, so Unity Catalog applies their permissions instead of the app's.
+  # Needs Databricks Apps user authorization with the "sql" scope enabled
+  # for this app (user_api_scopes: [sql]); leave "false" until it is.
+  - name: SQL_RUN_AS_USER
+    value: "false"
+
+  # Recipient domains allowed for "Email report" (comma-separated). Empty =
+  # only the signed-in user's own email domain.
+  - name: SMTP_ALLOWED_DOMAINS
+    value: ""
+
   - name: CATALOG_CACHE_TTL
     value: "300"
 

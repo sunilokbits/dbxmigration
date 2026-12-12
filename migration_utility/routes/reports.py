@@ -1,6 +1,6 @@
 """Reports blueprint — email reports, audit events, DQ summary, job reports."""
 from flask import Blueprint, request, jsonify, session
-import os, json
+import os, json, re, threading, time
 from datetime import datetime
 
 from .auth import login_required
@@ -32,6 +32,36 @@ def _append_audit_event(event):
         json.dump(events, f, indent=2, default=str)
 
 
+_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+'\-]+@([A-Za-z0-9\-]+\.)+[A-Za-z]{2,}$")
+_EMAIL_LIMIT = 20            # report emails per user ...
+_EMAIL_WINDOW = 3600         # ... per hour
+_EMAIL_SENT: dict[str, list[float]] = {}
+_EMAIL_LOCK = threading.Lock()
+
+
+def _allowed_recipient_domains(sender_email: str) -> set[str]:
+    """SMTP_ALLOWED_DOMAINS (env) or smtp.allowed_domains (Settings), else the
+    signed-in user's own email domain. Keeps the app's SMTP account from being
+    used to mail arbitrary outside addresses."""
+    raw = os.environ.get("SMTP_ALLOWED_DOMAINS", "") or str((get_config().get("smtp") or {}).get("allowed_domains", ""))
+    domains = {d.strip().lower().lstrip("@") for d in raw.split(",") if d.strip()}
+    if not domains and "@" in (sender_email or ""):
+        domains = {sender_email.rsplit("@", 1)[1].lower()}
+    return domains
+
+
+def _email_rate_limited(user: str) -> bool:
+    now = time.time()
+    with _EMAIL_LOCK:
+        sent = [t for t in _EMAIL_SENT.get(user, []) if now - t < _EMAIL_WINDOW]
+        if len(sent) >= _EMAIL_LIMIT:
+            _EMAIL_SENT[user] = sent
+            return True
+        sent.append(now)
+        _EMAIL_SENT[user] = sent
+        return False
+
+
 @reports_bp.route("/reports/email", methods=["POST"])
 @login_required
 def reports_send_email():
@@ -39,14 +69,26 @@ def reports_send_email():
     from email.mime.multipart import MIMEMultipart
     from email.mime.text import MIMEText
 
+    from html import escape as _h
+    from audit import log_action
     d = request.get_json() or {}
-    to_addr = (d.get("to") or "").strip()
-    subject = d.get("subject", "Migration Pipeline Report")
+    to_addr = str(d.get("to") or "").strip()
+    # One plain address, no line breaks: blocks header injection (Bcc: ...)
+    # and turning one request into a mass mailing.
+    subject = " ".join(str(d.get("subject") or "Migration Pipeline Report").split())[:150]
     summary = d.get("summary", {})
-    jobs = d.get("jobs", [])
-    filters = d.get("filters", {})
+    jobs = d.get("jobs", []) if isinstance(d.get("jobs"), list) else []
+    filters = d.get("filters", {}) if isinstance(d.get("filters"), dict) else {}
     if not to_addr:
         return jsonify({"success": False, "error": "Recipient email is required"}), 400
+    if not _EMAIL_RE.match(to_addr) or len(to_addr) > 254:
+        return jsonify({"success": False, "error": "Enter one valid email address"}), 400
+    sender = session.get("user") or ""
+    allowed = _allowed_recipient_domains(sender)
+    if to_addr.rsplit("@", 1)[1].lower() not in allowed:
+        return jsonify({"success": False, "error": "Reports can only be emailed to: " + ", ".join(sorted(allowed) or ["(no domain configured)"])}), 403
+    if _email_rate_limited(sender or "unknown"):
+        return jsonify({"success": False, "error": f"Email limit reached ({_EMAIL_LIMIT} per hour). Try again later."}), 429
 
     smtp_host = os.environ.get("SMTP_HOST", "")
     smtp_port = int(os.environ.get("SMTP_PORT", "587"))
@@ -64,18 +106,18 @@ def reports_send_email():
     if not smtp_host:
         return jsonify({"success": False, "error": "SMTP not configured."}), 400
 
-    filter_str = ", ".join(f"{k}: {v or 'all'}" for k, v in filters.items()) if filters else "none"
+    filter_str = _h(", ".join(f"{k}: {v or 'all'}" for k, v in filters.items()) if filters else "none")
     job_rows = ""
     for j in jobs[:100]:
         status_color = {"success": "#059669", "failed": "#DC2626", "running": "#D97706"}.get(j.get("status", ""), "#6366F1")
         job_rows += f"""<tr>
-          <td style="padding:6px 10px;border-bottom:1px solid #E5E7EB;">{j.get('job_name','—')}</td>
-          <td style="padding:6px 10px;border-bottom:1px solid #E5E7EB;">{j.get('stage','—')}</td>
-          <td style="padding:6px 10px;border-bottom:1px solid #E5E7EB;">{j.get('table_name','—')}</td>
+          <td style="padding:6px 10px;border-bottom:1px solid #E5E7EB;">{_h(str(j.get('job_name','—')))}</td>
+          <td style="padding:6px 10px;border-bottom:1px solid #E5E7EB;">{_h(str(j.get('stage','—')))}</td>
+          <td style="padding:6px 10px;border-bottom:1px solid #E5E7EB;">{_h(str(j.get('table_name','—')))}</td>
           <td style="padding:6px 10px;border-bottom:1px solid #E5E7EB;text-align:center;">
-            <span style="padding:2px 8px;border-radius:99px;font-size:11px;font-weight:600;color:#fff;background:{status_color};">{j.get('status','—')}</span>
+            <span style="padding:2px 8px;border-radius:99px;font-size:11px;font-weight:600;color:#fff;background:{status_color};">{_h(str(j.get('status','—')))}</span>
           </td>
-          <td style="padding:6px 10px;border-bottom:1px solid #E5E7EB;text-align:center;">{j.get('run_count',0)}</td>
+          <td style="padding:6px 10px;border-bottom:1px solid #E5E7EB;text-align:center;">{_h(str(j.get('run_count',0)))}</td>
         </tr>"""
 
     html = f"""
@@ -111,6 +153,7 @@ def reports_send_email():
             if smtp_user and smtp_pass:
                 srv.login(smtp_user, smtp_pass)
             srv.sendmail(smtp_from, [to_addr], msg.as_string())
+        log_action("report_emailed", "report", to_addr, {"subject": subject, "jobs": len(jobs)})
         return jsonify({"success": True, "message": f"Report emailed to {to_addr}"})
     except Exception as e:
         return jsonify({"success": False, "error": f"SMTP error: {str(e)}"}), 500

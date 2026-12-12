@@ -393,3 +393,52 @@ def csrf_error(method: str, path: str, headers, host: str) -> str:
     elif origin == "null":
         return "Cross-origin request"
     return ""
+
+
+# ── Model serving endpoints ───────────────────────────────────────────────────
+# Only the endpoints declared as resources in app.yml (the app's service
+# principal gets CAN_QUERY on exactly those). A request can't point the app's
+# credentials at any other serving endpoint in the workspace.
+DEFAULT_MODEL_ENDPOINTS = {
+    "databricks-claude-opus-4-6", "databricks-claude-opus-4-7", "databricks-claude-opus-4-8",
+    "databricks-claude-opus-5", "databricks-claude-sonnet-5", "databricks-claude-haiku-4-5",
+    "databricks-gte-large-en",
+}
+
+
+def allowed_model_endpoints() -> set[str]:
+    extra = {e.strip() for e in os.environ.get("ALLOWED_MODEL_ENDPOINTS", "").split(",") if e.strip()}
+    return DEFAULT_MODEL_ENDPOINTS | extra
+
+
+def check_model_endpoint(name: str | None) -> str:
+    """Return the endpoint name, or raise ValueError if it isn't allowed."""
+    n = (name or "").strip()
+    if n not in allowed_model_endpoints():
+        raise ValueError(f"Model endpoint '{n[:80]}' is not enabled for this app. "
+                         "Add it to app.yml resources and ALLOWED_MODEL_ENDPOINTS.")
+    return n
+
+
+# ── SQL on behalf of the signed-in user (opt-in) ─────────────────────────────
+
+def sql_user_token() -> str:
+    """The signed-in user's own token for running their SQL, when enabled.
+
+    Opt-in with SQL_RUN_AS_USER=true. It needs Databricks Apps user
+    authorization with the ``sql`` scope (``user_api_scopes: [sql]`` on the
+    app), so the proxy forwards a token that can run statements. Unity Catalog
+    then applies the user's own permissions instead of the app's.
+    """
+    if os.environ.get("SQL_RUN_AS_USER", "").strip().lower() != "true":
+        return ""
+    try:
+        from flask import request
+        return (request.headers.get("x-forwarded-access-token") or "").strip()
+    except RuntimeError:
+        return ""
+
+
+def app_workspace_host() -> str:
+    from config_cache import normalize_host
+    return normalize_host(os.environ.get("DATABRICKS_HOST", ""))

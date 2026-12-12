@@ -50,6 +50,12 @@ def load_runtime():
 
 class FMRuntimeTests(unittest.TestCase):
     def setUp(self):
+        # The handler only calls serving endpoints on the app's allowlist
+        # (security.allowed_model_endpoints); allow this file's test names.
+        from unittest.mock import patch as _patch
+        _env = _patch.dict(os.environ, {"ALLOWED_MODEL_ENDPOINTS": "test-endpoint,model,other-endpoint,endpoint name/segment"})
+        _env.start()
+        self.addCleanup(_env.stop)
         self.runtime, self.tree = load_runtime()
         self.cfg = {
             "databricks_host": "https://workspace.invalid",
