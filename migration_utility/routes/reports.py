@@ -1,5 +1,5 @@
 """Reports blueprint — email reports, audit events, DQ summary, job reports."""
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, session
 import os, json
 from datetime import datetime
 
@@ -13,6 +13,8 @@ reports_bp = Blueprint("reports", __name__, url_prefix="/api/v1")
 
 _BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AUDIT_LOG_PATH = os.path.join(_BASE_DIR, "audit_events.json")
+_AUDIT_CATEGORIES = {"migration", "config", "access", "deploy", "error", "security"}
+_AUDIT_SEVERITIES = {"info", "warning", "error", "critical"}
 DQ_RESULTS_PATH = os.path.join(_BASE_DIR, "dq_results.json")
 
 
@@ -130,14 +132,19 @@ def get_audit_events():
 @reports_bp.route("/audit/events", methods=["POST"])
 @login_required
 def add_audit_event():
-    data = request.get_json(force=True)
+    data = request.get_json(force=True) or {}
+    # Who and when come from the server, never from the request body, and
+    # category/severity are limited to known values so an entry can't be
+    # forged as another user or smuggle markup into the audit view.
+    category = str(data.get("category") or "access").lower()
+    severity = str(data.get("severity") or "info").lower()
     event = {
-        "timestamp": data.get("timestamp", datetime.now().isoformat()),
-        "event": data.get("event", ""),
-        "category": data.get("category", "access"),
-        "severity": data.get("severity", "info"),
-        "user": data.get("user", "system"),
-        "details": data.get("details", ""),
+        "timestamp": datetime.now().isoformat(),
+        "event": str(data.get("event") or "")[:200],
+        "category": category if category in _AUDIT_CATEGORIES else "access",
+        "severity": severity if severity in _AUDIT_SEVERITIES else "info",
+        "user": session.get("user") or "unknown",
+        "details": str(data.get("details") or "")[:2000],
     }
     _append_audit_event(event)
     return jsonify({"success": True, "event": event})

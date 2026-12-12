@@ -1,0 +1,311 @@
+"""Shared security guards used by the API routes.
+
+Three things live here so every route applies them the same way:
+
+* Role policy: which app role a request needs (Viewer < Developer < Admin).
+  routes/auth.py's login_required calls ``required_role()`` on every request,
+  so a route cannot forget to check the role.
+* Stored-secret policy: the PAT / source passwords in the secret scope are
+  only ever sent to the host they were saved for. A request that names a
+  different host must bring its own credentials.
+* Read-only SQL check for SQL typed by users or written by the AI assistant.
+"""
+from __future__ import annotations
+
+import ipaddress
+import os
+import re
+import socket
+from urllib.parse import urlparse
+
+# ── Roles ─────────────────────────────────────────────────────────────────────
+
+ROLE_RANK = {"Viewer": 0, "Developer": 1, "Admin": 2}
+
+_MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+# Admin-only regardless of method: workspace configuration, secrets,
+# infrastructure provisioning, user management, metadata wipes.
+_ADMIN_PATHS = (
+    "/api/v1/admin/",
+    "/api/v1/settings/secrets",
+    "/api/v1/settings/clean-metadata",
+    "/api/v1/deploy-infra-stream",
+)
+_ADMIN_WRITE_PATHS: tuple[str, ...] = ()
+
+# Settings keys a Developer may change through POST /deploy-config (Pipeline
+# Studio saves the source and the medallion layer mapping there). Everything
+# else -- workspace host, tokens, Azure / DevOps / infrastructure settings --
+# is Admin-only, because the stored secrets follow the saved hosts.
+DEVELOPER_CONFIG_KEYS = {"source", "selected_setting", "existing_setting",
+                         "metadata_catalog", "metadata_schema"}
+
+
+def protected_config_changes(incoming: dict, existing: dict) -> list[str]:
+    """Top-level settings keys a non-Admin request is trying to change."""
+    from secrets_helper import is_masked
+    changed = []
+    for key, value in (incoming or {}).items():
+        if key in DEVELOPER_CONFIG_KEYS:
+            continue
+        if isinstance(value, str) and is_masked(value):
+            continue
+        old = (existing or {}).get(key)
+        if key == "databricks_host":
+            if host_key(value) == host_key(old):
+                continue
+        elif value == old or (value in ("", None) and old in ("", None)):
+            continue
+        changed.append(key)
+    return sorted(changed)
+
+
+def source_server_change_needs_password(incoming_src: dict | None, existing_src: dict | None) -> bool:
+    """True when a save points the saved source at a different server without
+    typing its password (the stored password would otherwise follow it)."""
+    from secrets_helper import is_masked
+    if not isinstance(incoming_src, dict):
+        return False
+    existing_src = existing_src if isinstance(existing_src, dict) else {}
+    new_srv = {_norm_server(incoming_src.get(k)) for k in _SERVER_KEYS} - {""}
+    old_srv = {_norm_server(existing_src.get(k)) for k in _SERVER_KEYS} - {""}
+    if not new_srv or new_srv <= old_srv:
+        return False
+    pw = incoming_src.get("password") or ""
+    return not pw or is_masked(pw)
+
+# POST endpoints that only read or test something and change nothing, so a
+# Viewer may call them. Everything else that mutates needs Developer.
+_VIEWER_POST_ALLOW = (
+    "/api/v1/auth/",
+    "/api/v1/audit/events",          # user/severity are set server-side
+    "/api/v1/genie/start",
+    "/api/v1/genie/message",
+    "/api/v1/genie/fm/chat",
+    "/api/v1/finops/estimate",
+    "/api/v1/finops/ask",
+    "/api/v1/dq/summary",
+    "/api/v1/recon/data",
+    "/api/v1/schema/compare/results",
+    "/api/v1/datamodel/pr-status",
+    "/api/v1/notebooks/validate/execute/status",
+    "/api/v1/unity-catalog/tables",
+    "/api/v1/workflow/list-tables",
+    "/api/v1/migrate/list-tables",
+    "/api/v1/migrate/describe-table",
+    "/api/v1/migrate/warehouses",
+)
+
+
+def role_at_least(role: str | None, needed: str) -> bool:
+    return ROLE_RANK.get(role or "", -1) >= ROLE_RANK[needed]
+
+
+def required_role(path: str, method: str) -> str:
+    """Minimum app role needed for ``method path``."""
+    method = (method or "GET").upper()
+    if any(path.startswith(p) for p in _ADMIN_PATHS):
+        return "Admin"
+    if method in _MUTATING_METHODS:
+        if any(path.startswith(p) for p in _ADMIN_WRITE_PATHS):
+            return "Admin"
+        if any(path.startswith(p) for p in _VIEWER_POST_ALLOW):
+            return "Viewer"
+        return "Developer"
+    return "Viewer"
+
+
+# ── Stored secrets only go to the saved host ─────────────────────────────────
+
+def host_key(host: str | None) -> str:
+    """Lower-case hostname (no scheme, path or default port) for comparison."""
+    host = (host or "").strip()
+    if not host:
+        return ""
+    if "://" not in host:
+        host = "https://" + host
+    try:
+        parsed = urlparse(host)
+    except ValueError:
+        return ""
+    name = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.port and parsed.port != 443:
+        return f"{name}:{parsed.port}"
+    return name
+
+
+def trusted_databricks_hosts() -> set[str]:
+    """The workspace this app runs in plus the host saved in Settings."""
+    hosts = {host_key(os.environ.get("DATABRICKS_HOST", ""))}
+    try:
+        from config_cache import get_config
+        hosts.add(host_key((get_config() or {}).get("databricks_host", "")))
+    except Exception:
+        pass
+    hosts.discard("")
+    return hosts
+
+
+def may_use_stored_secret(host: str | None) -> bool:
+    return bool(host_key(host)) and host_key(host) in trusted_databricks_hosts()
+
+
+def is_safe_outbound_url(url: str | None) -> tuple[bool, str]:
+    """https only, and the host must not resolve to a private/internal address."""
+    url = (url or "").strip()
+    if not url:
+        return False, "URL is required"
+    try:
+        parsed = urlparse(url if "://" in url else "https://" + url)
+    except ValueError:
+        return False, "Invalid URL"
+    if parsed.scheme != "https":
+        return False, "Only https:// URLs are allowed"
+    name = parsed.hostname
+    if not name:
+        return False, "Invalid URL"
+    try:
+        infos = socket.getaddrinfo(name, parsed.port or 443, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return False, f"Cannot resolve host {name}"
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return False, "Invalid address"
+        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+                or ip.is_multicast or ip.is_unspecified):
+            return False, f"Host {name} resolves to an internal address"
+    return True, ""
+
+
+STORED_SECRET_HOST_ERROR = (
+    "Saved credentials can only be used with the saved Databricks workspace. "
+    "Enter a token to test a different workspace."
+)
+
+
+def resolve_databricks_credentials(host: str | None, token: str | None,
+                                   default_host: str = "") -> tuple[str, str, str]:
+    """Return ``(host, token, error)`` for a Databricks call made on a request.
+
+    * No host in the request -> the saved/default host.
+    * Token typed in the request -> used as-is, but the host must be a public
+      https address (no SSRF into internal networks).
+    * Token empty or masked -> the stored PAT, only if the host is the saved one.
+    """
+    from config_cache import normalize_host, get_databricks_token
+    from secrets_helper import is_masked
+
+    host = normalize_host(host or default_host or "")
+    token = (token or "").strip()
+    if not host:
+        return "", "", "Databricks host is required"
+    if token and not is_masked(token):
+        if not may_use_stored_secret(host):
+            ok, why = is_safe_outbound_url(host)
+            if not ok:
+                return "", "", why
+        return host, token, ""
+    if not may_use_stored_secret(host):
+        return "", "", STORED_SECRET_HOST_ERROR
+    return host, get_databricks_token() or "", ""
+
+
+# ── Read-only SQL ─────────────────────────────────────────────────────────────
+
+_READ_START = {"SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES", "LIST"}
+# Statements must start with a read keyword, so only words that could smuggle
+# a write into a read-looking statement (e.g. ``WITH x AS (...) INSERT ...``)
+# need scanning for. Function names such as replace() stay allowed.
+_WRITE_WORDS = {
+    "INSERT", "UPDATE", "DELETE", "MERGE", "DROP", "CREATE", "ALTER", "TRUNCATE",
+    "GRANT", "REVOKE", "COPY", "OPTIMIZE", "VACUUM", "RESTORE", "REFRESH", "CALL",
+    "CACHE", "UNCACHE", "MSCK", "UNDROP",
+}
+# String literals, quoted identifiers and comments, in that order.
+_SQL_TOKEN_RE = re.compile(
+    r"'(?:[^'\\]|\\.|'')*'"
+    r'|"(?:[^"\\]|\\.|"")*"'
+    r"|`(?:[^`]|``)*`"
+    r"|--[^\n]*"
+    r"|/\*.*?\*/",
+    re.S,
+)
+
+
+def is_read_only_sql(sql: str | None) -> tuple[bool, str]:
+    """Allow a single read-only statement; reject anything that can write.
+
+    Comments, string literals and quoted identifiers are removed before the
+    check, so neither a leading comment nor a CTE can hide a write.
+    """
+    text = _SQL_TOKEN_RE.sub(" ", sql or "")
+    if "/*" in text or "'" in text or '"' in text or "`" in text:
+        return False, "Unterminated comment or quote in SQL"
+    text = text.strip().rstrip(";").strip()
+    if not text:
+        return False, "SQL is empty"
+    if ";" in text:
+        return False, "Only one SQL statement can be run at a time"
+    words = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text)
+    if not words or words[0].upper() not in _READ_START:
+        return False, "Only read-only queries (SELECT, WITH, SHOW, DESCRIBE, EXPLAIN) can be run here"
+    blocked = sorted({w.upper() for w in words} & _WRITE_WORDS)
+    if blocked:
+        return False, f"Read-only queries only: {', '.join(blocked)} is not allowed"
+    return True, ""
+
+
+# ── Per-request stored-credential helpers ────────────────────────────────────
+
+def stored_databricks_token_for(host: str | None) -> str:
+    """The stored PAT, but only for the saved workspace.
+
+    An empty host means the caller falls back to the saved host itself, so
+    the stored token is fine there. Any other host gets "" (the request must
+    then bring its own token)."""
+    from config_cache import get_databricks_token
+    if not (host or "").strip() or may_use_stored_secret(host):
+        return get_databricks_token() or ""
+    return ""
+
+
+_SERVER_KEYS = ("server", "host", "account", "account_url", "base_url", "instance_url", "endpoint")
+
+
+def _norm_server(value: str | None) -> str:
+    v = (value or "").strip().lower()
+    if v.startswith("tcp:"):
+        v = v[4:]
+    if "://" in v:
+        v = v.split("://", 1)[1]
+    v = v.split("/", 1)[0].split(",", 1)[0]
+    if v.endswith(":1433") or v.endswith(":443"):
+        v = v.rsplit(":", 1)[0]
+    return v
+
+
+def saved_source_servers() -> set[str]:
+    try:
+        from config_cache import get_config
+        src = (get_config() or {}).get("source") or {}
+    except Exception:
+        return set()
+    if not isinstance(src, dict):
+        return set()
+    return {s for s in (_norm_server(src.get(k)) for k in _SERVER_KEYS) if s}
+
+
+def may_use_stored_source_password(server: str | None) -> bool:
+    return not (server or "").strip() or _norm_server(server) in saved_source_servers()
+
+
+def stored_source_password_for(server: str | None, source_type: str = "") -> str:
+    """The stored source password, but only for the source server saved in
+    Settings (or when no server is given and the saved one is used)."""
+    if not may_use_stored_source_password(server):
+        return ""
+    from config_cache import get_source_password
+    return get_source_password(source_type=source_type)

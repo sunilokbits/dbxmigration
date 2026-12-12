@@ -9,6 +9,7 @@ from audit import log_action
 import workflow_manager as wfm
 from data_migrator import DataMigrator, _build_conn_str
 from keyvault_helper import is_masked
+from security import stored_databricks_token_for, stored_source_password_for
 
 logger = get_logger(__name__)
 workflow_bp = Blueprint("workflow", __name__, url_prefix="/api/v1")
@@ -42,7 +43,7 @@ def wf_list_tables():
         username = d.get("username", "").strip()
         password = d.get("password", "")
         if not password or is_masked(password):
-            password = get_source_password(source_type=raw_type)
+            password = stored_source_password_for(server, source_type=raw_type)
 
         if source_type == "unknown":
             return jsonify({"success": False, "error": f"Unknown source type '{raw_type}'"}), 400
@@ -224,7 +225,7 @@ def wf_metadata_init():
     d = request.get_json() or {}
     token = d.get("token", "").strip()
     if not token or is_masked(token):
-        token = get_databricks_token()
+        token = stored_databricks_token_for(d.get("host", ""))
     return jsonify(wfm.init_metadata_flow(
         host=d.get("host", "").strip(), token=token,
         catalog=d.get("catalog", "main").strip(), schema=d.get("schema", "default").strip(),
@@ -303,7 +304,7 @@ def wf_deploy_notebooks():
     d = request.get_json() or {}
     token = d.get("token", "").strip()
     if not token or is_masked(token):
-        token = get_databricks_token()
+        token = stored_databricks_token_for(d.get("host", ""))
     return jsonify(wfm.deploy_metadata_notebooks(
         host=d.get("host", "").strip(), token=token,
         catalog=d.get("catalog", "main").strip(), schema=d.get("schema", "default").strip(),
@@ -402,7 +403,7 @@ def wf_run_on_databricks(group_id):
     d = request.get_json() or {}
     token = d.get("token", "").strip()
     if not token or is_masked(token):
-        token = get_databricks_token()
+        token = stored_databricks_token_for(d.get("host", ""))
     password = d.get("password", "")
     if not password or is_masked(password):
         password = ""  # resolved per pipeline group's own source secret
@@ -434,7 +435,7 @@ def wf_list_clusters():
     host = request.args.get("host", "").strip()
     token = request.args.get("token", "").strip()
     if not token or is_masked(token):
-        token = get_databricks_token()
+        token = stored_databricks_token_for(host)
     if not host or not token:
         return jsonify({"success": False, "error": "host and token required"})
     try:
@@ -445,7 +446,7 @@ def wf_list_clusters():
         if not result.get("success") and "403" in str(result.get("message", "")):
             from keyvault_helper import clear_cache
             clear_cache()
-            token = get_databricks_token()
+            token = stored_databricks_token_for(host)
             if token:
                 connector = DatabricksConnector(host, token)
                 result = connector.list_clusters()
@@ -593,7 +594,7 @@ def wf_get_dbr_output(run_id):
     host = (body.get("host") or "").strip()
     token = (body.get("token") or "").strip()
     if not token or is_masked(token):
-        token = get_databricks_token()
+        token = stored_databricks_token_for(host)
     if not host or not token:
         return jsonify({"success": False, "message": "Databricks host and token required"}), 400
     run_info = wfm.get_run_status(run_id)

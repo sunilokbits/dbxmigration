@@ -8,6 +8,7 @@ from databricks_connector import DatabricksConnector
 from medallion_notebooks import generate_all_medallion_notebooks
 from config_cache import get_databricks_token
 from keyvault_helper import is_masked
+from security import stored_databricks_token_for
 
 logger = get_logger(__name__)
 medallion_bp = Blueprint("medallion", __name__, url_prefix="/api/v1")
@@ -59,7 +60,7 @@ def medallion_deploy():
         host = d.get("host", "").strip()
         token = d.get("token", "").strip()
         if not token or is_masked(token):
-            token = get_databricks_token()
+            token = stored_databricks_token_for(host)
         workspace_path = d.get("workspace_path", "/Shared/Medallion").strip()
         notebooks = d.get("notebooks", [])
         if not all([host, token, notebooks]):
@@ -93,7 +94,7 @@ def medallion_run_pipeline():
         host = d.get("host", "").strip()
         token = d.get("token", "").strip()
         if not token or is_masked(token):
-            token = get_databricks_token()
+            token = stored_databricks_token_for(host)
         workspace_path = d.get("workspace_path", "/Shared/Medallion").strip()
         load_type = d.get("load_type", "full").strip()
         password = d.get("password", "")

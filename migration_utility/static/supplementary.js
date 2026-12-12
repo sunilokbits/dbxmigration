@@ -674,6 +674,8 @@ function _renderBotError(id,msg){
 }
 
 var _fmSqlCounter=0;
+// Quote-safe HTML escape for model output and query results (& < > " ').
+function _fmEscHtml(s){return (s==null?'':String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 function _renderBotText(id,text,tokenHtml){
   var el=$g(id);if(!el)return;
   var c=el.querySelector('.genie-msg-content');if(!c)return;
@@ -688,38 +690,45 @@ function _renderBotText(id,text,tokenHtml){
   }else if(typeof text!=='string'){
     text=String(text);
   }
-  var html=text
+  // Model output is untrusted: SQL blocks are built first and parked behind
+  // placeholders, then ALL remaining text is HTML-escaped, and only then are
+  // the markdown transforms (code, bold, line breaks) applied.
+  var _fmBlocks=[];
+  function _fmPark(h){_fmBlocks.push(h);return '\u0000FMB'+(_fmBlocks.length-1)+'\u0000';}
+  var html=String(text).replace(/\u0000/g,'')
     .replace(/```(sql)?\n?([\s\S]*?)```/g,function(m,lang,code){
       _fmSqlCounter++;
       var bid='fm-sql-'+_fmSqlCounter;
-      var escaped=code.trim().replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+      var escaped=_fmEscHtml(code.trim());
       var rawB64=btoa(unescape(encodeURIComponent(code.trim())));
-      return '<div class="fm-sql-block" style="margin:8px 0;border:1.5px solid #BFDBFE;border-radius:8px;overflow:hidden;background:#F8FAFC;">'+
+      return _fmPark('<div class="fm-sql-block" style="margin:8px 0;border:1.5px solid #BFDBFE;border-radius:8px;overflow:hidden;background:#F8FAFC;">'+
         '<div style="display:flex;align-items:center;justify-content:space-between;background:#EFF6FF;padding:6px 10px;border-bottom:1px solid #DBEAFE;">'+
         '<span style="color:#1E40AF;font-size:10px;font-weight:700;">SQL</span>'+
         '<div><button onclick="genieFmCopySql(\''+bid+'\')" style="background:#fff;border:1px solid #CBD5E1;color:#475569;border-radius:5px;padding:3px 10px;font-size:10px;cursor:pointer;margin-right:5px;font-weight:500;">Copy</button>'+
         '<button onclick="genieFmRunSql(\''+bid+'\')" style="background:linear-gradient(135deg,#AF1C86,#D30E8B);border:none;color:#fff;border-radius:5px;padding:4px 12px;font-size:10px;cursor:pointer;font-weight:700;">\u25B6 Run</button></div></div>'+
         '<pre id="'+bid+'_code" style="background:#FFFFFF;color:#1E3A5F;padding:12px;font-size:11.5px;overflow-x:auto;margin:0;white-space:pre-wrap;line-height:1.6;">'+escaped+'</pre>'+
         '<textarea id="'+bid+'_raw" style="display:none;">'+rawB64+'</textarea>'+
-        '<div id="'+bid+'_result" style="display:none;"></div></div>';
+        '<div id="'+bid+'_result" style="display:none;"></div></div>');
     })
     .replace(/^((?:SHOW|SELECT|DESCRIBE|USE|CREATE|DROP|ALTER|INSERT|UPDATE|DELETE|EXPLAIN|WITH)\b[^\n]*?;)$/gm,function(m,sql){
       _fmSqlCounter++;
       var bid='fm-sql-'+_fmSqlCounter;
-      var escaped=sql.trim().replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+      var escaped=_fmEscHtml(sql.trim());
       var rawB64=btoa(unescape(encodeURIComponent(sql.trim())));
-      return '<div class="fm-sql-block" style="margin:8px 0;border:1.5px solid #BFDBFE;border-radius:8px;overflow:hidden;background:#F8FAFC;">'+
+      return _fmPark('<div class="fm-sql-block" style="margin:8px 0;border:1.5px solid #BFDBFE;border-radius:8px;overflow:hidden;background:#F8FAFC;">'+
         '<div style="display:flex;align-items:center;justify-content:space-between;background:#EFF6FF;padding:6px 10px;border-bottom:1px solid #DBEAFE;">'+
         '<span style="color:#1E40AF;font-size:10px;font-weight:700;">SQL</span>'+
         '<div><button onclick="genieFmCopySql(\''+bid+'\')" style="background:#fff;border:1px solid #CBD5E1;color:#475569;border-radius:5px;padding:3px 10px;font-size:10px;cursor:pointer;margin-right:5px;font-weight:500;">Copy</button>'+
         '<button onclick="genieFmRunSql(\''+bid+'\')" style="background:linear-gradient(135deg,#AF1C86,#D30E8B);border:none;color:#fff;border-radius:5px;padding:4px 12px;font-size:10px;cursor:pointer;font-weight:700;">\u25B6 Run</button></div></div>'+
         '<pre id="'+bid+'_code" style="background:#FFFFFF;color:#1E3A5F;padding:12px;font-size:11.5px;overflow-x:auto;margin:0;white-space:pre-wrap;line-height:1.6;">'+escaped+'</pre>'+
         '<textarea id="'+bid+'_raw" style="display:none;">'+rawB64+'</textarea>'+
-        '<div id="'+bid+'_result" style="display:none;"></div></div>';
-    })
+        '<div id="'+bid+'_result" style="display:none;"></div></div>');
+    });
+  html=_fmEscHtml(html)
     .replace(/`([^`]+)`/g,'<code style="background:#F1F5F9;padding:1px 4px;border-radius:3px;font-size:11px;">$1</code>')
     .replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>')
-    .replace(/\n/g,'<br>');
+    .replace(/\n/g,'<br>')
+    .replace(/\u0000FMB(\d+)\u0000/g,function(m,i){return _fmBlocks[+i]||'';});
   var ts=new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
   c.innerHTML='<div class="genie-msg-text" style="font-size:12.5px;line-height:1.6;">'+html+'</div>'+(tokenHtml||'')+'<div class="genie-msg-time" style="font-size:9px;color:#94A3B8;margin-top:4px;">'+ts+' \u26a1 FM Endpoint</div>';
   _scrollBottom();
@@ -743,23 +752,23 @@ window.genieFmRunSql=function(bid){
   fetch('/api/v1/genie/fm/execute-sql',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sql:sql})})
     .then(function(r){return r.json();})
     .then(function(data){
-      if(data.error){resDiv.innerHTML='<div style="padding:10px;color:#F87171;font-size:11px;">\u274C '+data.error+'</div>';return;}
+      if(data.error){resDiv.innerHTML='<div style="padding:10px;color:#F87171;font-size:11px;">\u274C '+_fmEscHtml(data.error)+'</div>';return;}
       var cols=data.columns||[];
       var rows=data.rows||[];
       if(!cols.length){resDiv.innerHTML='<div style="padding:10px;color:#34D399;font-size:11px;">\u2705 Query executed successfully (no results to display)</div>';return;}
       var h='<div style="max-height:300px;overflow:auto;border-top:1px solid #E2E8F0;"><table style="width:100%;border-collapse:collapse;font-size:11px;"><thead><tr>';
-      cols.forEach(function(c){h+='<th style="background:#F1F5F9;color:#374151;padding:6px 10px;text-align:left;border-bottom:1px solid #E2E8F0;position:sticky;top:0;font-weight:600;font-size:10.5px;">'+c+'</th>';});
+      cols.forEach(function(c){h+='<th style="background:#F1F5F9;color:#374151;padding:6px 10px;text-align:left;border-bottom:1px solid #E2E8F0;position:sticky;top:0;font-weight:600;font-size:10.5px;">'+_fmEscHtml(c)+'</th>';});
       h+='</tr></thead><tbody>';
       rows.slice(0,100).forEach(function(row,i){
         h+='<tr style="background:'+(i%2===0?'#FFFFFF':'#F8FAFC')+';">';
-        row.forEach(function(val){h+='<td style="padding:5px 10px;color:#374151;border-bottom:1px solid #F1F5F9;white-space:nowrap;">'+(val===null?'<i style="color:#9CA3AF;">NULL</i>':val)+'</td>';});
+        row.forEach(function(val){h+='<td style="padding:5px 10px;color:#374151;border-bottom:1px solid #F1F5F9;white-space:nowrap;">'+(val===null?'<i style="color:#9CA3AF;">NULL</i>':_fmEscHtml(val))+'</td>';});
         h+='</tr>';});
       h+='</tbody></table></div>';
-      if(data.truncated)h+='<div style="padding:5px 10px;font-size:10px;color:#D97706;background:#FFFBEB;border-top:1px solid #FDE68A;">Showing '+Math.min(rows.length,100)+' of '+data.total_rows+' rows</div>';
+      if(data.truncated)h+='<div style="padding:5px 10px;font-size:10px;color:#D97706;background:#FFFBEB;border-top:1px solid #FDE68A;">Showing '+Math.min(rows.length,100)+' of '+_fmEscHtml(data.total_rows)+' rows</div>';
       else h+='<div style="padding:5px 10px;font-size:10px;color:#059669;background:#F0FDF4;border-top:1px solid #BBF7D0;">'+rows.length+' row'+(rows.length!==1?'s':'')+' returned</div>';
       resDiv.innerHTML=h;
     })
-    .catch(function(e){resDiv.innerHTML='<div style="padding:10px;color:#F87171;font-size:11px;">\u274C Network error: '+e.message+'</div>';});
+    .catch(function(e){resDiv.innerHTML='<div style="padding:10px;color:#F87171;font-size:11px;">\u274C Network error: '+_fmEscHtml(e.message)+'</div>';});
 };
 
 function _renderSqlBlock(id,sql){
@@ -860,8 +869,8 @@ function _setDone(turn){
 }
 function _appendToChat(html){var list=$g('genieMsgList');if(!list)return;var d=document.createElement('div');d.innerHTML=html;while(d.firstChild)list.appendChild(d.firstChild);_scrollBottom();}
 function _scrollBottom(){var l=$g('genieMsgList');if(l)requestAnimationFrame(function(){l.scrollTop=l.scrollHeight;});}
-function _esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/\n/g,'<br>');}
-function _escA(s){return String(s).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function _esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;').replace(/\n/g,'<br>');}
+function _escA(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/'/g,'&#39;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
 function _fmtText(t){return _esc(t).replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>').replace(/`(.+?)`/g,'<code style="font-family:monospace;background:rgba(0,0,0,.06);padding:1px 5px;border-radius:4px;">$1</code>');}
 function _hlSql(s){return _esc(s).replace(/\b(SELECT|FROM|WHERE|JOIN|LEFT|RIGHT|INNER|OUTER|FULL|CROSS|ON|GROUP BY|ORDER BY|HAVING|LIMIT|OFFSET|UNION|ALL|DISTINCT|AS|INSERT|INTO|UPDATE|SET|DELETE|CREATE|TABLE|VIEW|WITH|CASE|WHEN|THEN|ELSE|END|AND|OR|NOT|IN|IS|NULL|LIKE|BETWEEN|EXISTS|COUNT|SUM|AVG|MIN|MAX|COALESCE|CAST|CONVERT|OVER|PARTITION BY|ROW_NUMBER|RANK|DENSE_RANK|LAG|LEAD)\b/gi,'<span class="genie-sql-kw">$1</span>');}
 

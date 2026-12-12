@@ -62,8 +62,9 @@ env:
   - name: CLOUD_PROVIDER
     value: "azure"
 
-  - name: FLASK_SECRET_KEY
-    value: "dbx-migration-studio-secret-key-2026"
+  # FLASK_SECRET_KEY is deliberately not set here (it used to be committed
+  # in plain text). The app reads the flask-secret-key secret from the
+  # migration-studio scope instead; CI seeds it with a random value.
 
   # DATABRICKS_HOST is auto-injected by Databricks Apps at runtime.
   # DATABRICKS_SQL_WAREHOUSE_ID is injected by the CI/CD pipeline

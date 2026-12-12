@@ -20,6 +20,7 @@ from log_config import get_logger
 from audit import log_action
 from config_cache import get_config, get_databricks_token, normalize_host
 from keyvault_helper import is_masked
+from security import stored_databricks_token_for
 import notebook_validator as nv
 
 logger = get_logger(__name__)
@@ -45,7 +46,7 @@ def _connector(data: dict):
     host = normalize_host(data.get("host") or cfg.get("databricks_host", ""))
     token = (data.get("token") or "").strip()
     if not token or is_masked(token):
-        token = get_databricks_token()
+        token = stored_databricks_token_for(host)
     if not host:
         raise RuntimeError("Databricks host is not configured (Settings → deployconfig.json).")
     return DatabricksConnector(host, token)

@@ -13,7 +13,7 @@ const _VAL_OPTS = 'ms_validation_opts';
 const _VAL_ICON = {pass:'✓', warn:'⚠', fail:'✕', skip:'–', info:'ℹ'};
 const _VAL_RANK = {fail:3, warn:2, pass:1, info:0, skip:0};
 
-function _vesc(s){ const d=document.createElement('div'); d.textContent = s==null ? '' : String(s); return d.innerHTML; }
+function _vesc(s){ return (s==null ? '' : String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 
 // Signature of the current conversion — validation goes stale when it changes.
 function _valSig(){
