@@ -284,9 +284,9 @@ function showAnTab(type){
     const len=(o.code||'').length;
     const cx=len===0?null:len<500?'LOW':len<1500?'MED':'HIGH';
     const cxS=cx==='LOW'?'background:#DCFCE7;color:#15803D':cx==='MED'?'background:#FEF9C3;color:#92400E':cx==='HIGH'?'background:#FEE2E2;color:#B91C1C':'';
-    return `<div class="an-item" onclick="loadSrc('${o.key}')" title="Click to view SQL">`+
+    return `<div class="an-item" onclick="loadSrc('${_escJs(o.key)}')" title="Click to view SQL">`+
       `<span class="an-item-dot" style="background:${DOTMAP[type]}"></span>`+
-      `<span class="an-item-name">${o.name}</span>`+
+      `<span class="an-item-name">${_escHtml(o.name)}</span>`+
       (cx?`<span class="an-cx" style="${cxS}">${cx}</span>`:'')+
       `</div>`;
   }).join('');
@@ -834,12 +834,12 @@ async function testConn(silent){
     const d=await r.json();
     if(d.success){
       G('connStatus').innerHTML='<div class="alert a-ok"><span class="a-ico">✓</span> Connected to Databricks</div>';
-      let h=`<div class="alert a-info" style="margin-bottom:12px;"><span class="a-ico">🌐</span><span><strong>Host:</strong> ${host}</span></div>`;
-      (d.clusters||[]).forEach(c=>{const sc=c.state==='RUNNING'?'tag-run':c.state==='TERMINATED'?'tag-stop':'tag-pend';h+=`<div class="cl-card"><div class="cl-name">${c.cluster_name} <span class="tag ${sc}">${c.state}</span></div><div class="cl-meta"><span>ID: ${c.cluster_id}</span><span>DBR ${c.spark_version||'N/A'}</span></div></div>`;});
+      let h=`<div class="alert a-info" style="margin-bottom:12px;"><span class="a-ico">🌐</span><span><strong>Host:</strong> ${_escHtml(host)}</span></div>`;
+      (d.clusters||[]).forEach(c=>{const sc=c.state==='RUNNING'?'tag-run':c.state==='TERMINATED'?'tag-stop':'tag-pend';h+=`<div class="cl-card"><div class="cl-name">${_escHtml(c.cluster_name)} <span class="tag ${sc}">${_escHtml(c.state)}</span></div><div class="cl-meta"><span>ID: ${_escHtml(c.cluster_id)}</span><span>DBR ${_escHtml(c.spark_version||'N/A')}</span></div></div>`;});
       if(!(d.clusters||[]).length)h+='<div class="alert a-warn"><span class="a-ico">⚠</span> No clusters found.</div>';
       G('connInfo').innerHTML=h;if(!silent)toast('Connected to Databricks!','tok');G('wf2').className='wf-step done';
-    }else{G('connStatus').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${d.error}</div>`;G('connInfo').innerHTML=`<pre style="font-size:11px;color:var(--t3);padding:10px;">${JSON.stringify(d,null,2)}</pre>`;if(!silent)toast('Connection failed: '+d.error,'terr');}
-  }catch(e){G('connStatus').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${e.message}</div>`;if(!silent)toast('Error: '+e.message,'terr');}
+    }else{G('connStatus').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${_escHtml(d.error)}</div>`;G('connInfo').innerHTML=`<pre style="font-size:11px;color:var(--t3);padding:10px;">${_escHtml(JSON.stringify(d,null,2))}</pre>`;if(!silent)toast('Connection failed: '+d.error,'terr');}
+  }catch(e){G('connStatus').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${_escHtml(e.message)}</div>`;if(!silent)toast('Error: '+e.message,'terr');}
 }
 
 // Deploy Notebooks page already has host/token from deployconfig.json (this is
@@ -896,22 +896,22 @@ async function loadUCTables(){
     const d=await r.json();
     if(d.success){
       const tbls=d.tables||[];
-      G('ucTableList').innerHTML=tbls.length?tbls.map(t=>`<div class="tbl-item" id="utbl${t.table_name}" onclick="selUCTbl('${t.table_name}')"><span style="color:var(--t4);font-size:11px;">⊞</span> ${cat}.${sch}.<strong>${t.table_name}</strong>${t.table_type&&t.table_type!=='N/A'?`<span style="margin-left:auto;font-size:10px;color:var(--t3);">${t.table_type}</span>`:''}</div>`).join(''):'<div class="empty" style="padding:10px;"><div class="empty-s">No tables found.</div></div>';
-      G('ucWarehouse').innerHTML=(d.warehouses||[]).map(w=>`<option value="${w.id}">${w.name} (${w.state})</option>`).join('')||'<option value="">No warehouses</option>';
+      G('ucTableList').innerHTML=tbls.length?tbls.map(t=>`<div class="tbl-item" id="utbl${_escHtml(t.table_name)}" onclick="selUCTbl('${_escJs(t.table_name)}')"><span style="color:var(--t4);font-size:11px;">⊞</span> ${_escHtml(cat)}.${_escHtml(sch)}.<strong>${_escHtml(t.table_name)}</strong>${t.table_type&&t.table_type!=='N/A'?`<span style="margin-left:auto;font-size:10px;color:var(--t3);">${_escHtml(t.table_type)}</span>`:''}</div>`).join(''):'<div class="empty" style="padding:10px;"><div class="empty-s">No tables found.</div></div>';
+      G('ucWarehouse').innerHTML=(d.warehouses||[]).map(w=>`<option value="${_escHtml(w.id)}">${_escHtml(w.name)} (${_escHtml(w.state)})</option>`).join('')||'<option value="">No warehouses</option>';
       G('ucResults').innerHTML=`<div class="alert a-ok"><span class="a-ico">✓</span> Loaded ${tbls.length} tables, ${(d.warehouses||[]).length} warehouses.</div>`;
       toast('Loaded '+tbls.length+' tables!','tok');
-    }else{G('ucResults').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${d.error}</div>`;}
-  }catch(e){G('ucResults').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${e.message}</div>`;}
+    }else{G('ucResults').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${_escHtml(d.error)}</div>`;}
+  }catch(e){G('ucResults').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${_escHtml(e.message)}</div>`;}
 }
 
 function selUCTbl(t){UC_TABLE=t;G('ucTable').value=t;document.querySelectorAll('.tbl-item').forEach(el=>el.classList.remove('selected'));const el=G('utbl'+t);if(el)el.classList.add('selected');}
 
 function _renderUCResult(d){
-  if(!d.success) return `<div class="alert a-err"><span class="a-ico">✕</span>${d.error||d.message||'Unknown error'}</div>`;
+  if(!d.success) return `<div class="alert a-err"><span class="a-ico">✕</span>${_escHtml(d.error||d.message||'Unknown error')}</div>`;
   if(d.sql_type==='query'){
     if(!d.columns||d.columns.length===0) return '<div class="alert a-ok"><span class="a-ico">✓</span> Statement executed successfully (no rows returned).</div>';
-    const colDefs=d.columns.map(c=>`<th>${c}</th>`).join('');
-    const rowDefs=(d.rows||[]).map(r=>`<tr>${r.map(v=>`<td title="${String(v??'').replace(/"/g,'&quot;')}">${v??'<em style="color:var(--t3)">null</em>'}</td>`).join('')}</tr>`).join('');
+    const colDefs=d.columns.map(c=>`<th>${_escHtml(c)}</th>`).join('');
+    const rowDefs=(d.rows||[]).map(r=>`<tr>${r.map(v=>`<td title="${_escHtml(v??'')}">${v==null?'<em style="color:var(--t3)">null</em>':_escHtml(v)}</td>`).join('')}</tr>`).join('');
     const info=`<div style="font-size:11px;color:var(--t3);margin-top:6px;padding:0 2px;">${d.row_count} row${d.row_count!==1?'s':''} · ${d.columns.length} column${d.columns.length!==1?'s':''}</div>`;
     return `<div style="overflow-x:auto;"><table class="uc-tbl"><thead><tr>${colDefs}</tr></thead><tbody>${rowDefs}</tbody></table></div>${info}`;
   }
@@ -922,21 +922,21 @@ function _renderUCResult(d){
       const c=cfg[s.status]||{ico:'·',col:'var(--t2)',bg:'var(--surface-2)'};
       let extra='';
       if(s.columns&&s.sample_rows&&s.sample_rows.length>0){
-        const h=s.columns.map(c=>`<th>${c}</th>`).join('');
-        const b=s.sample_rows.map(r=>`<tr>${r.map(v=>`<td>${v??''}</td>`).join('')}</tr>`).join('');
+        const h=s.columns.map(c=>`<th>${_escHtml(c)}</th>`).join('');
+        const b=s.sample_rows.map(r=>`<tr>${r.map(v=>`<td>${_escHtml(v??'')}</td>`).join('')}</tr>`).join('');
         extra=`<div style="overflow-x:auto;margin-top:6px;"><table class="uc-tbl"><thead><tr>${h}</tr></thead><tbody>${b}</tbody></table></div>`;
       }
-      return `<div class="uc-step"><span class="uc-step-icon" style="color:${c.col};">${c.ico}</span><div style="flex:1;"><div class="uc-step-title">${s.step}</div><div class="uc-step-detail">${s.detail}</div>${extra}</div><span class="uc-step-badge" style="color:${c.col};background:${c.bg};">${s.status}</span></div>`;
+      return `<div class="uc-step"><span class="uc-step-icon" style="color:${c.col};">${c.ico}</span><div style="flex:1;"><div class="uc-step-title">${_escHtml(s.step)}</div><div class="uc-step-detail">${_escHtml(s.detail)}</div>${extra}</div><span class="uc-step-badge" style="color:${c.col};background:${c.bg};">${_escHtml(s.status)}</span></div>`;
     }).join('');
-    const meta=`<div style="font-size:10.5px;color:var(--t3);margin-top:8px;padding:0 2px;">Table: <code>${d.table}</code> · ${d.executed_at||''}</div>`;
+    const meta=`<div style="font-size:10.5px;color:var(--t3);margin-top:8px;padding:0 2px;">Table: <code>${_escHtml(d.table)}</code> · ${_escHtml(d.executed_at||'')}</div>`;
     return `<div>${stepsHtml}</div>${meta}`;
   }
   if(d.columns&&d.rows){
-    const h=d.columns.map(c=>`<th>${c}</th>`).join('');
-    const b=(d.rows||[]).map(r=>`<tr>${r.map(v=>`<td>${v??''}</td>`).join('')}</tr>`).join('');
-    return `<div style="overflow-x:auto;"><table class="uc-tbl"><thead><tr>${h}</tr></thead><tbody>${b}</tbody></table></div><div style="font-size:11px;color:var(--t3);margin-top:6px;">${d.preview_rows} preview rows · ${d.total_rows} total</div>`;
+    const h=d.columns.map(c=>`<th>${_escHtml(c)}</th>`).join('');
+    const b=(d.rows||[]).map(r=>`<tr>${r.map(v=>`<td>${_escHtml(v??'')}</td>`).join('')}</tr>`).join('');
+    return `<div style="overflow-x:auto;"><table class="uc-tbl"><thead><tr>${h}</tr></thead><tbody>${b}</tbody></table></div><div style="font-size:11px;color:var(--t3);margin-top:6px;">${_escHtml(d.preview_rows)} preview rows · ${_escHtml(d.total_rows)} total</div>`;
   }
-  return `<pre style="font-size:11px;color:var(--t2);white-space:pre-wrap;">${JSON.stringify(d,null,2)}</pre>`;
+  return `<pre style="font-size:11px;color:var(--t2);white-space:pre-wrap;">${_escHtml(JSON.stringify(d,null,2))}</pre>`;
 }
 
 async function _ucPost(endpoint,extra={}){
@@ -947,7 +947,7 @@ async function _ucPost(endpoint,extra={}){
     const d=await r.json();
     G('ucResults').innerHTML=_renderUCResult(d);
     if(d.success!==false)toast('Done!','tok');
-  }catch(e){G('ucResults').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${e.message}</div>`;}
+  }catch(e){G('ucResults').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${_escHtml(e.message)}</div>`;}
 }
 
 function previewTable(){const t=UC_TABLE||G('ucTable').value,wh=G('ucWarehouse').value;if(!t||!wh){toast('Select a table and warehouse.','tinfo');return;}_ucPost('/api/v1/unity-catalog/preview',{table_name:t});}
@@ -1494,7 +1494,7 @@ async function wfCreateMetadataFlow(){
     const d=await r.json();
     if(!d.success)throw new Error(d.error||'Failed');
     dot.style.background='#10b981';lbl.textContent='Initialized — '+c.catalog+'.'+c.schema;
-    msg.innerHTML='<span style="color:var(--green);">✓ '+d.message+'</span>';
+    msg.innerHTML='<span style="color:var(--green);">✓ '+_escHtml(d.message)+'</span>';
     toast(d.message,'tok');
     _wfMetaReady=true;
     G('btnWfMetaLoad').style.display='';
@@ -2526,8 +2526,8 @@ async function wfLoadLayerJobs(layer,stage){
         <div style="display:flex;align-items:center;gap:8px;">
           <span style="font-size:12px;">${ji[j.status]||'⏸'}</span>
           <div>
-            <div style="font-weight:600;color:var(--t1);">${j.job_name}</div>
-            <div style="font-size:10px;color:var(--t4);">${j.load_type.toUpperCase()} · ${j.run_count||0} runs</div>
+            <div style="font-weight:600;color:var(--t1);">${_escHtml(j.job_name)}</div>
+            <div style="font-size:10px;color:var(--t4);">${_escHtml(j.load_type.toUpperCase())} · ${_escHtml(j.run_count||0)} runs</div>
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:6px;">
@@ -2756,10 +2756,10 @@ function _wfRenderFilteredPipelines(){
       }).join('');
       return `<div style="padding:8px 12px;border:1px solid var(--border);border-radius:var(--r-sm);margin-bottom:4px;background:var(--surface);transition:box-shadow .15s;" onmouseover="this.style.boxShadow='0 2px 8px rgba(0,0,0,.06)'" onmouseout="this.style.boxShadow=''">
         <div style="display:flex;align-items:center;gap:6px;">
-          <input type="checkbox" class="wfGrpChk" data-gid="${g.group_id}" ${_chk} onchange="wfToggleGroupSelect('${g.group_id}',this.checked)" style="accent-color:var(--blue);width:14px;height:14px;cursor:pointer;flex-shrink:0;">
+          <input type="checkbox" class="wfGrpChk" data-gid="${_escHtml(g.group_id)}" ${_chk} onchange="wfToggleGroupSelect('${_escJs(g.group_id)}',this.checked)" style="accent-color:var(--blue);width:14px;height:14px;cursor:pointer;flex-shrink:0;">
           <div style="flex:1;min-width:0;">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              <span style="font-weight:700;font-size:12px;color:var(--t1);">${g.full_table}</span>
+              <span style="font-weight:700;font-size:12px;color:var(--t1);">${_escHtml(g.full_table)}</span>
               ${_pmBadge}
               <span style="display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:99px;font-size:9px;font-weight:600;background:${_statusBg[g.status]||'#f1f5f9'};color:${_statusFg[g.status]||'#64748b'};">${_statusIco[g.status]||'⏸'} ${g.status.toUpperCase().replace(/_/g,' ')}</span>
               ${_lastAct?'<span style="font-size:9px;color:var(--t4);">🕐 '+_lastAct+'</span>':''}
@@ -4895,7 +4895,7 @@ async function deployInfrastructure(){
   }
 
   function _escapeHtml(str){
-    return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    return String(str==null?'':str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
   }
   function _colorizeDeployLogs(text){
     return text.split('\n').map(line=>{
@@ -6183,8 +6183,11 @@ function dmOpenTableEditor(node, mode){
 
 // Helper for HTML entity escaping in editor
 function _escAttr(s){return String(s||'').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');}
-function _escHtml(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
-function _escJs(s){return String(s||'').replace(/\\/g,'\\\\').replace(/'/g,"\\'");}
+function _escHtml(s){return (s==null||s===false?'':String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+// For values inside a JS string literal in an inline handler (onclick="f('…')"):
+// no quote, &, < or line break survives, so neither the HTML attribute nor the
+// JS string can be broken out of.
+function _escJs(s){return String(s==null?'':s).replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'\\x22').replace(/&/g,'\\x26').replace(/</g,'\\x3c').replace(/>/g,'\\x3e').replace(/\r/g,'\\r').replace(/\n/g,'\\n').replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029');}
 
 function _dmTypeOptions(current){
   const types=['STRING','INT','BIGINT','SMALLINT','TINYINT','DOUBLE','FLOAT','DECIMAL(18,2)','DECIMAL(10,2)','BOOLEAN','DATE','TIMESTAMP','BINARY','ARRAY<STRING>','MAP<STRING,STRING>'];
@@ -7950,7 +7953,7 @@ window.adminFilterTable=function(){
   document.querySelectorAll('#adminRoleMixLeg .adm-leg').forEach(t=>t.classList.toggle('on', t.dataset.role===role));
   const cnt=G('adminUserCount'); if(cnt) cnt.textContent=(role||lc)?shown+' of '+rows.length:rows.length;
 };
-function _esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML;}
+function _esc(s){return (s==null?'':String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 
 window.adminCreateUser=async function(){
   // This app authenticates via Databricks Apps SSO -- there is no local

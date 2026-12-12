@@ -65,7 +65,32 @@ app.config["COMPRESS_MIMETYPES"] = [
 ]
 app.config["COMPRESS_MIN_SIZE"] = 512
 Compress(app)
-app.secret_key = os.environ.get("FLASK_SECRET_KEY", "migration-studio-secret-change-me")
+
+# Values that were committed to the repo at some point: never accept them.
+_WEAK_FLASK_KEYS = {"", "REPLACE_ME", "migration-studio-secret-change-me",
+                    "dbx-migration-studio-secret-key-2026"}
+
+
+def _resolve_flask_secret_key() -> str:
+    """FLASK_SECRET_KEY env var, else the flask-secret-key secret, else a
+    random per-process key (sessions then reset on restart, which is safe:
+    the role is re-read from Databricks on every request)."""
+    key = os.environ.get("FLASK_SECRET_KEY", "")
+    if key not in _WEAK_FLASK_KEYS and len(key) >= 16:
+        return key
+    try:
+        from secrets_helper import get_secret
+        key = get_secret("flask-secret-key") or ""
+    except Exception:
+        key = ""
+    if key not in _WEAK_FLASK_KEYS and len(key) >= 16:
+        return key
+    import secrets as _secrets
+    logger.warning("No strong FLASK_SECRET_KEY configured; using a random per-process key")
+    return _secrets.token_hex(32)
+
+
+app.secret_key = _resolve_flask_secret_key()
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 
@@ -475,10 +500,20 @@ def _fm_execute_sql():
     sql_text = (data.get("sql") or "").strip()
     if not sql_text:
         return jsonify({"error": "sql is required"}), 400
+    # SQL written by the AI assistant runs as the app's service principal,
+    # so it must never be able to write, drop or grant anything.
+    from security import is_read_only_sql
+    ok, why = is_read_only_sql(sql_text)
+    if not ok:
+        return jsonify({"error": why, "state": "BLOCKED"}), 400
+    warehouse_id = os.environ.get("DATABRICKS_SQL_WAREHOUSE_ID", "")
+    if not warehouse_id:
+        return jsonify({"error": "No SQL warehouse is configured for this app."}), 400
     try:
         from databricks.sdk import WorkspaceClient
         w = WorkspaceClient()
-        warehouse_id = os.environ.get("DATABRICKS_SQL_WAREHOUSE_ID", "d01073f7104f07ff")
+        from audit import log_action
+        log_action("fm_sql_executed", "sql", "genie", {"sql": sql_text[:500]})
         stmt = w.statement_execution.execute_statement(
             warehouse_id=warehouse_id,
             statement=sql_text,
@@ -540,6 +575,35 @@ def add_cache_headers(response):
         response.headers["Cache-Control"] = "public, max-age=86400"
     elif request.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return response
+
+
+# ── Security headers ──────────────────────────────────────────────────────────
+# 'unsafe-inline' is still needed because the UI uses inline onclick handlers;
+# the policy still blocks scripts from any other host, plugins, <base> hijacks
+# and sending data anywhere except this app (connect-src / img-src 'self').
+CONTENT_SECURITY_POLICY = "; ".join([
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' data: https://fonts.gstatic.com",
+    "img-src 'self' data: blob:",
+    "media-src 'self' blob:",
+    "connect-src 'self'",
+    "worker-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'self'",
+])
+
+
+@app.after_request
+def add_security_headers(response):
+    response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     return response
 
 # ── Global error handlers ─────────────────────────────────────────────────────

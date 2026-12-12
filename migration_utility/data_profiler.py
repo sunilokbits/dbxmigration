@@ -208,7 +208,8 @@ def profile_table_live(source_config: dict, table: str, schema: str = "dbo",
         )
     _pw = source_config.get("password", "")
     if not _pw or is_masked(_pw):
-        _pw = get_source_password(source_type=raw_type)
+        from security import stored_source_password_for
+        _pw = stored_source_password_for(source_config.get("server", ""), source_type=raw_type)
 
     # ── Snowflake path: basic column profiling via INFORMATION_SCHEMA ──
     if src_type == "snowflake":
@@ -599,7 +600,8 @@ def list_profilable_tables(source_config: dict = None, mode: str = "demo", schem
             )
         _pw = source_config.get("password", "")
         if not _pw or is_masked(_pw):
-            _pw = get_source_password(source_type=raw_type)
+            from security import stored_source_password_for
+            _pw = stored_source_password_for(source_config.get("server", ""), source_type=raw_type)
         schema_filter = schema_filter.replace("'", "''") if schema_filter else ""
 
         # ── Snowflake path ──

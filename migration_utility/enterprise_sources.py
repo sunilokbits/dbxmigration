@@ -152,6 +152,12 @@ def _rest_session(cfg: dict):
     # Values typed in Settings (not yet saved) win; otherwise the stored config / secret.
     typed = cfg.get("password") or ""
     csec = "" if is_masked(typed) else typed
+    if not csec and (st == "servicenow" or auth == "oauth2"):
+        # The stored client secret may only be sent to the saved source URL.
+        from security import may_use_stored_source_password
+        if not may_use_stored_source_password(base):
+            raise ValueError("Saved credentials can only be used with the saved source URL. "
+                             "Enter the client secret to connect to a different URL.")
     if st == "servicenow":
         live = _servicenow_live(base, cid=(cfg.get("username") or "").strip(), csec=csec)
         if not live:

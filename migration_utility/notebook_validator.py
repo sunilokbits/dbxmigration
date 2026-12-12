@@ -775,8 +775,11 @@ def build_harness(name: str, pyspark_code: str, helper_code: str = "", table_map
     b64 = base64.b64encode((pyspark_code or "").encode("utf-8")).decode("ascii")
     hb64 = base64.b64encode((helper_code or "").encode("utf-8")).decode("ascii")
     tmap = base64.b64encode(json.dumps(table_map or {}).encode("utf-8")).decode("ascii")
+    # The name lands in a comment line: strip line breaks so it can never
+    # start a new line of executable code in the harness.
+    safe_name = re.sub(r"[\r\n\u2028\u2029]+", " ", str(name or ""))[:200]
     return f'''# Databricks notebook source
-# Migration Studio — validation harness for {name!s}
+# Migration Studio — validation harness for {safe_name}
 # Runs the converted notebook read-only and reports COUNT / columns / SUMs.
 # Safe to delete; the app removes it after reading the result.
 import base64, json, traceback

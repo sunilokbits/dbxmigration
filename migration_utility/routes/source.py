@@ -8,6 +8,7 @@ from .auth import login_required
 from log_config import get_logger
 from config_cache import get_source_password
 from keyvault_helper import is_masked
+from security import stored_source_password_for
 from source_registry import connector_type
 
 logger = get_logger(__name__)
@@ -104,7 +105,7 @@ def source_test_connection():
         username = (data.get("username") or "").strip()
         password = data.get("password", "")
         if not password or is_masked(password):
-            password = get_source_password(source_type=raw_type)
+            password = stored_source_password_for(server, source_type=raw_type)
 
         if source_type == "unknown":
             return jsonify({"success": False, "error": f"Unknown source type '{raw_type}'"}), 400
@@ -260,7 +261,7 @@ def source_load_objects():
         username = data.get("username", "").strip()
         password = data.get("password", "")
         if not password or is_masked(password):
-            password = get_source_password(source_type=raw_type)
+            password = stored_source_password_for(server, source_type=raw_type)
 
         if source_type == "unknown":
             return jsonify({"success": False, "error": f"Unknown source type '{raw_type}'"}), 400

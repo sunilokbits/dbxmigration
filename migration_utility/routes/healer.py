@@ -8,6 +8,7 @@ from config_cache import get_config, get_databricks_token, get_source_password
 from databricks_connector import DatabricksConnector
 import self_healing_bot as healer
 from keyvault_helper import is_masked
+from security import stored_databricks_token_for
 
 logger = get_logger(__name__)
 healer_bp = Blueprint("healer", __name__, url_prefix="/api/v1")
@@ -23,7 +24,7 @@ def healer_health_check():
         if not host or not token or is_masked(token):
             cfg = get_config()
             host = host or cfg.get("databricks_host", "").rstrip("/")
-            token = get_databricks_token()
+            token = stored_databricks_token_for(host)
         connector = DatabricksConnector(host, token) if host and token else None
         server = d.get("server", "").strip()
         if not server:
@@ -74,7 +75,7 @@ def healer_heal():
         host = d.get("host", "").strip()
         token = d.get("token", "").strip()
         if not token or is_masked(token):
-            token = get_databricks_token()
+            token = stored_databricks_token_for(host)
         if not host:
             cfg = get_config()
             host = cfg.get("databricks_host", "").rstrip("/")
@@ -94,7 +95,7 @@ def healer_monitor_start():
         host = d.get("host", "").strip()
         token = d.get("token", "").strip()
         if not token or is_masked(token):
-            token = get_databricks_token()
+            token = stored_databricks_token_for(host)
         if not host:
             cfg = get_config()
             host = cfg.get("databricks_host", "").rstrip("/")
@@ -115,7 +116,7 @@ def healer_monitor_check(monitor_id):
         host = d.get("host", "").strip()
         token = d.get("token", "").strip()
         if not token or is_masked(token):
-            token = get_databricks_token()
+            token = stored_databricks_token_for(host)
         if not host:
             cfg = get_config()
             host = cfg.get("databricks_host", "").rstrip("/")

@@ -207,16 +207,16 @@ function rptRenderDetailTable(jobs){
   }
   const statusBadge = s => {
     const c = { success:'background:var(--green-light);color:var(--green-fg);border:1px solid var(--green-border)', failed:'background:var(--red-light);color:var(--red-fg);border:1px solid var(--red-border)', running:'background:var(--amber-light);color:var(--amber-fg);border:1px solid var(--amber-border)', created:'background:var(--blue-light);color:var(--blue-fg);border:1px solid var(--blue-border)' };
-    return '<span style="padding:2px 8px;border-radius:99px;font-size:10px;font-weight:600;'+( c[s]||c.created)+'">'+(RPT_STATUS_LABELS[s]||s)+'</span>';
+    return '<span style="padding:2px 8px;border-radius:99px;font-size:10px;font-weight:600;'+( c[s]||c.created)+'">'+escHtml(RPT_STATUS_LABELS[s]||s)+'</span>';
   };
   tbody.innerHTML = jobs.map(j => `<tr style="border-bottom:1px solid var(--border);">
-    <td style="padding:8px 10px;font-weight:600;color:var(--t1);">${j.job_name||j.id||'—'}</td>
-    <td style="padding:8px 10px;color:var(--t2);">${RPT_STAGE_LABELS[j.stage]||j.stage||'—'}</td>
-    <td style="padding:8px 10px;color:var(--t2);">${j.table_name||'—'}</td>
-    <td style="padding:8px 10px;color:var(--t2);">${j.load_type||'full'}</td>
+    <td style="padding:8px 10px;font-weight:600;color:var(--t1);">${escHtml(j.job_name||j.id||'—')}</td>
+    <td style="padding:8px 10px;color:var(--t2);">${escHtml(RPT_STAGE_LABELS[j.stage]||j.stage||'—')}</td>
+    <td style="padding:8px 10px;color:var(--t2);">${escHtml(j.table_name||'—')}</td>
+    <td style="padding:8px 10px;color:var(--t2);">${escHtml(j.load_type||'full')}</td>
     <td style="padding:8px 10px;text-align:center;">${statusBadge(j.status)}</td>
-    <td style="padding:8px 10px;text-align:center;">${j.run_count||0}</td>
-    <td style="padding:8px 10px;text-align:center;font-size:11px;color:var(--t3);" title="${j.last_run_at||''}">${rptFmtTs(j.last_run_at)}</td>
+    <td style="padding:8px 10px;text-align:center;">${escHtml(j.run_count||0)}</td>
+    <td style="padding:8px 10px;text-align:center;font-size:11px;color:var(--t3);" title="${escHtml(j.last_run_at||'')}">${escHtml(rptFmtTs(j.last_run_at))}</td>
   </tr>`).join('');
 }
 
@@ -877,13 +877,13 @@ function auditRenderSeverityChart(events){
 function auditSeverityBadge(sev){
   const map={info:['var(--blue-light)','var(--blue-fg)','var(--blue-border)'],warning:['var(--amber-light)','var(--amber-fg)','var(--amber-border)'],error:['var(--red-light)','var(--red-fg)','var(--red-border)'],critical:['#fecaca','#991b1b','#fca5a5']};
   const c=map[sev]||map.info;
-  return `<span style="padding:2px 10px;border-radius:99px;font-size:10px;font-weight:700;background:${c[0]};color:${c[1]};border:1px solid ${c[2]};text-transform:uppercase;">${sev}</span>`;
+  return `<span style="padding:2px 10px;border-radius:99px;font-size:10px;font-weight:700;background:${c[0]};color:${c[1]};border:1px solid ${c[2]};text-transform:uppercase;">${escHtml(sev)}</span>`;
 }
 
 function auditCategoryBadge(cat){
   const map={migration:'var(--green)',config:'var(--amber)',access:'var(--blue)',deploy:'var(--purple,#8b5cf6)',error:'var(--red)',security:'#dc2626'};
   const color=map[cat]||'var(--t3)';
-  return `<span style="padding:2px 10px;border-radius:99px;font-size:10px;font-weight:600;background:var(--surface-3);color:${color};text-transform:capitalize;">${cat}</span>`;
+  return `<span style="padding:2px 10px;border-radius:99px;font-size:10px;font-weight:600;background:var(--surface-3);color:${color};text-transform:capitalize;">${escHtml(cat)}</span>`;
 }
 
 function auditRenderLog(events){
@@ -934,8 +934,8 @@ function auditShowDetail(idx){
     <div style="display:grid;grid-template-columns:100px 1fr;gap:8px 12px;font-size:12px;margin-bottom:16px;">
       <div style="color:var(--t4);font-weight:600;">Timestamp</div><div style="color:var(--t1);">${new Date(e.timestamp).toLocaleString()}</div>
       <div style="color:var(--t4);font-weight:600;">User / Source</div><div style="color:var(--t1);">${escHtml(e.user)}</div>
-      <div style="color:var(--t4);font-weight:600;">Category</div><div style="color:var(--t1);">${e.category}</div>
-      <div style="color:var(--t4);font-weight:600;">Severity</div><div style="color:var(--t1);">${e.severity}</div>
+      <div style="color:var(--t4);font-weight:600;">Category</div><div style="color:var(--t1);">${escHtml(e.category)}</div>
+      <div style="color:var(--t4);font-weight:600;">Severity</div><div style="color:var(--t1);">${escHtml(e.severity)}</div>
     </div>
     <div style="margin-bottom:16px;">
       <div style="font-weight:600;font-size:12px;color:var(--t2);margin-bottom:6px;">Full Details</div>
@@ -1048,8 +1048,9 @@ function auditShowDbxLogDetail(tr){
 }
 
 function escHtml(s){
-  if(!s) return '';
-  const d=document.createElement('div');d.textContent=s;return d.innerHTML;
+  // Quote-safe: also used inside attribute values such as title="...".
+  if(s==null||s==='') return '';
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
 /* Audit KPI tiles: click to filter the event log by category (again to clear). */

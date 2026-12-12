@@ -73,6 +73,8 @@ def get_deploy_config():
             cfg["databricks_token"] = MASKED_VALUE
         if cfg.get("devops_pat"):
             cfg["devops_pat"] = MASKED_VALUE
+        if cfg.get("azure_client_secret"):
+            cfg["azure_client_secret"] = MASKED_VALUE
         return jsonify({"success": True, "config": cfg})
     except Exception as e:
         logger.error("Failed to load config: %s", e)
@@ -107,6 +109,18 @@ def save_deploy_config():
         existing = get_config()
         existing_source = existing.get("source", {}) if isinstance(existing.get("source"), dict) else {}
 
+        # Developers (Pipeline Studio) may save the source and layer mapping;
+        # hosts, tokens and Azure/DevOps/infra settings stay Admin-only.
+        if session.get("role") != "Admin":
+            from security import protected_config_changes, source_server_change_needs_password
+            blocked = protected_config_changes(data, existing)
+            if blocked:
+                return jsonify({"success": False,
+                                "error": "Admin role required to change: " + ", ".join(blocked)}), 403
+            if source_server_change_needs_password(data.get("source"), existing_source):
+                return jsonify({"success": False,
+                                "error": "Enter the source password when pointing the source at a different server."}), 403
+
         _src = data.get("source") if isinstance(data.get("source"), dict) else None
         _sk = oauth_client_secret_key(_src.get("source_type", "")) if _src else None
         if _sk and _src.get("api_auth_type") == "oauth2":
@@ -137,6 +151,11 @@ def save_deploy_config():
         elif pat:
             if set_devops_token(pat):
                 data["devops_pat"] = ""
+
+        # The GET masks the Azure client secret; an untouched field comes back
+        # masked and must keep the saved value instead of storing the mask.
+        if is_masked(data.get("azure_client_secret", "")):
+            data["azure_client_secret"] = existing.get("azure_client_secret", "")
 
         # A blank Metadata Catalog/Schema in this save means "field wasn't
         # touched" (e.g. it was set from a different page like Pipeline
@@ -271,6 +290,7 @@ def save_deploy_config():
 
 @settings_bp.route("/deploy-infra-stream", methods=["GET"])
 @login_required
+@_admin_required
 def deploy_infra_stream():
     """SSE stream that runs AutoInfraCreation.run_all_streaming() against the
     saved deployconfig.json and pushes one 'step'/'done' event per line.
@@ -284,6 +304,11 @@ def deploy_infra_stream():
     # "existing" skips straight to the PAT-only Unity Catalog steps.
     mode = (request.args.get("mode") or cfg.get("infra_mode") or "existing").strip().lower()
     cfg["infra_mode"] = mode if mode in ("create", "existing") else "existing"
+    # GET requests are not covered by the automatic audit hook; this one can
+    # create (and recreate) catalogs, so record it explicitly.
+    from audit import log_action
+    log_action("infra_deploy_started", "infrastructure", cfg.get("catalog_name", "") or "",
+               {"mode": cfg["infra_mode"]})
 
     def generate():
         try:
@@ -309,12 +334,13 @@ def test_databricks_conn():
     try:
         import requests as req
         body = request.get_json(force=True)
-        host = normalize_host(body.get("databricks_host") or "")
-        token = body.get("databricks_token") or ""
-        # If token is masked, use the real one from secrets
-        from secrets_helper import is_masked
-        if not token or is_masked(token):
-            token = get_databricks_token()
+        # A masked/empty token means "use the saved one" -- allowed only for
+        # the saved workspace host, never for a host named in the request.
+        from security import resolve_databricks_credentials
+        host, token, err = resolve_databricks_credentials(
+            body.get("databricks_host"), body.get("databricks_token"))
+        if err:
+            return jsonify({"success": False, "error": err})
         if not host or not token:
             return jsonify({"success": False, "error": "Host and token required"})
         # Test by calling clusters/list (lightweight)
@@ -369,11 +395,22 @@ def test_storage_credential():
             return jsonify({"success": False, "error": "Storage Credential Name (or Access Connector Name) is required"})
         if auth_mode not in ("pat", "service_principal"):
             return jsonify({"success": False, "error": "auth_mode must be 'pat' or 'service_principal'"})
+        from security import may_use_stored_secret, is_safe_outbound_url, STORED_SECRET_HOST_ERROR
+        host_is_saved = may_use_stored_secret(host)
+        if not host_is_saved:
+            _ok, _why = is_safe_outbound_url(host)
+            if not _ok:
+                return jsonify({"success": False, "error": _why})
 
         if auth_mode == "service_principal":
             tenant_id = (body.get("azure_tenant_id") or cfg.get("azure_tenant_id") or "").strip()
             client_id = (body.get("azure_client_id") or cfg.get("azure_client_id") or "").strip()
-            client_secret = (body.get("azure_client_secret") or cfg.get("azure_client_secret") or "").strip()
+            typed_secret = (body.get("azure_client_secret") or "").strip()
+            if is_masked(typed_secret):
+                typed_secret = ""
+            if not typed_secret and not host_is_saved:
+                return jsonify({"success": False, "error": STORED_SECRET_HOST_ERROR})
+            client_secret = (typed_secret or cfg.get("azure_client_secret") or "").strip()
             missing = [
                 name for name, value in [
                     ("Tenant ID", tenant_id),
@@ -393,6 +430,8 @@ def test_storage_credential():
             headers = {"Authorization": f"Bearer {aad_token}"}
         else:
             if not token or is_masked(token):
+                if not host_is_saved:
+                    return jsonify({"success": False, "error": STORED_SECRET_HOST_ERROR})
                 token = get_databricks_token()
             if not token:
                 return jsonify({"success": False, "error": "PAT token is required for PAT auth mode"})

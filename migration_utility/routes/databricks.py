@@ -1,5 +1,5 @@
 """Databricks blueprint — connection test, notebook upload, Unity Catalog."""
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, session
 import os, json
 
 from .auth import login_required
@@ -10,6 +10,7 @@ from sp_converter import get_pyspark_code
 from databricks_connector import DatabricksConnector
 from unity_catalog_executor import UnityCatalogExecutor
 from keyvault_helper import is_masked
+from security import stored_databricks_token_for, is_read_only_sql, role_at_least
 
 logger = get_logger(__name__)
 databricks_bp = Blueprint("databricks", __name__, url_prefix="/api/v1")
@@ -21,7 +22,7 @@ def _uc_creds(data=None):
     host = normalize_host(d.get("host") or cfg.get("databricks_host", ""))
     token = (d.get("token") or "").strip()
     if not token or is_masked(token):
-        token = get_databricks_token()
+        token = stored_databricks_token_for(host)
     catalog = (d.get("catalog") or "").strip() or "main"
     schema = (d.get("schema") or "").strip() or "default"
     return host, token, catalog, schema
@@ -36,7 +37,7 @@ def test_databricks_connection():
         token = data.get("token", "").strip()
         # If token is masked, resolve from Key Vault
         if not token or is_masked(token):
-            token = get_databricks_token()
+            token = stored_databricks_token_for(host)
         if not host or not token:
             return jsonify({"success": False, "error": "host and token are required"}), 400
         connector = DatabricksConnector(host, token)
@@ -59,7 +60,7 @@ def upload_notebook():
         host = normalize_host(data.get("host", ""))
         token = data.get("token", "").strip()
         if not token or is_masked(token):
-            token = get_databricks_token()
+            token = stored_databricks_token_for(host)
         sp_name = data.get("sp_name", "").strip()
         workspace_path = data.get("workspace_path", "/Shared/Migrations").strip()
         if not all([host, token, sp_name]):
@@ -88,7 +89,7 @@ def upload_multiple_notebooks():
         host = normalize_host(data.get("host", ""))
         token = data.get("token", "").strip()
         if not token or is_masked(token):
-            token = get_databricks_token()
+            token = stored_databricks_token_for(host)
         workspace_path = data.get("workspace_path", "/Shared/Migrations").strip()
         notebooks = data.get("notebooks", [])
         if not all([host, token, notebooks]):
@@ -120,7 +121,7 @@ def upload_helper_notebook():
         host = normalize_host(data.get("host", ""))
         token = data.get("token", "").strip()
         if not token or is_masked(token):
-            token = get_databricks_token()
+            token = stored_databricks_token_for(host)
         pyspark_code = data.get("pyspark_code", "").strip()
         workspace_path = data.get("workspace_path", "/Shared/Migrations").strip()
         if not all([host, token, pyspark_code]):
@@ -241,6 +242,12 @@ def execute_uc_table():
         execute_sql = data.get("execute_sql", "").strip()
         if not all([host, token, table_name, warehouse_id]):
             return jsonify({"success": False, "error": "table_name and warehouse_id are required"}), 400
+        # SQL typed in the app runs with the app's stored credentials, not the
+        # user's own, so only Admins may run statements that change anything.
+        if execute_sql and not role_at_least(session.get("role"), "Admin"):
+            ok, why = is_read_only_sql(execute_sql)
+            if not ok:
+                return jsonify({"success": False, "error": why + " (Admins can run write statements)."}), 403
         executor = UnityCatalogExecutor(host, token, catalog, schema)
         if table_name == '__custom__':
             if not execute_sql:
@@ -248,9 +255,9 @@ def execute_uc_table():
             result = executor.execute_custom_sql(execute_sql, warehouse_id)
         else:
             result = executor.execute_table_pipeline(table_name, warehouse_id, execute_sql or None)
-        if result.get("success"):
-            log_action("uc_sql_executed", "table", table_name,
-                       {"catalog": catalog, "schema": schema})
+        log_action("uc_sql_executed", "table", table_name,
+                   {"catalog": catalog, "schema": schema, "success": bool(result.get("success")),
+                    "sql": (execute_sql or "")[:500]})
         return jsonify(result)
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500

@@ -1094,6 +1094,15 @@ def list_mcp_endpoints():
     return jsonify({"endpoints": _load_mcp_endpoints()})
 
 
+def _mcp_endpoint_error(endpoint_url: str):
+    """MCP calls carry the app's Databricks token, so they may only go to
+    this workspace (never to a URL named in the request)."""
+    from security import may_use_stored_secret
+    if not endpoint_url.lower().startswith("https://") or not may_use_stored_secret(endpoint_url):
+        return jsonify({"error": "MCP endpoints must be on this Databricks workspace (https://<workspace>/api/2.0/mcp/...)."}), 400
+    return None
+
+
 @genie_bp.route("/api/v1/genie/mcp/endpoints/save", methods=["POST"])
 @login_required
 def save_mcp_endpoint():
@@ -1103,6 +1112,9 @@ def save_mcp_endpoint():
     name = (data.get("name") or "").strip() or "Genie One (MCP)"
     if not endpoint_url:
         return jsonify({"error": "endpoint_url is required"}), 400
+    bad = _mcp_endpoint_error(endpoint_url)
+    if bad:
+        return bad
     endpoints = _load_mcp_endpoints()
     # Check for duplicate
     for ep in endpoints:
@@ -1285,6 +1297,9 @@ def mcp_initialize():
     endpoint_url = (data.get("endpoint_url") or "").strip()
     if not endpoint_url:
         endpoint_url = f"{_HOST}/api/2.0/mcp/genie"
+    bad = _mcp_endpoint_error(endpoint_url)
+    if bad:
+        return bad
 
     session_id = "mcp-sess-" + str(uuid.uuid4())[:12]
 
@@ -1486,6 +1501,9 @@ def mcp_query():
             tool_name = sess["tools"][0].get("name", "genie")
     elif not endpoint_url:
         endpoint_url = f"{_HOST}/api/2.0/mcp/genie"
+    bad = _mcp_endpoint_error(endpoint_url)
+    if bad:
+        return bad
 
     # FAQ intercept for MCP too
     faq_answer = _check_faq(question)

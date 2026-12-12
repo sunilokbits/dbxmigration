@@ -599,7 +599,7 @@ function discCloseRCA(){
 }
 
 /* ── HTML escape ── */
-function _he(s){ return s==null?'':String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+function _he(s){ return s==null?'':String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 
 /* ═══════════════════════════════════════════════════════════════════════════
    EXPORTS
@@ -675,7 +675,7 @@ async function discProfileLoadTables(){
     _discProfileTables = d.tables || [];
     _discRenderProfileTableList();
   }catch(e){
-    box.innerHTML = '<div style="padding:24px;text-align:center;color:#EF4444;font-size:11px;">Error: '+e.message+'</div>';
+    box.innerHTML = '<div style="padding:24px;text-align:center;color:#EF4444;font-size:11px;">Error: '+_he(e.message)+'</div>';
   }
 }
 
@@ -694,14 +694,14 @@ function _discRenderProfileTableList(){
     '<th style="padding:8px 10px;text-align:center;font-weight:700;color:var(--t3);text-transform:uppercase;letter-spacing:.06em;font-size:10px;">Action</th>'+
     '</tr></thead><tbody>';
   _discProfileTables.forEach((t,i)=>{
-    const tesc = (t.name||'').replace(/'/g,"\\'");
-    const sesc = (t.schema||'').replace(/'/g,"\\'");
+    const tesc = _escJs(t.name||'');
+    const sesc = _escJs(t.schema||'');
     const displayName = t.full_name || t.name;
     html += '<tr style="border-bottom:1px solid var(--border);cursor:pointer;" onmouseover="this.style.background=\'rgba(236,72,153,.05)\'" onmouseout="this.style.background=\'transparent\'" onclick="discProfileOpen(\''+tesc+'\',\''+sesc+'\')">'+
-      '<td style="padding:8px 10px;font-family:\'SF Mono\',Consolas,monospace;color:var(--t1);font-weight:600;">'+displayName+'</td>'+
+      '<td style="padding:8px 10px;font-family:\'SF Mono\',Consolas,monospace;color:var(--t1);font-weight:600;">'+_he(displayName)+'</td>'+
       '<td style="padding:8px 10px;text-align:right;color:var(--t2);">'+Number(t.row_count||0).toLocaleString()+'</td>'+
-      '<td style="padding:8px 10px;text-align:right;color:var(--t2);">'+(t.column_count||'—')+'</td>'+
-      '<td style="padding:8px 10px;color:var(--t3);font-size:10px;">'+(t.description||'').slice(0,70)+'</td>'+
+      '<td style="padding:8px 10px;text-align:right;color:var(--t2);">'+_he(t.column_count||'—')+'</td>'+
+      '<td style="padding:8px 10px;color:var(--t3);font-size:10px;">'+_he((t.description||'').slice(0,70))+'</td>'+
       '<td style="padding:8px 10px;text-align:center;"><button class="btn btn-ghost btn-xs" style="font-size:10px;color:#EC4899;border:1px solid #EC489944;" onclick="event.stopPropagation();discProfileOpen(\''+tesc+'\',\''+sesc+'\')">📊 Profile</button></td>'+
       '</tr>';
   });
@@ -811,14 +811,14 @@ function _profColumnCard(c, table){
   let h = '<div style="background:'+bgHue+';border:1px solid '+border+';border-radius:10px;padding:12px 14px;margin-bottom:10px;">';
   // Header row
   h += '<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">';
-  h += '<span style="font-family:\'SF Mono\',Consolas,monospace;font-weight:700;font-size:12px;color:var(--t1);">'+c.name+'</span>';
-  h += '<span style="font-size:10px;color:var(--t4);font-family:monospace;">'+c.data_type+'</span>';
+  h += '<span style="font-family:\'SF Mono\',Consolas,monospace;font-weight:700;font-size:12px;color:var(--t1);">'+_he(c.name)+'</span>';
+  h += '<span style="font-size:10px;color:var(--t4);font-family:monospace;">'+_he(c.data_type)+'</span>';
   if(c.type_class){
     const tcColor = {numeric:'#3B82F6', string:'#8B5CF6', date:'#14B8A6', other:'#94A3B8'}[c.type_class]||'#94A3B8';
-    h += '<span style="font-size:9px;padding:1px 6px;border-radius:6px;background:'+tcColor+'22;color:'+tcColor+';font-weight:700;">'+c.type_class.toUpperCase()+'</span>';
+    h += '<span style="font-size:9px;padding:1px 6px;border-radius:6px;background:'+tcColor+'22;color:'+tcColor+';font-weight:700;">'+_he(c.type_class.toUpperCase())+'</span>';
   }
   piiTags.forEach(p => {
-    h += '<span style="font-size:9px;padding:1px 7px;border-radius:6px;background:#EC489922;color:#EC4899;font-weight:700;letter-spacing:.05em;">⚠ '+p.toUpperCase()+'</span>';
+    h += '<span style="font-size:9px;padding:1px 7px;border-radius:6px;background:#EC489922;color:#EC4899;font-weight:700;letter-spacing:.05em;">⚠ '+_he(String(p).toUpperCase())+'</span>';
   });
   h += '</div>';
 
@@ -837,7 +837,7 @@ function _profColumnCard(c, table){
     top.forEach(tv => {
       const pct = Math.max(4, Math.round((tv.count/maxCnt)*100));
       h += '<div style="display:flex;align-items:center;gap:8px;margin-bottom:3px;font-size:10px;">';
-      h += '<span style="flex-basis:120px;font-family:monospace;color:var(--t2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="'+String(tv.value)+'">'+_trunc(tv.value,18)+'</span>';
+      h += '<span style="flex-basis:120px;font-family:monospace;color:var(--t2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="'+_he(tv.value)+'">'+_trunc(tv.value,18)+'</span>';
       h += '<div style="flex:1;height:12px;background:var(--bg2);border-radius:3px;position:relative;overflow:hidden;">';
       h += '<div style="width:'+pct+'%;height:100%;background:linear-gradient(90deg,#8B5CF6,#EC4899);"></div>';
       h += '</div>';
@@ -855,11 +855,11 @@ function _profColumnCard(c, table){
       const sevColor = {critical:'#EC4899', error:'#EF4444', warn:'#F59E0B', info:'#3B82F6'}[rule.severity]||'#94A3B8';
       h += '<div style="background:#fff;border:1px solid '+sevColor+'22;border-radius:6px;padding:6px 10px;margin-bottom:5px;">';
       h += '<div style="display:flex;align-items:center;gap:6px;margin-bottom:3px;">';
-      h += '<span style="font-size:9px;padding:1px 6px;border-radius:4px;background:'+sevColor+'22;color:'+sevColor+';font-weight:800;">'+rule.severity.toUpperCase()+'</span>';
-      h += '<span style="font-size:10px;font-weight:700;color:var(--t2);">'+rule.rule_type+'</span>';
+      h += '<span style="font-size:9px;padding:1px 6px;border-radius:4px;background:'+sevColor+'22;color:'+sevColor+';font-weight:800;">'+_he(rule.severity.toUpperCase())+'</span>';
+      h += '<span style="font-size:10px;font-weight:700;color:var(--t2);">'+_he(rule.rule_type)+'</span>';
       h += '</div>';
-      h += '<div style="font-family:monospace;font-size:10px;color:var(--t1);background:var(--bg2);padding:3px 6px;border-radius:3px;margin:3px 0;">'+rule.expression+'</div>';
-      h += '<div style="font-size:10px;color:var(--t3);line-height:1.4;">'+rule.reason+'</div>';
+      h += '<div style="font-family:monospace;font-size:10px;color:var(--t1);background:var(--bg2);padding:3px 6px;border-radius:3px;margin:3px 0;">'+_he(rule.expression)+'</div>';
+      h += '<div style="font-size:10px;color:var(--t3);line-height:1.4;">'+_he(rule.reason)+'</div>';
       h += '</div>';
     });
     h += '</div>';
@@ -877,7 +877,7 @@ function _profStat(label, val, color){
 
 function _trunc(s, n){
   if(s===null||s===undefined) return '—';
-  const v = String(s); return v.length>n ? v.slice(0,n-1)+'…' : v;
+  const v = String(s); return _he(v.length>n ? v.slice(0,n-1)+'…' : v);
 }
 
 /* ── Promote suggested rules to the Data Quality cart ──────────────────── */

@@ -225,12 +225,15 @@ jobs:
           # Plus one separate secret per source system in source_registry.py
           # (each enterprise source -- SAP ECC, ServiceNow, ... -- has its own key).
           REGISTRY_KEYS=$(python3 -c "import sys; sys.path.insert(0, 'migration_utility'); import source_registry as r; print(' '.join(r.all_secret_keys()))")
-          ALL_KEYS=$(echo "databricks-token devops-pat source-sql-password source-azuresql-password source-snowflake-password source-bigquery-password source-redshift-password source-synapse-password source-sharepoint-password source-api-password $REGISTRY_KEYS" | tr ' ' '\n' | awk 'NF && !seen[$0]++')
+          ALL_KEYS=$(echo "databricks-token devops-pat flask-secret-key source-sql-password source-azuresql-password source-snowflake-password source-bigquery-password source-redshift-password source-synapse-password source-sharepoint-password source-api-password $REGISTRY_KEYS" | tr ' ' '\n' | awk 'NF && !seen[$0]++')
           for key in $ALL_KEYS; do
             if ! echo " $EXISTING " | grep -q " $key "; then
               if [ "$key" = "databricks-token" ]; then
                 echo "Seeding databricks-token with deploy identity's PAT (first deploy only)"
                 databricks secrets put-secret migration-studio "$key" --string-value "$DATABRICKS_TOKEN"
+              elif [ "$key" = "flask-secret-key" ]; then
+                echo "Seeding flask-secret-key with a random value (first deploy only)"
+                databricks secrets put-secret migration-studio "$key" --string-value "$(openssl rand -hex 32)"
               else
                 echo "Scaffolding empty secret: $key"
                 databricks secrets put-secret migration-studio "$key" --string-value "REPLACE_ME"
@@ -285,6 +288,8 @@ jobs:
             if ! echo " $EXISTING " | grep -q " $key "; then
               if [ "$key" = "databricks-token" ]; then
                 databricks secrets put-secret migration-studio "$key" --string-value "$DATABRICKS_TOKEN"
+              elif [ "$key" = "flask-secret-key" ]; then
+                databricks secrets put-secret migration-studio "$key" --string-value "$(openssl rand -hex 32)"
               else
                 databricks secrets put-secret migration-studio "$key" --string-value "REPLACE_ME"
               fi

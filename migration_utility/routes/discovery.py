@@ -119,7 +119,8 @@ def discovery_schemas():
         from keyvault_helper import is_masked
         _pw = src_cfg.get("password", "")
         if not _pw or is_masked(_pw):
-            _pw = get_source_password(source_type=raw_type)
+            from security import stored_source_password_for
+            _pw = stored_source_password_for(src_cfg.get("server", ""), source_type=raw_type)
 
         schemas = []
         if src_type == "unknown":

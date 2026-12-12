@@ -13,10 +13,11 @@ _CACHE_TTL = 300  # 5 minutes
 _cache_lock = threading.Lock()
 
 # Databricks workspace groups → app roles
-_ADMIN_GROUPS = {"admins", "account_admin", "migration-studio-admins", "users"}
+# Never add "users" here: every workspace member is in it, which made
+# everyone an Admin. Unassigned users are Viewers (read-only) until an Admin
+# gives them a role in User Management or adds them to one of these groups.
+_ADMIN_GROUPS = {"admins", "account_admin", "migration-studio-admins"}
 _DEVELOPER_GROUPS = {"migration-studio-developers"}
-# "users" group includes all workspace members → treat as Admin by default
-# Create migration-studio-developers / migration-studio-admins groups for finer control
 
 # Optional operator override: force these emails to Admin regardless of
 # workspace group membership or whatever is stored in user_roles. Recovery
@@ -92,7 +93,9 @@ def _apply_stored_role(user: dict) -> dict:
         if rows:
             user["role"] = rows[0]["role"]
         else:
-            any_row = execute_query(f"SELECT 1 AS x FROM {table} LIMIT 1")
+            # Bootstrap only when no operator admin is configured: with
+            # APP_ADMIN_EMAILS set, the first random visitor must not get Admin.
+            any_row = [1] if _FORCED_ADMIN_EMAILS else execute_query(f"SELECT 1 AS x FROM {table} LIMIT 1")
             if not any_row:
                 execute_write(
                     f"""INSERT INTO {table}

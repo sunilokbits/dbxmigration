@@ -61,7 +61,8 @@ def _fetch_source_columns(source_cfg, schema_name):
     raw_type = source_cfg.get("source_type", "sqlserver")
     src_type = connector_type(source_cfg)
     if not password or is_masked(password):
-        password = get_source_password(source_type=raw_type)
+        from security import stored_source_password_for
+        password = stored_source_password_for(source_cfg.get("server", ""), source_type=raw_type)
 
     if src_type in ("sharepoint", "api", "adls", "lakeflow", "unknown"):
         raise ValueError(

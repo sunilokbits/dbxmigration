@@ -258,7 +258,7 @@ function _enableInput(){
   if(inp) inp.focus();
 }
 function _scrollBottom(){ var l=$g('genieMsgList'); if(l) requestAnimationFrame(function(){l.scrollTop=l.scrollHeight;}); }
-function _esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/\n/g,'<br>'); }
+function _esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;').replace(/\n/g,'<br>'); }
 function _fmtText(t){ return _esc(t).replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>').replace(/`(.+?)`/g,'<code style="font-family:monospace;background:rgba(0,0,0,.06);padding:1px 5px;border-radius:4px;">$1</code>'); }
 function _hlSql(s){ return _esc(s).replace(/\b(SELECT|FROM|WHERE|JOIN|LEFT|RIGHT|INNER|OUTER|FULL|ON|GROUP BY|ORDER BY|HAVING|LIMIT|UNION|ALL|DISTINCT|AS|INSERT|INTO|UPDATE|SET|DELETE|CREATE|TABLE|VIEW|WITH|CASE|WHEN|THEN|ELSE|END|AND|OR|NOT|IN|IS|NULL|LIKE|BETWEEN|EXISTS|COUNT|SUM|AVG|MIN|MAX)\b/gi,'<span class="genie-sql-kw">$1</span>'); }
 
@@ -449,12 +449,12 @@ function _renderCatalogPanel(catalogs){
   var html = '<div style="font-size:11px;">';
   catalogs.forEach(function(cat){
     html += '<div style="margin-bottom:6px;">' +
-      '<div style="font-weight:700;color:#1E293B;cursor:pointer;" onclick="this.nextElementSibling.style.display=this.nextElementSibling.style.display===\'none\'?\'block\':\'none\'">\ud83d\uddc3 ' + cat.catalog + ' <span style="color:#6B7280;font-weight:400;">(' + cat.table_count + ' tables)</span></div>' +
+      '<div style="font-weight:700;color:#1E293B;cursor:pointer;" onclick="this.nextElementSibling.style.display=this.nextElementSibling.style.display===\'none\'?\'block\':\'none\'">\ud83d\uddc3 ' + _esc(cat.catalog) + ' <span style="color:#6B7280;font-weight:400;">(' + _esc(cat.table_count) + ' tables)</span></div>' +
       '<div style="display:none;margin-left:12px;margin-top:3px;">';
     if(cat.schemas && cat.schemas.length){
       cat.schemas.forEach(function(s){
-        html += '<div style="color:#4B5563;cursor:pointer;padding:2px 0;" onclick="var i=$g(\'genieSqlInput\');if(i){i.value=\'SELECT * FROM `'+cat.catalog+'`.`'+s+'`. LIMIT 10\';i.focus();}">' +
-          '\u2514 ' + s + '</div>';
+        html += '<div style="color:#4B5563;cursor:pointer;padding:2px 0;" onclick="var i=$g(\'genieSqlInput\');if(i){i.value=\'SELECT * FROM `'+_escJs(cat.catalog)+'`.`'+_escJs(s)+'`. LIMIT 10\';i.focus();}">' +
+          '\u2514 ' + _esc(s) + '</div>';
       });
     }
     html += '</div></div>';
