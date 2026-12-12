@@ -67,7 +67,7 @@ def wf_list_tables():
                 )
                 schema_filter = (d.get("schema_filter") or "").strip()
                 cursor = conn.cursor()
-                _sf_where = f"AND TABLE_SCHEMA = {source_literal(safe_source_name(schema_filter, "schema"))}" if schema_filter else "AND TABLE_SCHEMA != 'INFORMATION_SCHEMA'"
+                _sf_where = f"AND TABLE_SCHEMA = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else "AND TABLE_SCHEMA != 'INFORMATION_SCHEMA'"
                 cursor.execute(f"""
                     SELECT TABLE_SCHEMA, TABLE_NAME,
                            (SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS c

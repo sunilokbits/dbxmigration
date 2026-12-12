@@ -146,7 +146,7 @@ def discovery_schemas():
                 role=src_cfg.get("role", ""),
             )
             cur = conn.cursor()
-            cur.execute(f"SELECT SCHEMA_NAME FROM {safe_source_name(database, "database")}.INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME != 'INFORMATION_SCHEMA' ORDER BY SCHEMA_NAME")
+            cur.execute(f"SELECT SCHEMA_NAME FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME != 'INFORMATION_SCHEMA' ORDER BY SCHEMA_NAME")
             schemas = [r[0] for r in cur.fetchall()]
             cur.close(); conn.close()
         else:
