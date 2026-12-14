@@ -11,6 +11,7 @@
    ════════════════════════════════════════════════════════════════════ */
 (function(){
 const PF_KEY = 'ms_preflight_v1';
+function _pfEsc(s){ return s==null?'':String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 
 function pfState(){ try{return JSON.parse(localStorage.getItem(PF_KEY)||'{}')}catch(e){return {}} }
 function pfSave(s){ try{localStorage.setItem(PF_KEY, JSON.stringify(s))}catch(e){} }
@@ -149,7 +150,7 @@ async function pfRun(isGate){
     const r=await fetch('/api/v1/preflight/run');
     const d=await r.json();
     if(!d.success){
-      document.getElementById('pfBody').innerHTML='<div style="padding:26px;color:#FF3621;font-size:12.5px;">'+(d.error||'Pre-flight failed')+'</div>';
+      document.getElementById('pfBody').innerHTML='<div style="padding:26px;color:#FF3621;font-size:12.5px;">'+_pfEsc(d.error||'Pre-flight failed')+'</div>';
       pfRunning=false;
       const s=pfState(); s.ts=Date.now(); s.result='issues'; pfSave(s);
       return;
@@ -173,7 +174,7 @@ async function pfRun(isGate){
       enter.textContent='Continue Anyway (not ready)'; enter.className='pf-btn pf-btn-ghost';
     }
   }catch(e){
-    document.getElementById('pfBody').innerHTML='<div style="padding:26px;color:#FF3621;font-size:12.5px;">Pre-flight error: '+e.message+'</div>';
+    document.getElementById('pfBody').innerHTML='<div style="padding:26px;color:#FF3621;font-size:12.5px;">Pre-flight error: '+_pfEsc(e.message)+'</div>';
     const s=pfState(); s.ts=Date.now(); s.result='issues'; pfSave(s);
   }
   pfRunning=false;

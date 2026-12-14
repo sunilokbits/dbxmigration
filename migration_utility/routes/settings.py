@@ -1,5 +1,6 @@
 """Settings API — Catalog/Schema listing and access validation for ExistingSetting."""
 import json
+import time
 from functools import wraps
 
 from flask import Blueprint, jsonify, request, session, Response
@@ -794,6 +795,7 @@ def clean_metadata():
         return jsonify({"success": False, "error": "Select at least one option"}), 400
 
     log = []
+    archived = []
     landing_dirs = set()
 
     if clean_adls:
@@ -819,8 +821,23 @@ def clean_metadata():
         # TBL_RUNS is a view now -- clear the physical append-only log table
         # it's built on (TBL_RUNS_LOG) instead; DELETE FROM a view isn't
         # supported. TBL_WATERMARKS no longer exists (see workflow_manager.py).
+        #
+        # The history tables are the run audit trail: snapshot each one into
+        # a timestamped archive table first, and keep it if that fails.
+        history = (wfm.TBL_JOBS_HISTORY, wfm.TBL_RUNS_LOG, wfm.TBL_SCH_HISTORY)
+        stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
         for tbl in (wfm.TBL_PIPELINES, wfm.TBL_JOBS, wfm.TBL_JOBS_HISTORY, wfm.TBL_RUNS_LOG,
                     wfm.TBL_SOURCES, wfm.TBL_SCH_CONFIG, wfm.TBL_SCH_HISTORY):
+            if tbl in history:
+                archive = f"{tbl}_archive_{stamp}"
+                res = wfm._exec_sql(f"CREATE TABLE {wfm._fqn(archive)} AS SELECT * FROM {wfm._fqn(tbl)}")
+                state = ((res or {}).get("status") or {}).get("state", "")
+                if (res or {}).get("error") or state != "SUCCEEDED":
+                    err = (res or {}).get("error") or (((res or {}).get("status") or {}).get("error") or {}).get("message") or state
+                    log.append(f"Kept {tbl}: could not archive it first ({err})")
+                    continue
+                archived.append(archive)
+                log.append(f"Archived {tbl} -> {archive}")
             try:
                 wfm._exec_sql(f"DELETE FROM {wfm._fqn(tbl)}")
                 log.append(f"Cleared {tbl}")
@@ -867,5 +884,5 @@ def clean_metadata():
         log.append("No landing paths found to clean")
 
     log_action("clean_metadata", resource_type="workflow_metadata", resource_id="",
-               details={"clean_tables": clean_tables, "clean_adls": clean_adls})
+               details={"clean_tables": clean_tables, "clean_adls": clean_adls, "archived": archived})
     return jsonify({"success": True, "log": log, "summary": f"{len(log)} step(s) completed"})

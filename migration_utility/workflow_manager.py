@@ -3062,7 +3062,10 @@ def _execute_job_run(run_id: str, job_id: str):
         if _vol_cat and _tgt_sch:
             landing_path = f"/Volumes/{_vol_cat}/{_tgt_sch}/landing"
         else:
-            landing_path = tc.get("landing_path", "/mnt/landing")
+            from security import check_landing_path, default_landing_path
+            # Never a DBFS mount: raises (and fails this run) if the group's
+            # landing path is outside Unity Catalog.
+            landing_path = check_landing_path(tc.get("landing_path") or default_landing_path())
 
         nb_params = {
             "job_id":       job_id,
@@ -4042,7 +4045,7 @@ def deploy_metadata_notebooks(
     token: str = "",
     catalog: str = "main",
     schema: str = "default",
-    landing_path: str = "/mnt/landing",
+    landing_path: str = "",
     workspace_path: str = "/Shared/MetadataPipeline",
     pipeline_mode: str = "standard",
     cdc_mode: str = "watermark",
@@ -4399,7 +4402,7 @@ def run_pipeline_on_databricks(
     workspace_path: str = "",
     catalog: str = "",
     schema: str = "",
-    landing_path: str = "/mnt/landing",
+    landing_path: str = "",
     only_stages: list = None,
 ) -> dict:
     """
@@ -4589,6 +4592,17 @@ def run_pipeline_on_databricks(
     if grp_mode:
         _pipeline_mode = grp_mode
     params["pipeline_mode"] = _pipeline_mode
+
+    # Landing data must stay inside Unity Catalog -- never a DBFS mount.
+    if not params.get("landing_path") and params.get("volumes_catalog") and params.get("target_schema"):
+        params["landing_path"] = f"/Volumes/{params['volumes_catalog']}/{params['target_schema']}/landing"
+    # (An empty path is left to the stage notebooks, which refuse it.)
+    if (params.get("landing_path") or "").strip():
+        try:
+            from security import check_landing_path
+            params["landing_path"] = check_landing_path(params["landing_path"])
+        except ValueError as exc:
+            return {"success": False, "error": f"Cannot run pipeline: {exc}"}
 
     if not params["bronze_catalog"] and _pipeline_mode == "dlt":
         return {"success": False, "error":

@@ -208,7 +208,7 @@ async function loadObjects(){
     }
     G('statSP').textContent=C.SP;G('statVW').textContent=C.VIEW;G('statUDF').textContent=C.UDF;
     renderObjects();
-  }catch(e){G('objList').innerHTML='<div class="alert a-err"><span class="a-ico">✕</span>Failed: '+e.message+'</div>';}
+  }catch(e){G('objList').innerHTML='<div class="alert a-err"><span class="a-ico">✕</span>Failed: '+_escHtml(e.message)+'</div>';}
 }
 
 function renderObjects(){
@@ -504,7 +504,7 @@ async function loadFromSource(){
     const body=G('srcConnBody'),chv=G('srcConnChv');
     if(!body.classList.contains('collapsed')){body.classList.add('collapsed');chv.classList.remove('open');}
   }catch(e){
-    G('objList').innerHTML='<div class="alert a-err"><span class="a-ico">✕</span>'+e.message+'</div>';
+    G('objList').innerHTML='<div class="alert a-err"><span class="a-ico">✕</span>'+_escHtml(e.message)+'</div>';
     toast(e.message,'terr');
   }finally{btn.disabled=false;btn.innerHTML=origHTML;}
 }
@@ -565,7 +565,7 @@ async function convertSelected(){
     const d=await r.json();
     clearInterval(iv);prog.style.width='100%';
     setTimeout(()=>prog.style.width='0%',450);
-    if(!d.success){G('codeOut').innerHTML='<div class="alert a-err" style="margin:14px;"><span class="a-ico">✕</span>'+(d.error||'Conversion failed')+'</div>';toast(d.error||'Conversion failed','terr');return;}
+    if(!d.success){G('codeOut').innerHTML='<div class="alert a-err" style="margin:14px;"><span class="a-ico">✕</span>'+_escHtml(d.error||'Conversion failed')+'</div>';toast(d.error||'Conversion failed','terr');return;}
     // Keep each object's source SQL with the conversion so the Deploy page's
     // Validate step can compare against it even after a reload.
     d.source_sql=Object.fromEntries(sel.map(o=>[o.key,o.code||'']));
@@ -580,7 +580,7 @@ async function convertSelected(){
     toast(msg,'tok',4500);G('wf1').className='wf-step done';
   }catch(e){
     clearInterval(iv);prog.style.width='0%';
-    G('codeOut').innerHTML='<div class="alert a-err" style="margin:14px;"><span class="a-ico">✕</span>'+e.message+'</div>';
+    G('codeOut').innerHTML='<div class="alert a-err" style="margin:14px;"><span class="a-ico">✕</span>'+_escHtml(e.message)+'</div>';
     toast('Error: '+e.message,'terr');
   }finally{
     btn.disabled=false;
@@ -676,10 +676,10 @@ async function deployAll(){
       if(d.uploaded===notebooks.length){logHtml+=`<div class="alert a-ok" style="margin-top:10px;"><span class="a-ico">✓</span> All ${d.uploaded} notebooks deployed to <strong>${path}</strong></div>`;G('wf2').className='wf-step done';lbl.textContent='✓ Deployed!';toast('All '+d.uploaded+' notebooks deployed!','tok');}
       else{logHtml+=`<div class="alert a-warn" style="margin-top:10px;"><span class="a-ico">⚠</span> ${d.uploaded} of ${d.total} notebooks uploaded.</div>`;lbl.textContent='Deploy All to Databricks';toast(d.uploaded+'/'+d.total+' deployed.','tinfo');}
       G('deployLog').innerHTML=logHtml;
-    }else{G('deployLog').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${d.error||'Upload failed'}</div>`;lbl.textContent='Deploy All to Databricks';toast('Deploy failed.','terr');}
+    }else{G('deployLog').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${_escHtml(d.error||'Upload failed')}</div>`;lbl.textContent='Deploy All to Databricks';toast('Deploy failed.','terr');}
   }catch(e){
     clearInterval(iv);prog.style.width='0%';
-    G('deployLog').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${e.message}</div>`;lbl.textContent='Deploy All to Databricks';toast('Deploy error: '+e.message,'terr');
+    G('deployLog').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${_escHtml(e.message)}</div>`;lbl.textContent='Deploy All to Databricks';toast('Deploy error: '+e.message,'terr');
   }finally{btn.disabled=false;}
 }
 
@@ -1028,7 +1028,7 @@ async function hlRunHealthCheck(){
     const c=_hlCreds();
     const r=await fetch('/api/v1/healer/health-check',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(c)});
     const d=await r.json();
-    if(!d.success){G('hlChecks').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${d.error||'Health check failed'}</div>`;return;}
+    if(!d.success){G('hlChecks').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${_escHtml(d.error||'Health check failed')}</div>`;return;}
 
     // Update overall status
     const pulse=G('hlPulse');
@@ -1049,7 +1049,7 @@ async function hlRunHealthCheck(){
 
     toast(`Health: ${d.overall} (${checks.length} checks)`,'tok');
     hlRefreshHistory();
-  }catch(e){G('hlChecks').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${e.message}</div>`;toast(e.message,'terr');}
+  }catch(e){G('hlChecks').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${_escHtml(e.message)}</div>`;toast(e.message,'terr');}
   finally{
     btn.disabled=false;
     btn.innerHTML='<svg viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg> Run Health Check';
@@ -1066,7 +1066,7 @@ async function hlDiagnose(){
   try{
     const r=await fetch('/api/v1/healer/diagnose',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({error_text:text})});
     const d=await r.json();
-    if(!d.success){G('hlDiagResult').style.display='';G('hlDiagResult').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${d.error||'Diagnosis failed'}</div>`;return;}
+    if(!d.success){G('hlDiagResult').style.display='';G('hlDiagResult').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${_escHtml(d.error||'Diagnosis failed')}</div>`;return;}
 
     const sev=d.severity||'info';
     const sevIcons={info:'ℹ',warning:'⚠',error:'✕',critical:'⚡'};
@@ -1094,7 +1094,7 @@ async function hlDiagnose(){
     hlRefreshHistory();
   }catch(e){
     G('hlDiagResult').style.display='';
-    G('hlDiagResult').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${e.message}</div>`;
+    G('hlDiagResult').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${_escHtml(e.message)}</div>`;
   }finally{
     btn.disabled=false;
     btn.innerHTML='<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg> Diagnose & Recommend';
@@ -1504,7 +1504,7 @@ async function wfCreateMetadataFlow(){
     wfCheckMetaStatus();
   }catch(e){
     dot.style.background='#ef4444';lbl.textContent='Failed';
-    msg.innerHTML='<span style="color:var(--red);">'+e.message+'</span>';
+    msg.innerHTML='<span style="color:var(--red);">'+_escHtml(e.message)+'</span>';
     toast(e.message,'terr');
   }
   btn.disabled=false;
@@ -1593,7 +1593,7 @@ async function wfLoadMetadata(){
     wfRefreshAll();
   }catch(e){
     toast(e.message,'terr');
-    G('wfMetaMsg').innerHTML='<span style="color:var(--red);">'+e.message+'</span>';
+    G('wfMetaMsg').innerHTML='<span style="color:var(--red);">'+_escHtml(e.message)+'</span>';
   }
   btn.disabled=false;btn.innerHTML='<svg viewBox="0 0 24 24" style="width:12px;height:12px;"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 11-2.12-9.36L23 10"/></svg> Load Existing Metadata';
 }
@@ -1632,7 +1632,7 @@ async function wfSyncMetadata(){
     wfCheckMetaStatus();
   }catch(e){
     toast(e.message,'terr');
-    G('wfMetaMsg').innerHTML='<span style="color:var(--red);">'+e.message+'</span>';
+    G('wfMetaMsg').innerHTML='<span style="color:var(--red);">'+_escHtml(e.message)+'</span>';
   }
   btn.disabled=false;btn.innerHTML='<svg viewBox="0 0 24 24" style="width:12px;height:12px;"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0018 9h-1.26A8 8 0 103 16.3"/></svg> Sync to Databricks';
 }
@@ -1717,7 +1717,7 @@ async function wfDeployNotebooks(){
     const d=await r.json();
     if(!d.success)throw new Error(d.error||'Deploy failed');
     dot.style.background='#10b981';lbl.textContent='Deployed — '+d.workspace_path;
-    msg.innerHTML='<span style="color:var(--green);">✓ '+d.message+'</span>';
+    msg.innerHTML='<span style="color:var(--green);">✓ '+_escHtml(d.message)+'</span>';
     toast(d.message,'tok');
     _wfNbDeployed=true;
     // Show results grid
@@ -1733,7 +1733,7 @@ async function wfDeployNotebooks(){
     }).join('');
   }catch(e){
     dot.style.background='#ef4444';lbl.textContent='Failed';
-    msg.innerHTML='<span style="color:var(--red);">'+e.message+'</span>';
+    msg.innerHTML='<span style="color:var(--red);">'+_escHtml(e.message)+'</span>';
     toast(e.message,'terr');
   }
   btn.disabled=false;
@@ -1976,7 +1976,7 @@ async function wfTestConnection(){
     _wfSaveSourceToConfig();
   }catch(e){
     st.innerHTML='<span style="color:var(--red);">🔴 Failed</span>';
-    G('wfSrcMsg').innerHTML='<span style="color:var(--red);">'+e.message+'</span>';
+    G('wfSrcMsg').innerHTML='<span style="color:var(--red);">'+_escHtml(e.message)+'</span>';
     toast(e.message,'terr');
   }
   btn.disabled=false;btn.innerHTML='<svg viewBox="0 0 24 24" style="width:12px;height:12px;"><path d="M22 11.08V12a10 10 0 11-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg> Test Connectivity';
@@ -2024,7 +2024,7 @@ async function wfFetchTables(){
     _wfSaveSourcesToDatabricks();
   }catch(e){
     st.innerHTML='<span style="color:var(--red);">🔴 Failed</span>';
-    G('wfSrcMsg').innerHTML='<span style="color:var(--red);">'+e.message+'</span>';
+    G('wfSrcMsg').innerHTML='<span style="color:var(--red);">'+_escHtml(e.message)+'</span>';
     toast(e.message,'terr');
   }
   btn.disabled=false;btn.innerHTML='<svg viewBox="0 0 24 24" style="width:12px;height:12px;"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 11-2.12-9.36L23 10"/></svg> Discover Tables';
@@ -2537,7 +2537,7 @@ async function wfLoadLayerJobs(layer,stage){
       </div>`
     ).join('');
   }catch(e){
-    content.innerHTML='<div style="text-align:center;color:var(--red);padding:12px;">Error: '+e.message+'</div>';
+    content.innerHTML='<div style="text-align:center;color:var(--red);padding:12px;">Error: '+_escHtml(e.message)+'</div>';
   }
 }
 
@@ -3842,7 +3842,7 @@ async function cfgExTestAccess(layer){
       statusEl.innerHTML='<span style="font-size:10px;padding:3px 8px;border-radius:10px;background:#d1fae5;color:#059669;font-weight:600;">\u2713 Validated</span>';
       _cfgExLayerValidation[layer]=true;
     } else {
-      statusEl.innerHTML='<span style="font-size:10px;padding:3px 8px;border-radius:10px;background:#fee2e2;color:#dc2626;font-weight:600;">'+(d.error||'Failed')+'</span>';
+      statusEl.innerHTML='<span style="font-size:10px;padding:3px 8px;border-radius:10px;background:#fee2e2;color:#dc2626;font-weight:600;">'+_escHtml(d.error||'Failed')+'</span>';
       _cfgExLayerValidation[layer]=false;
     }
   }catch(e){
@@ -3994,11 +3994,11 @@ async function wfLayerSaveMapping(){
       // tables you've actually selected there.
       if(statusEl) statusEl.innerHTML='<span style="color:#059669;">✓ Mapping saved — check "Use Layer Mapping" in Quick Create to apply it to selected tables</span>';
     } else {
-      if(statusEl) statusEl.innerHTML='<span style="color:#dc2626;">⚠️ '+(sd.error||'Save failed')+'</span>';
+      if(statusEl) statusEl.innerHTML='<span style="color:#dc2626;">⚠️ '+_escHtml(sd.error||'Save failed')+'</span>';
     }
     setTimeout(()=>{if(statusEl) statusEl.textContent='';},5000);
   }catch(e){
-    if(statusEl) statusEl.innerHTML='<span style="color:#dc2626;">⚠️ '+e.message+'</span>';
+    if(statusEl) statusEl.innerHTML='<span style="color:#dc2626;">⚠️ '+_escHtml(e.message)+'</span>';
   }
 }
 window.wfLayerSaveMapping=wfLayerSaveMapping;

@@ -70,7 +70,9 @@ def generate_metadata_notebooks(
 
     catalog        = catalog        or cfg.get("catalogs", {}).get("bronze", {}).get("schemas", [""])[0] and "main"
     schema         = schema         or "default"
-    landing_path   = landing_path   or cfg.get("volume_path", "/mnt/landing")
+    landing_path   = landing_path   or cfg.get("volume_path") or ""
+    from security import check_landing_path
+    landing_path   = check_landing_path(landing_path)   # UC volume, never a DBFS mount
 
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
 
@@ -1306,6 +1308,15 @@ try:
             .saveAsTable(bronze_table))
         print(f"✅ Append → {{bronze_table}} ({{row_count:,}} rows)")
 
+    # Explicit retention (not engine defaults): 90 days of history and
+    # 30 days of time travel for audit, RESTORE and VACUUM. Idempotent.
+    try:
+        spark.sql(f"ALTER TABLE {{bronze_table}} SET TBLPROPERTIES ("
+                  "'delta.logRetentionDuration' = 'interval 90 days', "
+                  "'delta.deletedFileRetentionDuration' = 'interval 30 days')")
+    except Exception as _ret_e:
+        print(f"⚠️ Could not set retention properties on {{bronze_table}}: {{_ret_e}}")
+
     # ── Save Bronze DQ metrics (only after a successful write) ─────────
     try:
         dq_tbl = f"`{{CATALOG}}`.`dataquality`.`dq_metrics`"
@@ -1731,6 +1742,14 @@ try:
             .mode("append")
             .saveAsTable(silver_table))
         print(f"✅ Append → {{silver_table}} ({{final_count:,}} rows)")
+
+    # Explicit retention: 30 days of history, 7 days of time travel. Idempotent.
+    try:
+        spark.sql(f"ALTER TABLE {{silver_table}} SET TBLPROPERTIES ("
+                  "'delta.logRetentionDuration' = 'interval 30 days', "
+                  "'delta.deletedFileRetentionDuration' = 'interval 7 days')")
+    except Exception as _ret_e:
+        print(f"⚠️ Could not set retention properties on {{silver_table}}: {{_ret_e}}")
 except Exception as e:
     if restore_version is not None:
         try:
@@ -3119,6 +3138,10 @@ def _make_bronze(job):
             # (which clears a streaming table and re-reads its source files)
             # would wipe Bronze. Bronze is the system of record: never reset.
             "pipelines.reset.allowed": "false",
+            # Explicit retention (not engine defaults): 90 days of history
+            # and 30 days of time travel for audit, RESTORE and VACUUM.
+            "delta.logRetentionDuration": "interval 90 days",
+            "delta.deletedFileRetentionDuration": "interval 30 days",
         }},
     )
     @dlt.expect_or_drop("dq01_valid_landing_ts",   "__landing_ts IS NOT NULL")
@@ -3234,6 +3257,9 @@ def _make_silver(job):
         comment=f"Silver — cleansed & validated {{full}}",
         table_properties={{
             "quality": "silver",
+            # Explicit retention: 30 days of history, 7 days of time travel.
+            "delta.logRetentionDuration": "interval 30 days",
+            "delta.deletedFileRetentionDuration": "interval 7 days",
         }},
     )
     @dlt.expect_or_drop("dq01_valid_bronze_ts",    "__bronze_ts IS NOT NULL")

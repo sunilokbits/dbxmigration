@@ -741,7 +741,7 @@ async function discProfileOpen(tableName, schema){
     _discProfileCurrent = d.profile;
     _discRenderProfilePanel(d.profile);
   }catch(e){
-    panel.innerHTML = '<div style="padding:32px;color:#EF4444;">Error: '+e.message+'<br><br><button class="btn btn-ghost" onclick="discProfileClose()">Close</button></div>';
+    panel.innerHTML = '<div style="padding:32px;color:#EF4444;">Error: '+_he(e.message)+'<br><br><button class="btn btn-ghost" onclick="discProfileClose()">Close</button></div>';
   }
 }
 

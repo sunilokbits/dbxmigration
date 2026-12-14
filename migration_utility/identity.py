@@ -140,15 +140,23 @@ def _fetch_user_from_sdk() -> dict | None:
         except Exception as exc:
             logger.warning("User-token SDK current_user.me() failed: %s", exc)
 
-    # Fallback to SP client (will return SP identity — used only as last resort)
+    # Inside Databricks Apps the default SDK client authenticates as the app's
+    # service principal, so its current_user is never the person making the
+    # request. Without a forwarded user, there is no user: never fall back.
+    from security import on_databricks_apps
+    if on_databricks_apps():
+        return None
+
+    # Local development only: the default client is the developer's own
+    # CLI profile / PAT, so current_user is that developer.
     ws = _get_workspace_client()
     if ws is None:
         return None
     try:
         me = ws.current_user.me()
-        # Detect if this is the service principal (not a real user)
-        if me.display_name and "app-" in me.display_name:
-            logger.info("SDK returned service principal identity — skipping")
+        # A service principal (e.g. a CI profile) is not a person.
+        if "@" not in (me.user_name or "") or (me.display_name and "app-" in me.display_name):
+            logger.info("SDK returned a service principal identity — skipping")
             return None
         groups = [g.display for g in (me.groups or []) if g.display]
         return {
@@ -269,9 +277,8 @@ def get_current_user() -> dict | None:
     # Local development fallback -- never inside Databricks Apps, where an
     # unauthenticated request must not silently become this Admin user.
     dev_user = os.environ.get("DEV_USER_EMAIL")
-    # (Databricks Apps always injects DATABRICKS_APP_NAME / DATABRICKS_APP_PORT.)
-    on_apps = os.environ.get("DATABRICKS_APP_NAME") or os.environ.get("DATABRICKS_APP_PORT")
-    if dev_user and not on_apps:
+    from security import on_databricks_apps
+    if dev_user and not on_databricks_apps():
         user = {
             "email": dev_user,
             "display_name": os.environ.get("DEV_USER_NAME", dev_user.split("@")[0]),

@@ -93,6 +93,11 @@ def _resolve_flask_secret_key() -> str:
 app.secret_key = _resolve_flask_secret_key()
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_HTTPONLY"] = True
+# Databricks Apps is always served over HTTPS; a local http:// dev server
+# would drop a Secure cookie, so only set it there.
+app.config["SESSION_COOKIE_SECURE"] = bool(
+    os.environ.get("DATABRICKS_APP_NAME") or os.environ.get("DATABRICKS_APP_PORT")
+)
 
 # Register all blueprints
 app.register_blueprint(auth_bp)

@@ -442,3 +442,54 @@ def sql_user_token() -> str:
 def app_workspace_host() -> str:
     from config_cache import normalize_host
     return normalize_host(os.environ.get("DATABRICKS_HOST", ""))
+
+
+# ---------------------------------------------------------------------------
+# Runtime detection
+# ---------------------------------------------------------------------------
+
+def on_databricks_apps() -> bool:
+    """True inside Databricks Apps, which always injects these variables.
+
+    RUNNING_ON_DBX_APPS is deliberately not used: the local launch config sets
+    it too, so it cannot tell a laptop from the deployed app.
+    """
+    return bool(os.environ.get("DATABRICKS_APP_NAME") or os.environ.get("DATABRICKS_APP_PORT"))
+
+
+# ---------------------------------------------------------------------------
+# Landing path policy -- landing data must stay inside Unity Catalog
+# ---------------------------------------------------------------------------
+
+LANDING_PATH_HELP = ("Use a Unity Catalog volume such as /Volumes/<catalog>/<schema>/landing "
+                     "(or a UC external location URL).")
+
+
+def default_landing_path() -> str:
+    """Landing path to use when a request doesn't give one.
+
+    LANDING_PATH env, then the saved config's volume_path. Never a DBFS mount.
+    """
+    path = (os.environ.get("LANDING_PATH") or "").strip()
+    if not path:
+        try:
+            from config_cache import get_config
+            path = str((get_config() or {}).get("volume_path") or "").strip()
+        except Exception:
+            path = ""
+    return path
+
+
+def check_landing_path(path: str) -> str:
+    """Return `path` if Unity Catalog governs it, else raise ValueError.
+
+    DBFS mounts (/mnt/...) and DBFS root paths (dbfs:/..., /dbfs/...) sit
+    outside Unity Catalog: no grants, no lineage, no audit.
+    """
+    p = (path or "").strip()
+    if not p:
+        raise ValueError("A landing path is required. " + LANDING_PATH_HELP)
+    low = p.lower()
+    if low == "/mnt" or low.startswith(("/mnt/", "dbfs:", "/dbfs")):
+        raise ValueError(f"Landing path '{p}' is a DBFS location outside Unity Catalog. " + LANDING_PATH_HELP)
+    return p
