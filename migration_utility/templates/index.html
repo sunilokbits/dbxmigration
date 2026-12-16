@@ -4464,7 +4464,7 @@
 
         /* RCA Panel */
         #discRcaPanel{display:none;position:fixed;top:0;right:-520px;width:500px;height:100vh;background:var(--surface-1,#fff);border-left:1px solid var(--border);box-shadow:-4px 0 30px rgba(0,0,0,.15);z-index:1060;padding:24px 28px;overflow-y:auto;transition:right .3s cubic-bezier(.4,0,.2,1);}
-        #discRcaPanel.open{right:0;}
+        #discRcaPanel.open{right:0;display:block;}
         .disc-rca-header{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:16px;}
         .disc-rca-header h3{font-size:17px;font-weight:800;margin:0 8px 6px 0;color:var(--t1);}
         .disc-rca-close{background:none;border:none;width:32px;height:32px;border-radius:8px;font-size:18px;cursor:pointer;color:var(--t3);display:flex;align-items:center;justify-content:center;transition:all .2s;}
@@ -4481,6 +4481,78 @@
         .disc-rca-overlay{display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.3);z-index:999;}
         .disc-rca-overlay.open{display:block;}
 
+        /* Dependencies: BOM cell, RCA section, matrix, waves, insights */
+        .dep-cell{display:inline-flex;gap:3px;align-items:center;white-space:nowrap;}
+        .dep-pill{display:inline-block;padding:2px 5px;border-radius:5px;font-size:10px;font-weight:700;}
+        .dep-uses{background:#EFF6FF;color:#1D4ED8;} .dep-by{background:#F5F3FF;color:#6D28D9;}
+        .dep-wave{background:#F1F5F9;color:#334155;} .dep-cyc{background:#FEF2F2;color:#B91C1C;} .dep-miss{background:#FFFBEB;color:#92400E;}
+        .dep-zero{opacity:.45;}
+        .dep-rca-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:10px;}
+        .dep-rca-stats div{background:var(--surface-2,#F8FAFC);border:1px solid var(--border);border-radius:8px;padding:8px;text-align:center;}
+        .dep-rca-stats b{display:block;font-size:18px;color:var(--t1);} .dep-rca-stats span{font-size:10px;color:var(--t3);text-transform:uppercase;letter-spacing:.04em;}
+        .dep-sub{font-size:11px;font-weight:700;color:var(--t2);margin:12px 0 6px;}
+        .dep-list{display:flex;flex-direction:column;gap:4px;max-height:220px;overflow:auto;}
+        .dep-li{display:flex;align-items:center;gap:6px;padding:5px 8px;border:1px solid var(--border);border-radius:7px;font-size:12px;cursor:pointer;}
+        .dep-li:hover{background:#EFF6FF;border-color:#BFDBFE;}
+        .dep-li-name{font-weight:600;color:var(--t1);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+        .dep-kind{font-size:9px;font-weight:700;padding:1px 6px;border-radius:5px;text-transform:uppercase;}
+        .dk-r{background:#E0F2FE;color:#075985;} .dk-w{background:#FCE7F3;color:#9D174D;} .dk-x{background:#E0E7FF;color:#3730A3;}
+        .dk-f{background:#F3E8FF;color:#6B21A8;} .dk-k{background:#FEF3C7;color:#92400E;}
+        .dep-empty{font-size:12px;color:var(--t3);padding:6px 2px;}
+        .dep-warn{background:#FEF2F2;border:1px solid #FECACA;color:#991B1B;border-radius:8px;padding:8px 10px;font-size:12px;margin-bottom:8px;}
+        .dep-chip-miss{background:#FFFBEB !important;color:#92400E !important;border-color:#FDE68A !important;}
+        .dep-chip-ext{background:#F1F5F9 !important;color:#334155 !important;border-color:#CBD5E1 !important;}
+        .dep-bar-top{display:flex;align-items:center;gap:10px;}
+        .dep-tabs{display:inline-flex;background:var(--surface-2,#F1F5F9);border:1px solid var(--border);border-radius:10px;padding:3px;gap:2px;}
+        .dep-tab{border:none;background:none;padding:6px 14px;border-radius:8px;font-size:12px;font-weight:700;color:var(--t3);cursor:pointer;}
+        .dep-tab.on{background:#fff;color:#0369A1;box-shadow:0 1px 3px rgba(0,0,0,.08);}
+        .dep-chk{font-size:12px;color:var(--t2);display:inline-flex;align-items:center;gap:6px;white-space:nowrap;}
+        .disc-filters .dep-chk input{min-width:0;width:auto;padding:0;margin:0;box-shadow:none;}
+        .dep-legend{font-size:11px;color:var(--t3);display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;}
+        .dep-legend i{font-style:normal;font-weight:800;font-size:10px;padding:1px 6px;border-radius:4px;margin-left:6px;}
+        .dep-mx-wrap{max-height:560px;overflow:auto;border:1px solid var(--border);border-radius:12px;background:#fff;}
+        .dep-mx{border-collapse:separate;border-spacing:0;font-size:11px;}
+        .dep-mx th,.dep-mx td{border-right:1px solid #EEF2F7;border-bottom:1px solid #EEF2F7;}
+        .dep-mx thead th{position:sticky;top:0;background:#F8FAFC;z-index:2;}
+        .dep-mx-corner{left:0;z-index:4 !important;min-width:260px;text-align:left;vertical-align:bottom;padding:8px 10px;font-size:10px;color:var(--t3);font-weight:700;}
+        .dep-mx-col{height:170px;width:30px;min-width:30px;max-width:30px;vertical-align:bottom;padding:6px 0;}
+        .dep-mx-col div{writing-mode:vertical-rl;transform:rotate(180deg);white-space:nowrap;max-height:160px;overflow:hidden;text-overflow:ellipsis;margin:0 auto;font-weight:600;color:var(--t2);cursor:pointer;}
+        .dep-mx-col div:hover{color:#0369A1;}
+        .dep-mx-row{position:sticky;left:0;background:#fff;z-index:1;text-align:left;font-weight:600;padding:5px 10px;white-space:nowrap;max-width:320px;overflow:hidden;text-overflow:ellipsis;cursor:pointer;color:var(--t1);}
+        .dep-mx-row:hover{color:#0369A1;background:#F0F9FF;}
+        .dep-mx-w{display:inline-block;font-size:9px;font-weight:800;background:#F1F5F9;color:#475569;border-radius:4px;padding:0 4px;margin-right:6px;}
+        .dep-mx td{width:30px;height:24px;text-align:center;}
+        .dep-mx tbody tr:hover td{background:#F8FAFC;}
+        .dep-mx td.dep-mx-hit{font-weight:800;font-size:10px;}
+        .dep-mx .dep-mx-tot{font-weight:700;color:var(--t2);padding:0 8px;background:#F8FAFC;}
+        .dep-mx-foot td,.dep-mx-foot th{background:#F8FAFC;font-weight:700;color:var(--t3);}
+        .dep-cyc-i{color:#DC2626;font-weight:800;}
+        .dep-hint{font-size:12px;color:var(--t3);margin:10px 2px;}
+        .dep-waves{display:flex;gap:12px;overflow-x:auto;padding-bottom:6px;}
+        .dep-wave{flex:0 0 280px;background:var(--surface-2,#F8FAFC);border:1px solid var(--border);border-radius:12px;padding:12px;display:flex;flex-direction:column;}
+        .dep-wave-h{display:flex;justify-content:space-between;align-items:baseline;font-size:13px;color:var(--t1);}
+        .dep-wave-h span{font-size:11px;color:var(--t3);font-weight:600;}
+        .dep-wave-t{display:flex;flex-wrap:wrap;gap:4px;margin:8px 0;}
+        .dep-wt{font-size:10px;font-weight:700;background:#fff;border:1px solid var(--border);border-radius:6px;padding:2px 6px;color:var(--t2);}
+        .dep-wave-l{display:flex;flex-direction:column;gap:3px;max-height:340px;overflow:auto;}
+        .dep-wo{display:flex;align-items:center;gap:6px;background:#fff;border:1px solid var(--border);border-radius:7px;padding:4px 8px;font-size:11.5px;cursor:pointer;}
+        .dep-wo:hover{border-color:#7DD3FC;background:#F0F9FF;}
+        .dep-wo-n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;color:var(--t1);}
+        .dep-stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:10px;margin:12px 0;}
+        .dep-stat{background:#fff;border:1px solid var(--border);border-radius:10px;padding:12px;}
+        .dep-stat b{display:block;font-size:22px;line-height:1.1;} .dep-stat span{font-size:10px;color:var(--t3);font-weight:700;text-transform:uppercase;letter-spacing:.05em;}
+        .dep-ins-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;}
+        .dep-card{background:#fff;border:1px solid var(--border);border-radius:12px;padding:14px;min-width:0;}
+        .dep-card-h{font-size:12px;font-weight:800;color:var(--t1);text-transform:uppercase;letter-spacing:.05em;margin-bottom:10px;}
+        .dep-bar{display:grid;grid-template-columns:minmax(0,1fr) 120px 32px;gap:8px;align-items:center;font-size:12px;padding:3px 0;cursor:pointer;}
+        .dep-bar:hover .dep-bar-n{color:#0369A1;}
+        .dep-bar-n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;color:var(--t1);}
+        .dep-bar-t{height:8px;background:#F1F5F9;border-radius:4px;overflow:hidden;} .dep-bar-t i{display:block;height:100%;background:#0EA5E9;border-radius:4px;}
+        .dep-cyc-g{font-size:12px;margin-bottom:8px;line-height:2;}
+        .dep-scroll{max-height:240px;overflow:auto;}
+        .dep-tbl{width:100%;border-collapse:collapse;font-size:11.5px;} .dep-tbl th{text-align:left;font-size:10px;color:var(--t3);text-transform:uppercase;padding:4px 6px;border-bottom:1px solid var(--border);position:sticky;top:0;background:#fff;}
+        .dep-tbl td{padding:4px 6px;border-bottom:1px solid #F1F5F9;} .dep-tbl a{cursor:pointer;color:#0369A1;font-weight:600;}
+        @media(max-width:1100px){.dep-ins-grid{grid-template-columns:1fr;}}
         @media(max-width:1100px){.disc-kpi-row.r8{grid-template-columns:repeat(4,1fr);} .disc-charts-row{grid-template-columns:1fr;}}
         @media(max-width:768px){.disc-kpi-row.r8{grid-template-columns:repeat(2,1fr);} .disc-kpi-row.r4{grid-template-columns:repeat(2,1fr);} #discRcaPanel{width:100%;}}
       </style>
@@ -4583,12 +4655,55 @@
           <select id="discFilterType" onchange="_discRenderBOM()"><option value="all">All Types</option><option value="stored_procedure">Stored Procedures</option><option value="view">Views</option><option value="udf">UDFs</option><option value="table">Tables</option></select>
           <select id="discFilterTier" onchange="_discRenderBOM()"><option value="all">All Tiers</option><option value="Simple">Simple</option><option value="Moderate">Moderate</option><option value="Complex">Complex</option><option value="Very Complex">Very Complex</option></select>
           <select id="discFilterRisk" onchange="_discRenderBOM()"><option value="all">All Risk</option><option value="Low">Low</option><option value="Medium">Medium</option><option value="High">High</option><option value="Critical">Critical</option></select>
+          <select id="discFilterDeps" onchange="_discRenderBOM()" title="Filter by dependencies"><option value="all">All Dependencies</option><option value="uses">Uses other objects</option><option value="used_by">Used by other objects</option><option value="standalone">No dependencies</option><option value="cycle">Circular dependency</option><option value="missing">Refs not found</option></select>
         </div>
         <div class="disc-bom-wrap">
           <table class="disc-bom">
-            <thead><tr><th>#</th><th>Object Name</th><th>Type</th><th>Lines</th><th>Params / Cols</th><th>Tbl Refs / Rows</th><th>Score</th><th>Tier</th><th>Effort</th><th>Risk</th><th>Readiness</th><th></th></tr></thead>
+            <thead><tr><th>#</th><th>Object Name</th><th>Type</th><th>Lines</th><th>Params / Cols</th><th>Tbl Refs / Rows</th><th>Score</th><th>Tier</th><th>Effort</th><th>Risk</th><th>Readiness</th><th title="↳ uses · ↰ used by · W = migration wave · ⟳ circular · ? not found">Dependencies</th><th></th></tr></thead>
             <tbody id="discBomBody"></tbody>
           </table>
+        </div>
+
+        <!-- 4b. Dependency Matrix · Migration Waves · Insights -->
+        <div id="depSection">
+        <div class="disc-sec-hdr">
+          <div class="disc-sec-dot" style="background:#0EA5E9;"></div>
+          <div class="disc-sec-title" style="color:#0EA5E9;">Dependency Matrix</div>
+          <div class="disc-sec-line"></div>
+          <span id="depNote" style="font-size:11px;color:var(--t3);font-weight:600;">Run a scan to see dependencies</span>
+        </div>
+        <div class="dep-bar-top">
+          <div class="dep-tabs">
+            <button class="dep-tab on" data-tab="matrix" onclick="discDepTab('matrix')">Matrix</button>
+            <button class="dep-tab" data-tab="waves" onclick="discDepTab('waves')">Migration Waves</button>
+            <button class="dep-tab" data-tab="insights" onclick="discDepTab('insights')">Insights</button>
+          </div>
+          <button class="disc-export-btn" onclick="discExportDeps()" style="margin-left:auto;">
+            <svg viewBox="0 0 24 24" style="width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            Export Dependencies
+          </button>
+        </div>
+        <div id="depPane-matrix">
+          <div class="disc-filters" style="margin-top:10px;">
+            <input type="text" id="depSearch" placeholder="🔍  Find an object or dependency…" oninput="_discRenderDeps()">
+            <select id="depRowType" onchange="_discRenderDeps()" title="Rows: objects that use others">
+              <option value="code">Rows: procs, views &amp; functions</option><option value="all">Rows: all types</option>
+              <option value="stored_procedure">Rows: stored procedures</option><option value="view">Rows: views</option>
+              <option value="udf">Rows: functions</option><option value="table">Rows: tables (foreign keys)</option>
+            </select>
+            <select id="depColType" onchange="_discRenderDeps()" title="Columns: what they depend on">
+              <option value="all">Columns: all types</option><option value="table">Columns: tables</option>
+              <option value="view">Columns: views</option><option value="udf">Columns: functions</option>
+              <option value="stored_procedure">Columns: stored procedures</option>
+            </select>
+            <label class="dep-chk"><input type="checkbox" id="depOnlyLinked" checked onchange="_discRenderDeps()"> Only objects with dependencies</label>
+            <span class="dep-legend"><i class="dk-r">R</i> reads <i class="dk-w">W</i> writes <i class="dk-x">X</i> executes <i class="dk-f">ƒ</i> function <i class="dk-k">FK</i> foreign key</span>
+          </div>
+          <div id="depMatrixCount" style="font-size:11px;color:var(--t3);font-weight:600;margin:6px 2px;"></div>
+          <div class="dep-mx-wrap"><div id="depMatrix"></div></div>
+        </div>
+        <div id="depPane-waves" style="display:none;"><div id="depWaves"></div></div>
+        <div id="depPane-insights" style="display:none;"><div id="depInsights"></div></div>
         </div>
 
         <!-- 5. Charts -->
@@ -4620,10 +4735,15 @@
             <svg id="discGraphSvg"></svg>
           </div>
           <div class="disc-graph-legend">
-            <div class="disc-graph-legend-item"><div class="disc-graph-legend-dot" style="background:#6366F1;"></div> Stored Procedure</div>
-            <div class="disc-graph-legend-item"><div class="disc-graph-legend-dot" style="background:#0EA5E9;"></div> View</div>
-            <div class="disc-graph-legend-item"><div class="disc-graph-legend-dot" style="background:#8B5CF6;"></div> UDF</div>
-            <div class="disc-graph-legend-item"><div class="disc-graph-legend-dot" style="background:#A0AEC0;"></div> Table</div>
+            <div class="disc-graph-legend-item"><div class="disc-graph-legend-dot" style="background:#3182ce;"></div> Stored Procedure</div>
+            <div class="disc-graph-legend-item"><div class="disc-graph-legend-dot" style="background:#38a169;"></div> View</div>
+            <div class="disc-graph-legend-item"><div class="disc-graph-legend-dot" style="background:#805ad5;"></div> UDF</div>
+            <div class="disc-graph-legend-item"><div class="disc-graph-legend-dot" style="background:#D97706;"></div> Table</div>
+            <div class="disc-graph-legend-item" style="margin-top:4px;"><span style="width:14px;border-top:2px solid #94A3B8;"></span> reads</div>
+            <div class="disc-graph-legend-item"><span style="width:14px;border-top:2px solid #DB2777;"></span> writes</div>
+            <div class="disc-graph-legend-item"><span style="width:14px;border-top:2px dashed #4F46E5;"></span> executes / calls</div>
+            <div class="disc-graph-legend-item"><span style="width:14px;border-top:2px dotted #D97706;"></span> foreign key</div>
+            <label class="disc-graph-legend-item" style="margin-top:4px;cursor:pointer;"><input type="checkbox" id="discGraphLinked" checked onchange="_discRenderGraph()" style="margin:0;"> Linked objects only</label>
           </div>
         </div>
 
@@ -4684,7 +4804,8 @@
 <script src="/api/v1/sources/registry.js"></script>
 <script src="/static/sources.js?v=1"></script>
 <script src="/static/main.js?v=11122026m"></script>
-<script src="/static/discovery.js?v=35"></script>
+<script src="/static/discovery.js?v=36"></script>
+<script src="/static/discovery-deps.js?v=1"></script>
 
 <!-- Post-diagnostic: runs AFTER the main script to verify & add fallback listeners -->
 <script src="/static/charts.js?v=19"></script>

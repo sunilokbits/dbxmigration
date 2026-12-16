@@ -6,6 +6,7 @@ from flask import Blueprint, request, jsonify, Response
 from .auth import login_required
 from log_config import get_logger
 import discovery_agent as da
+import dependency_analysis as dep
 import data_profiler as dp
 
 logger = get_logger(__name__)
@@ -88,8 +89,14 @@ def discovery_scan():
         # Sort by complexity score descending
         analyses.sort(key=lambda a: a["complexity_score"], reverse=True)
 
+        try:
+            dep_summary = dep.resolve_dependencies(analyses)
+        except Exception:
+            # Dependencies are an extra: never fail the scan because of them
+            logger.exception("Dependency resolution failed")
+            dep_summary = None
         graph = da.build_dependency_graph(analyses)
-        report = da.generate_discovery_report(analyses, graph)
+        report = da.generate_discovery_report(analyses, graph, dep_summary)
 
         _discovery_cache = {
             "report": report,
@@ -227,6 +234,23 @@ def discovery_export_bom():
         csv_str,
         mimetype="text/csv",
         headers={"Content-Disposition": "attachment; filename=discovery_bom.csv"},
+    )
+
+
+@discovery_bp.route("/discovery/export/dependencies", methods=["GET"])
+@login_required
+def discovery_export_dependencies():
+    """Download the dependency list (object -> dependency) as CSV."""
+    _load_cache()
+    if not _discovery_cache:
+        return jsonify({"success": False, "error": "No scan results."})
+    analyses = _discovery_cache.get("analyses", [])
+    if analyses and "depends_on" not in analyses[0]:
+        return jsonify({"success": False, "error": "Run the scan again to work out dependencies."}), 409
+    return Response(
+        dep.dependency_csv(analyses),
+        mimetype="text/csv",
+        headers={"Content-Disposition": "attachment; filename=discovery_dependencies.csv"},
     )
 
 

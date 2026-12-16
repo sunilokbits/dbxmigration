@@ -13,6 +13,10 @@ import io
 import json
 from datetime import datetime
 
+from log_config import get_logger
+
+logger = get_logger(__name__)
+
 # ── Construct detection regex patterns ──
 _RE_CTE        = re.compile(r'\bWITH\s+\w+\s+AS\s*\(', re.I)
 _RE_CURSOR     = re.compile(r'\bDECLARE\s+\w+\s+CURSOR\b', re.I)
@@ -540,6 +544,7 @@ def analyse_table_object(name: str, ddl: str, column_count: int = 0,
     return {
         'name':              name,
         'object_type':       'table',
+        'code':              code,
         'line_count':        line_count,
         'param_count':       0,
         'column_count':      column_count,
@@ -596,23 +601,34 @@ def build_dependency_graph(analyses: list) -> dict:
             'score':    a['complexity_score'],
             'color':    _TYPE_COLORS.get(a['object_type'], '#718096'),
             'tierColor': _TIER_COLORS.get(a['complexity_tier'], '#718096'),
+            'wave':     a.get('migration_wave'),
+            'in_cycle': a.get('in_cycle', False),
         })
 
-        # Edge: this object calls another object via EXEC
+        if 'depends_on' in a:
+            # Resolved by dependency_analysis (schema-aware, all object types)
+            for d in a['depends_on']:
+                edges.append({
+                    'source': a['name'],
+                    'target': d['name'],
+                    'type':   'calls' if 'calls' in d['kinds'] else (d['kinds'][0] if d['kinds'] else 'references'),
+                    'kinds':  d['kinds'],
+                })
+            continue
+
+        # Fallback for results without resolved dependencies
         for ref in a.get('object_references', []):
             if ref.lower() in name_set:
                 edges.append({
                     'source': a['name'],
-                    'target': ref,
+                    'target': name_set[ref.lower()]['name'],
                     'type':   'calls',
                 })
-
-        # Edge: this object references a table that is also a view name
         for tref in a.get('table_references', []):
             if tref.lower() in name_set and tref.lower() != a['name'].lower():
                 edges.append({
                     'source': a['name'],
-                    'target': tref,
+                    'target': name_set[tref.lower()]['name'],
                     'type':   'references',
                 })
 
@@ -1026,36 +1042,59 @@ def scan_live_source(source_config: dict, schema_filter: str = "") -> list:
     except Exception:
         pass
 
-    # Dependency info from sys.sql_expression_dependencies
-    dep_map = {}
+    # Dependency info from the catalog, schema-qualified so it matches scanned
+    # names like Sales.SalesOrderHeader. dependency_analysis resolves it.
+    live_deps = {}   # referencing "schema.name" (lower) -> [dep, ...]
     try:
         cursor.execute("""
-            SELECT OBJECT_NAME(referencing_id) AS referencing,
-                   COALESCE(referenced_entity_name, '') AS referenced
-            FROM   sys.sql_expression_dependencies
-            WHERE  referencing_id IS NOT NULL
-              AND  referenced_entity_name IS NOT NULL
+            SELECT OBJECT_SCHEMA_NAME(d.referencing_id) + '.' + OBJECT_NAME(d.referencing_id),
+                   d.referenced_server_name, d.referenced_database_name,
+                   COALESCE(d.referenced_schema_name, OBJECT_SCHEMA_NAME(d.referenced_id)),
+                   d.referenced_entity_name,
+                   o.type,
+                   CASE WHEN d.referenced_id IS NULL THEN 0 ELSE 1 END
+            FROM   sys.sql_expression_dependencies d
+            LEFT JOIN sys.objects o ON o.object_id = d.referenced_id
+            WHERE  d.referencing_minor_id = 0
+              AND  d.referenced_entity_name IS NOT NULL
+              AND  d.referencing_class = 1
         """)
         for row in cursor.fetchall():
-            dep_map.setdefault(row[0], []).append(row[1])
-    except Exception:
-        pass
+            if not row[0]:
+                continue
+            # A cross-database/linked-server ref has no local referenced_id; that's
+            # not a broken ref. An unqualified local ref with no id is ambiguous
+            # (deferred name resolution), so only mark it broken when schema-bound.
+            local_missing = not row[1] and not row[2] and not row[6] and bool(row[3])
+            live_deps.setdefault(row[0].lower(), []).append({
+                'server': row[1] or '', 'database': row[2] or '',
+                'schema': row[3] or '', 'name': row[4],
+                'type': (row[5] or '').strip(),
+                'exists': False if local_missing else None,
+            })
+    except Exception as e:
+        logger.info("Live dependency lookup skipped: %s", str(e)[:200])
+
+    fk_parents = {}  # child "schema.table" (lower) -> [parent "schema.table", ...]
+    try:
+        cursor.execute("""
+            SELECT DISTINCT
+                   OBJECT_SCHEMA_NAME(fk.parent_object_id) + '.' + OBJECT_NAME(fk.parent_object_id),
+                   OBJECT_SCHEMA_NAME(fk.referenced_object_id) + '.' + OBJECT_NAME(fk.referenced_object_id)
+            FROM   sys.foreign_keys fk
+        """)
+        for row in cursor.fetchall():
+            if row[0] and row[1]:
+                fk_parents.setdefault(row[0].lower(), []).append(row[1])
+    except Exception as e:
+        logger.info("Foreign-key lookup skipped: %s", str(e)[:200])
 
     conn.close()
 
     analyses = []
     for obj_type, obj_name, obj_code in objects:
         a = analyse_sql_object(obj_name, obj_type, obj_code)
-        # Enrich with live dependency data (dep_map is keyed by bare object name)
-        bare_name = obj_name.rsplit('.', 1)[-1]
-        if bare_name in dep_map:
-            extra_refs = [r for r in dep_map[bare_name] if r.lower() != bare_name.lower()]
-            existing = set(r.lower() for r in a['object_references'])
-            for r in extra_refs:
-                if r.lower() not in existing:
-                    a['object_references'].append(r)
-                    existing.add(r.lower())
-            a['obj_ref_count'] = len(a['object_references'])
+        a['live_dependencies'] = live_deps.get(obj_name.lower(), [])
         analyses.append(a)
 
     # Analyse tables
@@ -1066,6 +1105,7 @@ def scan_live_source(source_config: dict, schema_filter: str = "") -> list:
             has_triggers=trig, index_count=idx_cnt,
             fk_count=fk_cnt, check_count=chk_cnt,
         )
+        a['fk_references'] = fk_parents.get(qualified_name.lower(), [])
         analyses.append(a)
 
     return analyses
@@ -1104,7 +1144,7 @@ def scan_static_objects() -> list:
 # ─────────────────────────────────────────────────────────────────────────────
 #  REPORT GENERATION: SUMMARY
 # ─────────────────────────────────────────────────────────────────────────────
-def generate_discovery_report(analyses: list, dep_graph: dict = None) -> dict:
+def generate_discovery_report(analyses: list, dep_graph: dict = None, dep_summary: dict = None) -> dict:
     """
     Aggregate analyses into a summary report dict.
     """
@@ -1142,6 +1182,7 @@ def generate_discovery_report(analyses: list, dep_graph: dict = None) -> dict:
         'avg_complexity_score': avg_score,
         'readiness_pct':    readiness_pct,
         'dependency_graph': dep_graph,
+        'dependency_summary': dep_summary,
         'objects':          analyses,
     }
 
@@ -1157,6 +1198,8 @@ def generate_bom_csv(analyses: list) -> str:
         'Object Name', 'Type', 'Lines', 'Parameters', 'Tables Referenced',
         'Objects Referenced', 'Complexity Score', 'Tier', 'Effort (hrs)',
         'Effort Points', 'Risk Level', 'Readiness', 'Unsupported Flags',
+        'Depends On', 'Used By', 'Not Found / External Refs', 'Migration Wave',
+        'Impacted Objects', 'Circular Dependency',
         'SQL CREATE Statement',
     ])
     for a in analyses:
@@ -1174,6 +1217,12 @@ def generate_bom_csv(analyses: list) -> str:
             a['risk_level'],
             a['migration_readiness'],
             '; '.join(a.get('unsupported_flags', [])),
+            '; '.join(d['name'] for d in a.get('depends_on', [])),
+            '; '.join(d['name'] for d in a.get('used_by', [])),
+            '; '.join([m['name'] for m in a.get('missing_refs', [])] + [e['name'] for e in a.get('external_refs', [])]),
+            a.get('migration_wave', ''),
+            a.get('impact_count', ''),
+            'Yes' if a.get('in_cycle') else '',
             ' ' + (a.get('code', '') or '').replace('\r\n', ' ').replace('\n', ' ').replace('\r', ' ').strip()[:500],
         ])
     # Add UTF-8 BOM so Excel displays characters correctly
@@ -1210,6 +1259,8 @@ def generate_html_report(report: dict) -> str:
   <td>{_h(a['effort_hours'])}h</td>
   <td><span class="tag {risk_cls.get(a['risk_level'],'')}">{_h(a['risk_level'])}</span></td>
   <td><span class="tag {ready_cls.get(a['migration_readiness'],'')}">{_h(a['migration_readiness'])}</span></td>
+  <td>{len(a.get('depends_on', []))} / {len(a.get('used_by', []))}</td>
+  <td>{a.get('migration_wave', '-')}</td>
 </tr>\n"""
 
     # Build RCA section
@@ -1225,6 +1276,28 @@ def generate_html_report(report: dict) -> str:
     by_tier = report.get('by_tier', {})
     by_risk = report.get('by_risk', {})
     by_type = report.get('by_type', {})
+
+    # Dependency section (waves, circular groups, refs not found)
+    dep = report.get('dependency_summary') or {}
+    dep_html = ''
+    if dep:
+        dep_html += (f'<p>{dep.get("edge_count", 0)} dependency links across '
+                     f'{dep.get("objects_with_deps", 0)} objects · {dep.get("wave_count", 0)} migration waves · '
+                     f'{len(dep.get("cycles", []))} circular groups · {len(dep.get("missing", []))} references not found</p>')
+        dep_html += '<table><thead><tr><th>Wave</th><th>Objects</th><th>Story Points</th><th>Objects in wave</th></tr></thead><tbody>'
+        for w in dep.get('waves', []):
+            names = ', '.join(_h(o['name']) for o in w.get('objects', [])[:40])
+            more = f' … +{w["count"] - 40} more' if w.get('count', 0) > 40 else ''
+            dep_html += f'<tr><td><strong>Wave {w["wave"]}</strong></td><td>{w["count"]}</td><td>{w["effort_points"]}</td><td>{names}{more}</td></tr>'
+        dep_html += '</tbody></table>'
+        if dep.get('cycles'):
+            dep_html += '<h3 style="margin-top:16px">Circular dependencies</h3><ul>' + ''.join(
+                f'<li>{" ↔ ".join(_h(n) for n in grp)}</li>' for grp in dep['cycles']) + '</ul>'
+        if dep.get('missing'):
+            dep_html += ('<h3 style="margin-top:16px">References not found in this scan</h3><table><thead><tr>'
+                         '<th>Object</th><th>Reference</th><th>Status</th></tr></thead><tbody>' + ''.join(
+                f'<tr><td>{_h(m["object"])}</td><td>{_h(m["ref"])}</td><td>{_h(m["status"])}</td></tr>'
+                for m in dep['missing'][:300]) + '</tbody></table>')
 
     html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -1280,9 +1353,10 @@ footer{{text-align:center;padding:24px;font-size:11px;color:#718096;border-top:1
 </div>
 <h2>Bill of Materials</h2>
 <div style="overflow-x:auto"><table>
-<thead><tr><th>Object</th><th>Type</th><th>Lines</th><th>Params/Cols</th><th>Tbl Refs/Rows</th><th>Score</th><th>Tier</th><th>Effort</th><th>Risk</th><th>Readiness</th></tr></thead>
+<thead><tr><th>Object</th><th>Type</th><th>Lines</th><th>Params/Cols</th><th>Tbl Refs/Rows</th><th>Score</th><th>Tier</th><th>Effort</th><th>Risk</th><th>Readiness</th><th>Uses / Used by</th><th>Wave</th></tr></thead>
 <tbody>{bom_rows}</tbody>
 </table></div>
+{'<h2>Dependencies &amp; Migration Waves</h2>' + dep_html if dep_html else ''}
 <h2>Root Cause Analysis — Why Objects Are Complex</h2>
 {rca_html if rca_html else '<p style="color:#718096;">All objects are simple — no blocking constructs detected.</p>'}
 </div>
