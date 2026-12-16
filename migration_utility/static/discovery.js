@@ -212,6 +212,7 @@ function _discRender(){
   if(!_discReport) return;
   _discRenderKPI();
   _discRenderBOM();
+  _discRenderDeps();
   _discRenderCharts();
   _discRenderGraph();
 }
@@ -248,8 +249,10 @@ function _discRenderBOM(){
   const fTier = G('discFilterTier')?.value || 'all';
   const fRisk = G('discFilterRisk')?.value || 'all';
   const search = (G('discSearch')?.value || '').toLowerCase();
+  const fDep  = G('discFilterDeps')?.value || 'all';
 
   let filtered = objs.filter(a => {
+    if(fDep !== 'all' && !_discDepMatch(a, fDep)) return false;
     if(fType !== 'all' && a.object_type !== fType) return false;
     if(fTier !== 'all' && a.complexity_tier !== fTier) return false;
     if(fRisk !== 'all' && a.risk_level !== fRisk) return false;
@@ -282,6 +285,7 @@ function _discRenderBOM(){
     <td>${_he(a.effort_hours)}h</td>
     <td><span class="disc-tag ${riskCls[a.risk_level]||''}">${_he(a.risk_level)}</span></td>
     <td><span class="disc-tag ${readCls[a.migration_readiness]||''}">${_he(a.migration_readiness)}</span></td>
+    <td>${_discDepCell(a)}</td>
     <td><button style="background:none;border:none;cursor:pointer;font-size:14px;padding:2px 6px;" title="View RCA Details" onclick="event.stopPropagation();discShowRCA('${_he(a.name)}')">🔍</button></td>
   </tr>`}).join('');
 }
@@ -374,11 +378,20 @@ function _discRenderGraph(){
   if(!container || typeof d3 === 'undefined') return;
   container.innerHTML = '';
 
-  const graph = _discReport.dependency_graph;
+  let graph = _discReport.dependency_graph;
   if(!graph || !graph.nodes || graph.nodes.length === 0) {
     container.innerHTML = '<text x="50%" y="50%" text-anchor="middle" fill="#718096" font-size="13">No dependency data — run a scan first</text>';
     return;
   }
+
+  // Work on copies (d3 mutates them); optionally hide objects with no links
+  const _id = v => (v && typeof v === 'object') ? v.id : v;
+  const allEdges = graph.edges.map(e => ({...e, source:_id(e.source), target:_id(e.target)}));
+  const linked = new Set(); allEdges.forEach(e => { linked.add(e.source); linked.add(e.target); });
+  const onlyLinked = G('discGraphLinked') ? G('discGraphLinked').checked : true;
+  let nodes = graph.nodes.map(nd => ({...nd}));
+  if(onlyLinked && linked.size) nodes = nodes.filter(nd => linked.has(nd.id));
+  graph = {nodes, edges: allEdges};
 
   // Size the canvas larger than the viewport so graph has room to breathe + becomes scrollable
   const n = graph.nodes.length;
@@ -409,13 +422,18 @@ function _discRenderGraph(){
     .force('center', d3.forceCenter(width/2, height/2))
     .force('collision', d3.forceCollide(30));
 
+  const _k = e => e.kinds || [e.type];
+  const _ecol = e => { const k=_k(e); return k.includes('writes') ? '#DB2777' : (k.includes('calls')||k.includes('uses_function')) ? '#4F46E5' : k.includes('foreign_key') ? '#D97706' : '#94A3B8'; };
+  const _edash = e => { const k=_k(e); return (k.includes('calls')||k.includes('uses_function')) ? '6 3' : k.includes('foreign_key') ? '2 3' : null; };
   const link = svg.append('g')
     .selectAll('line')
     .data(graph.edges)
     .join('line')
-    .attr('stroke','#a0aec0')
+    .attr('stroke', _ecol)
     .attr('stroke-width',1.5)
+    .attr('stroke-dasharray', _edash)
     .attr('marker-end','url(#arrowhead)');
+  link.append('title').text(e => `${_id(e.source)} → ${_id(e.target)} (${_k(e).join(', ').replace(/_/g,' ')})`);
 
   const node = svg.append('g')
     .selectAll('g')
@@ -430,10 +448,12 @@ function _discRenderGraph(){
   node.append('circle')
     .attr('r', d => 8 + Math.min(d.score / 5, 12))
     .attr('fill', d => d.color)
-    .attr('stroke', d => d.tierColor)
-    .attr('stroke-width', 2.5)
+    .attr('stroke', d => d.in_cycle ? '#DC2626' : d.tierColor)
+    .attr('stroke-width', d => d.in_cycle ? 3.5 : 2.5)
+    .attr('stroke-dasharray', d => d.in_cycle ? '4 2' : null)
     .attr('cursor','pointer')
     .on('click', (e, d) => discShowRCA(d.id));
+  node.select('circle').append('title').text(d => `${d.id} · ${d.type.replace('_',' ')}${d.wave?' · wave '+d.wave:''}${d.in_cycle?' · circular dependency':''}`);
 
   node.append('text')
     .text(d => d.label.length > 20 ? d.label.substring(0,18)+'…' : d.label)
@@ -575,8 +595,10 @@ function discShowRCA(name){
     html += '</tbody></table>';
   }
 
-  // Table references
-  if(obj.table_references && obj.table_references.length > 0){
+  // Dependencies (resolved) — falls back to raw table refs for older scans
+  if(obj.depends_on){
+    html += _discRcaDeps(obj);
+  } else if(obj.table_references && obj.table_references.length > 0){
     html += '<h4>Referenced Tables</h4><div class="disc-rca-refs">' + obj.table_references.map(t=>`<span class="disc-ref-chip">${_he(t)}</span>`).join('') + '</div>';
   }
 
