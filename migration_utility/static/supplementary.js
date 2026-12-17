@@ -20,21 +20,23 @@
 /* ═══════ Accelerator Video — narrated MP4 (static/video) with chapters ═══════ */
 (function(){try{
 var _chapters=[
-  {t:0,     title:'Introduction'},
+  {t:0.0,   title:'Introduction'},
   {t:6.7,   title:'The migration challenge'},
   {t:21.8,  title:'The trust gap'},
   {t:29.1,  title:'Insight Migration Studio'},
   {t:39.7,  title:'Six connected capabilities'},
   {t:53.2,  title:'Discover & connect sources'},
   {t:71.4,  title:'Convert legacy SQL'},
-  {t:81.0,  title:'One Databricks Job per table'},
-  {t:98.2,  title:'Parallel & isolated runs'},
-  {t:110.0, title:'Landing → Bronze → Silver'},
-  {t:125.5, title:'Reconciliation'},
-  {t:137.9, title:'Observe, govern & Genie'},
-  {t:148.7, title:'The Migration Studio difference'},
-  {t:161.4, title:'Outcomes'},
-  {t:170.8, title:'Built on Databricks'}
+  {t:81.0,  title:'Validate before deploy'},
+  {t:97.1,  title:'One Databricks Job per table'},
+  {t:114.2, title:'Parallel & isolated runs'},
+  {t:126.1, title:'Landing → Bronze → Silver'},
+  {t:141.6, title:'Reconciliation'},
+  {t:153.9, title:'Observe, govern & Genie'},
+  {t:164.8, title:'FinOps: migration costs'},
+  {t:176.4, title:'The Migration Studio difference'},
+  {t:189.1, title:'Outcomes'},
+  {t:198.5, title:'Built on Databricks'}
 ];
 var _active=-1;
 function _v(){return document.getElementById('accelVideo');}

@@ -28,7 +28,7 @@ class TestAcceleratorVideo(unittest.TestCase):
         js = open(os.path.join(HERE, "static", "supplementary.js"), encoding="utf-8").read()
         a = js.index("Accelerator Video — narrated MP4")
         block = js[a:js.index("Supplementary video module error", a)]
-        self.assertEqual(len(re.findall(r"\{t:[\d.]+,\s*title:", block)), 15)
+        self.assertEqual(len(re.findall(r"\{t:[\d.]+,\s*title:", block)), 17)
         self.assertNotIn("speechSynthesis", block)
         for fn in ("openAcceleratorVideo", "closeAcceleratorVideo", "seekToChapter"):
             self.assertIn(f"window.{fn}=", block)
