@@ -222,7 +222,7 @@ class TestRangeRoutes(unittest.TestCase):
         self.assertEqual((d["success"], d["period_label"], d["mode"]), (True, "2026-03-01 to 2026-03-10", "estimate"))
         self.assertEqual(d["totals"]["cost"], 2.7)                          # 1.5 h x 4 DBU/h x $0.45
         self.assertTrue(d["ai"]["measured"])
-        hist = [s for s in self.sql if "wf_run_history" in s][0]
+        hist = [s for s in self.sql if "wf_run_history" in s and "rows_n" not in s][0]
         self.assertIn("BETWEEN DATE'2026-03-01' AND DATE'2026-03-10'", hist)
 
     def test_invalid_range_is_rejected(self, *_):
@@ -236,7 +236,7 @@ class TestRangeRoutes(unittest.TestCase):
             b = self.client.get("/api/v1/finops/summary?days=365").get_json()
             c = self.client.get("/api/v1/finops/summary?days=30").get_json()
         self.assertEqual((a["period_label"], b["period_label"], c["period_label"]), ("last 30 days", "last 365 days", "last 30 days"))
-        self.assertEqual(len([s for s in self.sql if "wf_run_history" in s]), 2)    # third call was a cache hit
+        self.assertEqual(len([s for s in self.sql if "wf_run_history" in s and "rows_n" not in s]), 2)    # third call was a cache hit
 
     def test_fresh_token_bypasses_an_older_cache_entry(self, *_):
         import routes.finops as rf
@@ -246,7 +246,7 @@ class TestRangeRoutes(unittest.TestCase):
             rf._CACHE[key] = (rf._CACHE[key][0] - 60, rf._CACHE[key][1])      # entry from another worker, 1 min old
             self.client.get(f"/api/v1/finops/summary?days=30&fresh={d['cached_at'] - 30}")
             self.client.get("/api/v1/finops/summary?days=30&refresh=1")
-        self.assertEqual(len([s for s in self.sql if "wf_run_history" in s]), 3)
+        self.assertEqual(len([s for s in self.sql if "wf_run_history" in s and "rows_n" not in s]), 3)
 
     def test_genie_ask_uses_the_range_sent_with_the_question(self, *_):
         captured = {}

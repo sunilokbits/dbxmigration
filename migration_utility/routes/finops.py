@@ -102,6 +102,22 @@ def _ai_summary(uc, wh, cat, sch, period, assumptions) -> dict:
         return fo.summarize_ai(mem["rows"], assumptions, "app memory (since restart)", note)
 
 
+def _volume(uc, wh, cat, sch, period, summary) -> None:
+    """Rows migrated (run history) and columns (saved source discovery); best effort."""
+    vol, cols, notes = [], [], []
+    try:
+        vol = _rows(uc, fo.volume_sql(cat, sch, period), wh)
+    except Exception as e:
+        if not _missing(e):
+            notes.append(f"rows unavailable ({str(e)[:120]})")
+    try:
+        cols = _rows(uc, fo.columns_sql(cat, sch), wh)
+    except Exception as e:
+        notes.append("no saved source discovery, so column counts are unavailable" if _missing(e)
+                     else f"columns unavailable ({str(e)[:120]})")
+    fo.attach_volume(summary, vol, cols, "; ".join(notes))
+
+
 def build_summary(period, mode: str, assumptions: dict, fresh_after: float = 0.0) -> dict:
     period = fo._as_period(period)
     host, token, cat, sch = _ctx()
@@ -135,6 +151,7 @@ def build_summary(period, mode: str, assumptions: dict, fresh_after: float = 0.0
             else:
                 raise
         summary = fo.summarize_runs(rows, assumptions, period)
+    _volume(uc, wh, cat, sch, period, summary)
     summary["ai"] = _ai_summary(uc, wh, cat, sch, period, assumptions)
     summary["billing_access"] = billing
     summary["source"] = f"{cat}.{sch}.wf_run_history" if summary["mode"] == "estimate" else "system.billing.usage"
