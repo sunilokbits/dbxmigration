@@ -71,6 +71,8 @@ _UNSUPPORTED_DTYPES_RE = [
     (re.compile(r'\browversion\b', re.I),   'ROWVERSION — auto-generated; drops during migration, not needed in Delta'),
     (re.compile(r'\]\s+xml\b|\bxml\s+(?:null|not\s+null)', re.I), 'XML — store as STRING in Delta; XQuery logic must be rewritten'),
     (re.compile(r'\bcursor\b(?!\s+for)', re.I), 'CURSOR type — not applicable in Delta tables'),
+    (re.compile(r'\]\s+(?:variant|object|array)\b', re.I), 'VARIANT/OBJECT/ARRAY — semi-structured; map to Databricks VARIANT, STRUCT or ARRAY and check JSON parsing'),
+    (re.compile(r'\]\s+timestamp_tz\b', re.I), 'TIMESTAMP_TZ — Databricks TIMESTAMP does not keep the original offset; store it separately if needed'),
 ]
 
 # Table RCA map: issue → (impact, reason)
@@ -705,24 +707,45 @@ def _scan_live_snowflake(source_config: dict, password: str, schema_filter: str 
     except Exception:
         pass
 
-    # Tables
+    # Tables — real column list, row counts and foreign keys, so Snowflake
+    # tables get lines / columns / rows / score like SQL Server ones.
+    db = safe_source_name(database, 'database')
+    _st = f"AND TABLE_SCHEMA = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else "AND TABLE_SCHEMA != 'INFORMATION_SCHEMA'"
+    tables = []
     try:
-        _st = f"AND t.TABLE_SCHEMA = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else "AND t.TABLE_SCHEMA != 'INFORMATION_SCHEMA'"
         cursor.execute(f"""
-            SELECT t.TABLE_SCHEMA, t.TABLE_NAME,
-                   (SELECT COUNT(*) FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.COLUMNS c
-                    WHERE c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME) AS col_count,
-                   t.ROW_COUNT
-            FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.TABLES t
-            WHERE t.TABLE_TYPE = 'BASE TABLE' {_st}
-            ORDER BY t.TABLE_NAME
+            SELECT TABLE_SCHEMA, TABLE_NAME, ROW_COUNT
+            FROM {db}.INFORMATION_SCHEMA.TABLES
+            WHERE TABLE_TYPE = 'BASE TABLE' {_st}
+            ORDER BY TABLE_NAME
         """)
-        for row in cursor.fetchall():
-            schema_name, tbl_name, col_count, row_count = row[0], row[1], row[2] or 0, row[3] or 0
-            ddl = f"CREATE TABLE {schema_name}.{tbl_name} (/* {col_count} columns, ~{row_count} rows */)"
-            objects.append(('table', f"{schema_name}.{tbl_name}", ddl))
-    except Exception:
-        pass
+        tables = cursor.fetchall()
+    except Exception as e:
+        logger.warning("Snowflake table list failed: %s", str(e)[:200])
+    cols = {}
+    try:
+        cursor.execute(f"""
+            SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE,
+                   COLUMN_DEFAULT, IS_IDENTITY
+            FROM {db}.INFORMATION_SCHEMA.COLUMNS
+            WHERE 1=1 {_st}
+            ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION
+        """)
+        for r in cursor.fetchall():
+            cols.setdefault(f"{r[0]}.{r[1]}".lower(), []).append(
+                (r[2], r[3], r[4], r[5], str(r[6] or '').upper() == 'YES'))
+    except Exception as e:
+        logger.info("Snowflake column lookup skipped: %s", str(e)[:200])
+    fks = {}
+    try:
+        cursor.execute(f"SHOW IMPORTED KEYS IN DATABASE {db}")
+        names = [d[0].lower() for d in cursor.description]
+        for r in cursor.fetchall():
+            row = dict(zip(names, r))
+            child = f"{row.get('fk_schema_name')}.{row.get('fk_table_name')}"
+            fks.setdefault(child.lower(), set()).add(f"{row.get('pk_schema_name')}.{row.get('pk_table_name')}")
+    except Exception as e:
+        logger.info("Snowflake foreign-key lookup skipped: %s", str(e)[:200])
 
     try:
         conn.close()
@@ -732,12 +755,57 @@ def _scan_live_snowflake(source_config: dict, password: str, schema_filter: str 
     # Analyse each object
     analyses = []
     for obj_type, name, code in objects:
-        if obj_type == 'table':
-            a = analyse_table_object(name, code)
-        else:
-            a = analyse_sql_object(name, obj_type, code)
+        analyses.append(analyse_sql_object(name, obj_type, code))
+    for schema_name, tbl_name, row_count in tables:
+        qn = f"{schema_name}.{tbl_name}"
+        tcols = cols.get(qn.lower(), [])
+        a = analyse_table_object(qn, _ddl_from_columns(qn, tcols),
+                                 column_count=len(tcols), row_count=int(row_count or 0))
+        a['fk_references'] = sorted(fks.get(qn.lower(), ()))
         analyses.append(a)
     return analyses
+
+
+# Source type names that would otherwise trip the SQL Server-oriented type
+# rules (Snowflake TEXT is a normal VARCHAR; Redshift "timestamp without time
+# zone" is not a ROWVERSION).
+_TYPE_ALIASES = {
+    'text': 'VARCHAR',
+    'string': 'VARCHAR',
+    'timestamp without time zone': 'TIMESTAMP_NTZ',
+    'timestamp with time zone': 'TIMESTAMP_LTZ',
+    'timestamp': 'TIMESTAMP_NTZ',
+    'time without time zone': 'TIME',
+    'time with time zone': 'TIMETZ',
+    'character varying': 'VARCHAR',
+    'character': 'CHAR',
+    'super': 'VARIANT',
+}
+
+
+def _normalise_type(dtype) -> str:
+    t = str(dtype or '').strip()
+    return _TYPE_ALIASES.get(t.lower(), t.upper())
+
+
+def _ddl_from_columns(qualified: str, cols: list) -> str:
+    """CREATE TABLE sketch from (name, type, nullable, default, is_identity) rows,
+    in the same shape as the SQL Server sketch so the table analyser reads it."""
+    if not cols:
+        return f"CREATE TABLE [{qualified}] (\n)"
+    lines = []
+    for name, dtype, nullable, default, ident in cols:
+        default = str(default or '')
+        dtype = _normalise_type(dtype)
+        is_ident = ident or 'identity' in default.lower() or 'nextval' in default.lower()
+        part = f"  [{name}] {dtype}"
+        if is_ident:
+            part += " IDENTITY(1,1)"
+        part += " NOT NULL" if str(nullable or '').upper() in ('NO', 'N', 'FALSE') else " NULL"
+        if default and not is_ident:
+            part += f" DEFAULT {default[:60]}"
+        lines.append(part)
+    return f"CREATE TABLE [{qualified}] (\n" + ",\n".join(lines) + "\n)"
 
 
 def _scan_live_redshift(source_config: dict, password: str, schema_filter: str = "") -> list:
@@ -793,23 +861,51 @@ def _scan_live_redshift(source_config: dict, password: str, schema_filter: str =
     except Exception:
         pass
 
-    # Tables
+    # Tables — columns, row counts (svv_table_info) and foreign keys
+    _tbl_filter = f"AND table_schema = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else "AND table_schema NOT IN ('pg_catalog', 'information_schema')"
+    tables = []
     try:
-        _tbl_filter = f"AND table_schema = {source_literal(safe_source_name(schema_filter, 'schema'))}" if schema_filter else "AND table_schema NOT IN ('pg_catalog', 'information_schema')"
         cursor.execute(f"""
-            SELECT table_schema, table_name,
-                   (SELECT COUNT(*) FROM information_schema.columns c
-                    WHERE c.table_schema = t.table_schema AND c.table_name = t.table_name) AS col_count
-            FROM information_schema.tables t
+            SELECT table_schema, table_name
+            FROM information_schema.tables
             WHERE table_type = 'BASE TABLE' {_tbl_filter}
             ORDER BY table_name
         """)
-        for row in cursor.fetchall():
-            schema_name, tbl_name, col_count = row[0], row[1], row[2] or 0
-            ddl = f"CREATE TABLE {schema_name}.{tbl_name} (/* {col_count} columns */)"
-            objects.append(('table', f"{schema_name}.{tbl_name}", ddl))
-    except Exception:
-        pass
+        tables = cursor.fetchall()
+    except Exception as e:
+        logger.warning("Redshift table list failed: %s", str(e)[:200])
+    cols = {}
+    try:
+        cursor.execute(f"""
+            SELECT table_schema, table_name, column_name, data_type, is_nullable, column_default
+            FROM information_schema.columns
+            WHERE 1=1 {_tbl_filter}
+            ORDER BY table_schema, table_name, ordinal_position
+        """)
+        for r in cursor.fetchall():
+            cols.setdefault(f"{r[0]}.{r[1]}".lower(), []).append((r[2], r[3], r[4], r[5], False))
+    except Exception as e:
+        logger.info("Redshift column lookup skipped: %s", str(e)[:200])
+    rows = {}
+    try:
+        cursor.execute('SELECT "schema", "table", tbl_rows FROM svv_table_info')
+        for r in cursor.fetchall():
+            rows[f"{r[0]}.{r[1]}".lower()] = int(r[2] or 0)
+    except Exception as e:
+        logger.info("Redshift row counts skipped: %s", str(e)[:200])
+    fks = {}
+    try:
+        cursor.execute("""
+            SELECT tc.table_schema, tc.table_name, ccu.table_schema, ccu.table_name
+            FROM information_schema.table_constraints tc
+            JOIN information_schema.constraint_column_usage ccu
+              ON ccu.constraint_name = tc.constraint_name AND ccu.constraint_schema = tc.constraint_schema
+            WHERE tc.constraint_type = 'FOREIGN KEY'
+        """)
+        for r in cursor.fetchall():
+            fks.setdefault(f"{r[0]}.{r[1]}".lower(), set()).add(f"{r[2]}.{r[3]}")
+    except Exception as e:
+        logger.info("Redshift foreign-key lookup skipped: %s", str(e)[:200])
 
     try:
         conn.close()
@@ -818,10 +914,13 @@ def _scan_live_redshift(source_config: dict, password: str, schema_filter: str =
 
     analyses = []
     for obj_type, name, code in objects:
-        if obj_type == 'table':
-            a = analyse_table_object(name, code)
-        else:
-            a = analyse_sql_object(name, obj_type, code)
+        analyses.append(analyse_sql_object(name, obj_type, code))
+    for schema_name, tbl_name in tables:
+        qn = f"{schema_name}.{tbl_name}"
+        tcols = cols.get(qn.lower(), [])
+        a = analyse_table_object(qn, _ddl_from_columns(qn, tcols),
+                                 column_count=len(tcols), row_count=rows.get(qn.lower(), 0))
+        a['fk_references'] = sorted(fks.get(qn.lower(), ()))
         analyses.append(a)
     return analyses
 
