@@ -6,7 +6,7 @@
 <title>SQL → Databricks Migration Studio</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/main.css?v=59">
+<link rel="stylesheet" href="/static/main.css?v=60">
 <link rel="stylesheet" href="/static/supplementary.css?v=50">
 <link rel="stylesheet" href="/static/analytics.css?v=4">
 <style>
@@ -3888,6 +3888,8 @@
     <div class="kpi-card kpi-green"><div class="kpi-label">Migration spend <span class="fo-kpi-tag" id="foKpiCostTag"></span></div><div class="kpi-value" id="foKpiCost">—</div><div class="kpi-sub" id="foKpiCostSub"></div></div>
     <div class="kpi-card kpi-indigo"><div class="kpi-label">DBUs</div><div class="kpi-value" id="foKpiDbus">—</div><div class="kpi-sub" id="foKpiDbusSub"></div></div>
     <div class="kpi-card kpi-blue"><div class="kpi-label">Tables migrated</div><div class="kpi-value" id="foKpiTables">—</div><div class="kpi-sub" id="foKpiTablesSub"></div></div>
+    <div class="kpi-card kpi-amber"><div class="kpi-label">Rows migrated</div><div class="kpi-value" id="foKpiRows">—</div><div class="kpi-sub" id="foKpiRowsSub"></div></div>
+    <div class="kpi-card kpi-rose"><div class="kpi-label">Columns migrated</div><div class="kpi-value" id="foKpiCols">—</div><div class="kpi-sub" id="foKpiColsSub"></div></div>
     <div class="kpi-card kpi-red"><div class="kpi-label">Spent on failed runs</div><div class="kpi-value" id="foKpiFailed">—</div><div class="kpi-sub" id="foKpiFailedSub"></div></div>
     <div class="kpi-card kpi-purple"><div class="kpi-label">Next 30 days (forecast)</div><div class="kpi-value" id="foKpiForecast">—</div><div class="kpi-sub" id="foKpiForecastSub"></div></div>
     <div class="kpi-card kpi-teal"><div class="kpi-label">AI features <span class="fo-kpi-tag" id="foKpiAiTag"></span></div><div class="kpi-value" id="foKpiAi">—</div><div class="kpi-sub" id="foKpiAiSub"></div></div>
@@ -3905,7 +3907,7 @@
       <div id="foCatsEmpty" class="fo-empty" style="display:none;">No migration runs in this period.</div>
     </div>
     <div class="card fo-card" style="grid-column:span 2;">
-      <div class="fo-h">Most expensive tables</div>
+      <div class="fo-h">Most expensive tables <span class="fo-h-sub" id="foTablesSub"></span></div>
       <div id="foTables" class="fo-table-wrap"></div>
     </div>
     <div class="card fo-card">
@@ -4855,7 +4857,7 @@
 </div>
 <script src="/static/supplementary.js?v=43"></script>
 <script src="/static/validate.js?v=5"></script>
-<script src="/static/finops.js?v=4"></script>
+<script src="/static/finops.js?v=5"></script>
 <script src="/static/preflight.js?v=1"></script>
 <script src="/static/genie-mcp.js?v=2"></script>
 

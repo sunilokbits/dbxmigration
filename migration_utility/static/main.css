@@ -1650,7 +1650,10 @@ details.cfg-danger-zone[open] .cfg-danger-summary::before{transform:rotate(90deg
 .fo-banner.fo-ok{background:#ECFDF5;border-color:rgba(16,185,129,.35);color:#065F46;}
 .fo-banner.fo-warn{background:#FFFBEB;border-color:rgba(245,158,11,.35);color:#92400E;}
 .fo-banner.fo-err{background:#FEF2F2;border-color:rgba(239,68,68,.35);color:#991B1B;}
-.fo-kpis{display:grid;grid-template-columns:repeat(6,1fr);gap:12px;margin-bottom:12px;}
+.fo-kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:12px;}
+.fo-table tfoot td{font-weight:700;color:var(--t1);background:var(--surface-2,#F8FAFC);border-top:2px solid var(--border);position:sticky;bottom:0;}
+.fo-table thead th{position:sticky;top:0;background:var(--surface,#fff);z-index:1;}
+.fo-table td.fo-r,.fo-table th.fo-r{text-align:right;}
 .fo-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:12px;}
 .fo-card{padding:14px 16px;}
 .fo-h{font-size:12px;font-weight:700;color:var(--t1);margin-bottom:10px;}
@@ -1705,7 +1708,7 @@ details.cfg-danger-zone[open] .cfg-danger-summary::before{transform:rotate(90deg
 .fo-roi-stu{background:linear-gradient(90deg,#10B981,#059669);}
 .fo-roi-sum{font-size:14px;color:#065F46;background:#ECFDF5;border:1px solid rgba(16,185,129,.35);border-radius:10px;padding:10px 12px;margin-top:4px;}
 .fo-roi-sum.fo-roi-neg{color:#92400E;background:#FFFBEB;border-color:rgba(245,158,11,.35);}
-@media (max-width:1200px){.fo-kpis{grid-template-columns:repeat(3,1fr);}.fo-grid{grid-template-columns:1fr;}.fo-grid .fo-card{grid-column:auto!important;}.fo-est,.fo-roi{grid-template-columns:1fr;}.fo-bands{grid-template-columns:1fr;}}
+@media (max-width:1200px){.fo-kpis{grid-template-columns:repeat(2,1fr);}.fo-grid{grid-template-columns:1fr;}.fo-grid .fo-card{grid-column:auto!important;}.fo-est,.fo-roi{grid-template-columns:1fr;}.fo-bands{grid-template-columns:1fr;}}
 
 /* Validate: source ⇄ target logic matrix */
 .val-logic{margin:8px 0 2px;border:1px solid var(--border);border-radius:8px;background:#FAFAFB;}

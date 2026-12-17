@@ -188,6 +188,23 @@ def run_history_sql(catalog: str, schema: str, period) -> str:
             f"GROUP BY 1, 2, 3, 4")
 
 
+def volume_sql(catalog: str, schema: str, period) -> str:
+    """Rows moved per table and stage by successful runs in the period."""
+    _check_ident(catalog, schema)
+    cond = _ts_filter("started_at", period)
+    return (f"SELECT full_table, stage, COUNT(*) AS runs, SUM(COALESCE(rows_processed, 0)) AS rows_n "
+            f"FROM `{catalog}`.`{schema}`.`wf_run_history` WHERE lower(status) = 'success'"
+            + (f" AND {cond}" if cond else "") + " GROUP BY 1, 2")
+
+
+def columns_sql(catalog: str, schema: str) -> str:
+    """Column count and source row estimate per table, saved by source discovery."""
+    _check_ident(catalog, schema)
+    return (f"SELECT lower(COALESCE(NULLIF(full_name, ''), concat_ws('.', table_schema, table_name))) AS t, "
+            f"MAX(COALESCE(col_count, 0)) AS cols, MAX(COALESCE(row_estimate, 0)) AS row_estimate "
+            f"FROM `{catalog}`.`{schema}`.`wf_source_tables` GROUP BY 1")
+
+
 def billing_sql(workspace_id: str, period, pipeline_ids: list[str] | None = None) -> str:
     p = _as_period(period)
     conds = [f"usage_metadata.job_name LIKE '{JOB_PREFIX}%'",
@@ -333,6 +350,68 @@ def summarize_billing(rows: list[dict], period, pipeline_names: dict | None = No
     return out
 
 
+# Stage whose rows_processed counts as "rows migrated" for a table (first one
+# with rows wins), so the extract and the Bronze/Silver load of the same rows
+# are not added twice.
+_ROW_STAGES = ("extract", "landing_to_bronze", "dlt_bronze_silver", "bronze_to_silver")
+
+
+def _tkey(name) -> str:
+    """'[ECOM].[Shipments]' / 'cat.ecom.shipments' / 'ecom.shipments' -> 'ecom.shipments'."""
+    n = re.sub(r"[\[\]`\"]", "", str(name or "")).strip().lower()
+    return ".".join(n.split(".")[-2:]) if n else ""
+
+
+def attach_volume(s: dict, volume_rows: list[dict] | None, column_rows: list[dict] | None,
+                  note: str = "") -> dict:
+    """Add rows migrated and columns to the summary totals and to each listed table.
+
+    ``volume_rows``: (full_table, stage, runs, rows_n) from successful runs in the period.
+    ``column_rows``: (t, cols, row_estimate) from wf_source_tables (lower-case schema.table).
+    """
+    stages: dict = {}                       # table -> stage -> [rows, runs]
+    for r in volume_rows or []:
+        k = _tkey(r.get("full_table"))
+        if not k:
+            continue
+        v = stages.setdefault(k, {}).setdefault(r.get("stage") or "other", [0, 0])
+        v[0] += _i(r.get("rows_n"))
+        v[1] += _i(r.get("runs"))
+    per_rows, loads = {}, 0
+    for k, st in stages.items():
+        stg = next((x for x in _ROW_STAGES if st.get(x, [0])[0]), None) \
+            or max(st, key=lambda x: st[x][0])
+        per_rows[k] = st[stg][0]
+        loads += st[stg][1]
+    cols = {}
+    for r in column_rows or []:
+        k = _tkey(r.get("t"))
+        if k:
+            cols[k] = (_i(r.get("cols")), _i(r.get("row_estimate")))
+    t = s["totals"]
+    total_rows = sum(per_rows.values())
+    matched = [k for k in per_rows if cols.get(k, (0, 0))[0] > 0]
+    total_cols = sum(cols[k][0] for k in matched)
+    cost = t.get("cost") or 0
+    t.update({
+        "rows": total_rows if stages else None,
+        "row_tables": len(per_rows),
+        "successful_loads": loads if stages else None,
+        "cost_per_million_rows": round(cost / (total_rows / 1e6), 4) if total_rows else None,
+        "columns": total_cols if matched else None,
+        "column_tables": len(matched),
+        "avg_columns": round(total_cols / len(matched), 1) if matched else None,
+    })
+    for x in s.get("by_table") or []:
+        k = _tkey(x.get("name"))
+        x["rows"] = per_rows.get(k)
+        c = cols.get(k, (0, 0))[0]
+        x["columns"] = c or None
+    s["volume"] = {"rows_source": "wf_run_history.rows_processed (successful runs, one stage per table)",
+                   "columns_source": "wf_source_tables.col_count (saved source discovery)", "note": note}
+    return s
+
+
 def recommendations(s: dict) -> list[str]:
     t, rec = s["totals"], []
     total = t.get("cost") or 0
@@ -399,6 +478,7 @@ def chat_context(s: dict) -> str:
     lines.append("Top tables: " + "; ".join(
         f"{x['name']} ${x['cost']:,.2f}" + (f" ({x['runs']} runs, {x.get('failed_runs', 0)} failed, {x['hours']} h)"
                                              if "runs" in x else f" ({x.get('dbus', 0)} DBU)")
+        + (f" [{x['rows']:,} rows" + (f", {x['columns']} columns]" if x.get("columns") else "]") if x.get("rows") is not None else "")
         for x in s["by_table"]))
     recent = s["by_day"][-30:]
     if recent:
