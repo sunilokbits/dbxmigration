@@ -2537,7 +2537,12 @@
                 Select All
               </label>
               <span id="wfGroupSelCount" style="font-size:10px;color:var(--t4);margin-left:4px;">0 selected</span>
-              <button id="btnRunSelectedDbr" class="btn btn-primary btn-xs" onclick="wfRunSelectedOnDatabricks()" style="margin-left:auto;background:var(--accent-gradient);display:none;">
+              <span style="font-size:10px;color:var(--t4);" title="Click one box, then Shift+click another to select every pipeline in between">· Shift+click to select a range</span>
+              <button class="btn btn-ghost btn-xs" id="btnWfSelectFailedGroups" onclick="wfSelectFailedGroups()" style="font-size:10px;padding:3px 8px;" title="Select every failed or partly-done pipeline shown">Select failed</button>
+              <button id="btnRerunSelectedGroups" class="btn btn-xs" onclick="wfRerunSelectedGroups()" style="margin-left:auto;display:none;background:#fff7ed;color:#c2410c;border:1px solid #fdba74;font-weight:700;" title="Rerun each selected pipeline from its first failed stage">
+                🔄 Rerun Selected (from failure)
+              </button>
+              <button id="btnRunSelectedDbr" class="btn btn-primary btn-xs" onclick="wfRunSelectedOnDatabricks()" style="background:var(--accent-gradient);display:none;">
                 ⚡ Run Selected on Databricks
               </button>
             </div>
@@ -4452,7 +4457,8 @@
 
         /* Dependency graph */
         .disc-graph-box{background:#ffffff;border:1px solid var(--border);border-radius:12px;padding:0;overflow:hidden;height:480px;width:100%;box-shadow:0 1px 3px rgba(0,0,0,.04);position:relative;}
-        .disc-graph-scroll{width:100%;height:100%;overflow:auto;}
+        .disc-graph-scroll{width:100%;height:100%;overflow:hidden;}
+        .disc-graph-scroll svg{cursor:grab;} .disc-graph-scroll svg:active{cursor:grabbing;}
         .disc-graph-scroll svg{display:block;}
         .disc-graph-scroll::-webkit-scrollbar{width:10px;height:10px;}
         .disc-graph-scroll::-webkit-scrollbar-thumb{background:#cbd5e0;border-radius:5px;}
@@ -4728,7 +4734,7 @@
           <div class="disc-sec-dot" style="background:#10B981;"></div>
           <div class="disc-sec-title" style="color:#10B981;">Dependency Graph</div>
           <div class="disc-sec-line"></div>
-          <span style="font-size:11px;color:var(--t3);font-weight:500;">Drag nodes · Click for RCA details</span>
+          <span id="discGraphNote" style="font-size:11px;color:var(--t3);font-weight:500;">Drag nodes · Click for RCA details</span>
         </div>
         <div class="disc-graph-box">
           <div class="disc-graph-scroll">

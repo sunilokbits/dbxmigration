@@ -1851,10 +1851,73 @@ function _wfUpdateGroupToolbar(total){
   const lbl=G('wfGroupSelCount');
   if(lbl) lbl.textContent=n+' selected';
   const btn=G('btnRunSelectedDbr');
-  if(btn) btn.style.display=n>0?'inline-flex':'none';
+  if(btn){ btn.style.display=n>0?'inline-flex':'none'; btn.style.marginLeft=n>0&&_wfSelectedFailedGroups().length?'0':'auto'; }
+  const rr=G('btnRerunSelectedGroups');
+  if(rr){
+    const nf=_wfSelectedFailedGroups().length;
+    rr.style.display=nf>0?'inline-flex':'none';
+    rr.textContent='🔄 Rerun '+nf+' Selected (from failure)';
+  }
   const allCb=G('wfGroupSelectAll');
   if(allCb) allCb.checked=(total>0&&n===total);
 }
+/* Selected pipelines that have a failed (or partly-done) stage to rerun */
+function _wfSelectedFailedGroups(){
+  return (_wfPipelineData||[]).filter(g=>_wfSelectedGroups.has(g.group_id)
+    && (g.status==='failed'||g.status==='in_progress'||(g.jobs||[]).some(j=>j.status==='failed')));
+}
+function wfSelectFailedGroups(){
+  const failed=new Set((_wfPipelineData||[]).filter(g=>g.status==='failed'||g.status==='in_progress'
+    ||(g.jobs||[]).some(j=>j.status==='failed')).map(g=>g.group_id));
+  let n=0;
+  document.querySelectorAll('.wfGrpChk').forEach(cb=>{
+    if(failed.has(cb.dataset.gid)){ cb.checked=true; _wfSelectedGroups.add(cb.dataset.gid); n++; }
+  });
+  _wfUpdateGroupToolbar(document.querySelectorAll('.wfGrpChk').length);
+  toast(n?n+' failed pipeline(s) selected':'No failed pipelines in this list', n?'tinfo':'tok');
+}
+/* Rerun every selected pipeline from its first failed stage (in parallel) */
+async function wfRerunSelectedGroups(){
+  const groups=_wfSelectedFailedGroups();
+  if(!groups.length){toast('None of the selected pipelines has a failed stage. Use Run Selected to run them again.','terr');return;}
+  if(!(await uiConfirm('Rerun '+groups.length+' pipeline(s) from their first failed stage?')))return;
+  toast('Rerunning '+groups.length+' pipeline(s) from failure…','tinfo');
+  const results=await Promise.allSettled(groups.map(g=>
+    fetch('/api/v1/workflow/pipelines/'+encodeURIComponent(g.group_id)+'/rerun',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})
+      .then(r=>r.json()).then(d=>{ if(!d.success) throw new Error(d.error||'rerun failed'); return d; })));
+  const ok=results.filter(r=>r.status==='fulfilled').length, fail=results.length-ok;
+  const jobs=results.reduce((t,r)=>t+(r.status==='fulfilled'?(r.value.total_reran||0):0),0);
+  _wfSelectedGroups.clear();
+  setTimeout(()=>wfRefreshAll(),1000);
+  toast(ok+' pipeline(s) rerun ('+jobs+' jobs)'+(fail?' · '+fail+' could not rerun':''), fail?'terr':'tok');
+}
+
+/* Shift+click range selection for pipeline and job checkboxes: click one box,
+   then Shift+click another, and every box in between takes the same state. */
+const _wfRangeAnchor={};
+if(typeof document!=='undefined'){
+  document.addEventListener('click',e=>{
+    const cb=e.target;
+    if(!cb||cb.type!=='checkbox') return;
+    const cls=['wfGrpChk','wfJobChk'].find(c=>cb.classList.contains(c));
+    if(!cls) return;
+    const boxes=[...document.querySelectorAll('.'+cls)];
+    const idx=boxes.indexOf(cb), prev=_wfRangeAnchor[cls];
+    if(e.shiftKey && prev && document.contains(prev) && prev!==cb){
+      const a=boxes.indexOf(prev);
+      if(a>=0){
+        const [lo,hi]=a<idx?[a,idx]:[idx,a];
+        for(let i=lo;i<=hi;i++){
+          const b=boxes[i];
+          if(b!==cb && b.checked!==cb.checked){ b.checked=cb.checked; b.dispatchEvent(new Event('change',{bubbles:true})); }
+        }
+        const sel=window.getSelection&&window.getSelection(); if(sel) sel.removeAllRanges();
+      }
+    }
+    _wfRangeAnchor[cls]=cb;
+  },true);
+}
+
 async function wfRunSelectedOnDatabricks(){
   const ids=[..._wfSelectedGroups];
   if(!ids.length){toast('Select at least one pipeline group','terr');return;}

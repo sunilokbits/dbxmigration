@@ -255,7 +255,11 @@ def resolve_dependencies(analyses: list[dict]) -> dict:
             refs = [r for r in refs if r["kind"] == "foreign_key"]
         for r in refs:
             parts = r["parts"]
-            if len(parts) >= 3 and r["kind"] != "uses_function":
+            # db.schema.obj: Snowflake/Redshift code usually names its own database,
+            # so a match on schema.obj in this scan is local. Otherwise it's external.
+            if len(parts) == 3 and r["kind"] != "uses_function" and idx.resolve(parts[-2:], name):
+                parts = parts[-2:]
+            elif len(parts) >= 3 and r["kind"] != "uses_function":
                 external[name][_display(parts)] = "linked server" if len(parts) >= 4 else "cross-database"
                 continue
             tgt = idx.resolve(parts, name)

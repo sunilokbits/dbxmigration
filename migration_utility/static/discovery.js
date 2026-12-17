@@ -393,20 +393,19 @@ function _discRenderGraph(){
   if(onlyLinked && linked.size) nodes = nodes.filter(nd => linked.has(nd.id));
   graph = {nodes, edges: allEdges};
 
-  // Size the canvas larger than the viewport so graph has room to breathe + becomes scrollable
-  const n = graph.nodes.length;
-  const box = container.parentElement;
-  const visW = (box && box.clientWidth)  || 900;
-  const visH = (box && box.clientHeight) || 440;
-  const width  = Math.max(visW, 260 + n * 90);
-  const height = Math.max(visH, 220 + n * 55);
+  // Fit the graph inside the box: fixed-size canvas with zoom & pan, laid out
+  // up front and then zoomed to fit (a canvas sized per object put the nodes
+  // thousands of pixels away from the visible corner).
+  const box = container.closest('.disc-graph-box') || container.parentElement;
+  const width  = Math.max((box && box.clientWidth) || 0, 600) || 900;
+  const height = Math.max((box && box.clientHeight) || 0, 360) || 480;
 
   const svg = d3.select(container)
     .attr('viewBox', [0, 0, width, height])
     .attr('width', width)
     .attr('height', height)
-    .style('min-width', width + 'px')
-    .style('min-height', height + 'px');
+    .style('min-width', null)
+    .style('min-height', null);
 
   // Arrow marker
   svg.append('defs').append('marker')
@@ -416,16 +415,34 @@ function _discRenderGraph(){
     .attr('orient','auto')
     .append('path').attr('d','M0,-5L10,0L0,5').attr('fill','#a0aec0');
 
+  const root = svg.append('g');
+  const zoom = d3.zoom().scaleExtent([0.1, 4]).on('zoom', e => root.attr('transform', e.transform));
+  svg.call(zoom).on('dblclick.zoom', null);
+
   const sim = d3.forceSimulation(graph.nodes)
-    .force('link', d3.forceLink(graph.edges).id(d=>d.id).distance(120))
-    .force('charge', d3.forceManyBody().strength(-300))
-    .force('center', d3.forceCenter(width/2, height/2))
-    .force('collision', d3.forceCollide(30));
+    .force('link', d3.forceLink(graph.edges).id(d=>d.id).distance(110))
+    .force('charge', d3.forceManyBody().strength(-260))
+    .force('x', d3.forceX(width/2).strength(graph.edges.length ? 0.04 : 0.12))
+    .force('y', d3.forceY(height/2).strength(graph.edges.length ? 0.06 : 0.12))
+    .force('collision', d3.forceCollide(30))
+    .stop();
+  // Lay out before drawing so the fit below sees final positions
+  for(let i = 0; i < 300; i++) sim.tick();
+
+  const fit = (ms) => {
+    if(!graph.nodes.length) return;
+    const xs = graph.nodes.map(d=>d.x), ys = graph.nodes.map(d=>d.y);
+    const x0 = Math.min(...xs) - 60, x1 = Math.max(...xs) + 60, y0 = Math.min(...ys) - 50, y1 = Math.max(...ys) + 40;
+    const k = Math.max(0.1, Math.min(1.4, width / (x1 - x0), height / (y1 - y0)));
+    const t = d3.zoomIdentity.translate(width/2 - k*(x0+x1)/2, height/2 - k*(y0+y1)/2).scale(k);
+    (ms ? svg.transition().duration(ms) : svg).call(zoom.transform, t);
+  };
+  svg.on('dblclick', () => fit(400));
 
   const _k = e => e.kinds || [e.type];
   const _ecol = e => { const k=_k(e); return k.includes('writes') ? '#DB2777' : (k.includes('calls')||k.includes('uses_function')) ? '#4F46E5' : k.includes('foreign_key') ? '#D97706' : '#94A3B8'; };
   const _edash = e => { const k=_k(e); return (k.includes('calls')||k.includes('uses_function')) ? '6 3' : k.includes('foreign_key') ? '2 3' : null; };
-  const link = svg.append('g')
+  const link = root.append('g')
     .selectAll('line')
     .data(graph.edges)
     .join('line')
@@ -435,7 +452,7 @@ function _discRenderGraph(){
     .attr('marker-end','url(#arrowhead)');
   link.append('title').text(e => `${_id(e.source)} → ${_id(e.target)} (${_k(e).join(', ').replace(/_/g,' ')})`);
 
-  const node = svg.append('g')
+  const node = root.append('g')
     .selectAll('g')
     .data(graph.nodes)
     .join('g')
@@ -463,12 +480,21 @@ function _discRenderGraph(){
     .attr('font-size','10px')
     .attr('fill','#4a5568');
 
-  sim.on('tick', () => {
+  const draw = () => {
     link.attr('x1',d=>d.source.x).attr('y1',d=>d.source.y)
         .attr('x2',d=>d.target.x).attr('y2',d=>d.target.y);
     node.attr('transform', d=>`translate(${d.x},${d.y})`);
-  });
+  };
+  sim.on('tick', draw);
+  draw();
+  fit(0);
 
+  const note = G('discGraphNote');
+  if(note) note.textContent = graph.edges.length
+    ? `${graph.nodes.length} objects · ${graph.edges.length} links · scroll to zoom, drag to pan, double-click to fit`
+    : `No links found between the ${graph.nodes.length} scanned objects · scroll to zoom, double-click to fit`;
+
+  if(_d3Sim) _d3Sim.stop();
   _d3Sim = sim;
 }
 

@@ -209,3 +209,90 @@ class TestUiWiring(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _FakeCursor:
+    """Answers the scanner's queries by keyword; records them."""
+
+    def __init__(self, answers):
+        self.answers, self.sql, self.description, self._rows = answers, [], None, []
+
+    def execute(self, sql, *a):
+        self.sql.append(sql)
+        for key, (desc, rows) in self.answers.items():
+            if key in sql:
+                self.description, self._rows = desc, rows
+                return
+        self.description, self._rows = None, []
+
+    def fetchall(self):
+        return self._rows
+
+
+class _FakeConn:
+    def __init__(self, cur):
+        self.cur = cur
+
+    def cursor(self):
+        return self.cur
+
+    def close(self):
+        pass
+
+
+class TestWarehouseTables(unittest.TestCase):
+    def test_snowflake_tables_get_columns_rows_score_and_fks(self):
+        import sys, types
+        cols = [("ECOM", "ORDERS", "ID", "NUMBER", "NO", None, "YES"),
+                ("ECOM", "ORDERS", "CUSTOMER_ID", "NUMBER", "YES", None, "NO"),
+                ("ECOM", "ORDERS", "NOTE", "TEXT", "YES", None, "NO"),
+                ("ECOM", "ORDERS", "PAYLOAD", "VARIANT", "YES", None, "NO")] + \
+               [("ECOM", "ORDERS", f"C{i}", "NUMBER", "YES", None, "NO") for i in range(20)] + \
+               [("ECOM", "CUSTOMERS", "ID", "NUMBER", "NO", None, "NO")]
+        cur = _FakeCursor({
+            "INFORMATION_SCHEMA.TABLES": (None, [("ECOM", "ORDERS", 25_000_000), ("ECOM", "CUSTOMERS", 900)]),
+            "INFORMATION_SCHEMA.COLUMNS": (None, cols),
+            "INFORMATION_SCHEMA.VIEWS": (None, [("ECOM", "V_ORDERS",
+                                                 "create view ECOM.V_ORDERS as select * from SALES_DB.ECOM.ORDERS")]),
+            "SHOW IMPORTED KEYS": ([("pk_schema_name",), ("pk_table_name",), ("fk_schema_name",), ("fk_table_name",)],
+                                   [("ECOM", "CUSTOMERS", "ECOM", "ORDERS")]),
+        })
+        fake = types.SimpleNamespace(get_snowflake_connection=lambda **kw: _FakeConn(cur))
+        with patch.dict(sys.modules, {"snowflake_connector": fake}):
+            objs = da._scan_live_snowflake({"account": "a", "username": "u", "database": "SALES_DB"}, "pw")
+        dep.resolve_dependencies(objs)
+        by = {a["name"]: a for a in objs}
+        o = by["ECOM.ORDERS"]
+        self.assertEqual(o["column_count"], 24)
+        self.assertEqual(o["row_count"], 25_000_000)
+        self.assertGreater(o["line_count"], 20)
+        self.assertGreater(o["complexity_score"], 0)
+        self.assertTrue(any("VARIANT" in f for f in o["unsupported_flags"]))
+        self.assertFalse(any(f.startswith("TEXT") for f in o["unsupported_flags"]))   # Snowflake TEXT is VARCHAR
+        self.assertEqual(_kinds(o, "ECOM.CUSTOMERS"), ["foreign_key"])
+        self.assertEqual(_kinds(by["ECOM.V_ORDERS"], "ECOM.ORDERS"), ["reads"])        # DB.SCHEMA.TABLE resolves
+        self.assertEqual(by["ECOM.V_ORDERS"]["external_refs"], [])
+
+    def test_redshift_types_not_flagged_as_rowversion(self):
+        ddl = da._ddl_from_columns("s.t", [("ts", "timestamp without time zone", "YES", None, False),
+                                           ("n", "text", "YES", None, False)])
+        a = da.analyse_table_object("s.t", ddl, column_count=2, row_count=10)
+        self.assertEqual(a["unsupported_flags"], [])
+
+
+class TestGraphAndPipelineUi(unittest.TestCase):
+    def test_graph_fits_the_box(self):
+        js = (APP_DIR / "static" / "discovery.js").read_text(encoding="utf-8")
+        self.assertIn("d3.zoom()", js)
+        self.assertNotIn("260 + n * 90", js)       # old per-object canvas size
+        self.assertIn("fit(0);", js)
+
+    def test_pipeline_bulk_rerun_and_shift_select(self):
+        html = (APP_DIR / "templates" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="btnRerunSelectedGroups"', html)
+        self.assertIn("wfSelectFailedGroups()", html)
+        js = (APP_DIR / "static" / "main.js").read_text(encoding="utf-8")
+        self.assertIn("async function wfRerunSelectedGroups()", js)
+        self.assertIn("'/rerun'", js)
+        self.assertIn("['wfGrpChk','wfJobChk']", js)
+        self.assertIn("e.shiftKey", js)
