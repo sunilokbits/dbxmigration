@@ -2800,8 +2800,25 @@ def get_combined_pyspark_code(object_names: list) -> dict:
     missing     = []
     valid_names = []
 
+    try:
+        import notebook_validator as _nv
+        import snowflake_converter as _sfc
+    except Exception:          # sqlglot missing: keep the classic converters only
+        _nv = _sfc = None
+
     for name in object_names:
-        result = get_pyspark_code(name)
+        live = objects_with_code.get(name) or {}
+        live_code = (live.get("code") or "").strip()
+        sf_live = bool(_sfc and live_code and _nv.detect_dialect(
+            live_code, live.get("source_type", "")) == "snowflake")
+        if sf_live:
+            # Snowflake source: dedicated converter (Snowflake SQL / Scripting -> Spark SQL)
+            otype = live.get("type", "stored_procedure")
+            sf_code, sf_notes = _sfc.convert_snowflake_object(name, otype, live_code)
+            result = {"success": True, "sp_name": name, "object_type": otype, "pyspark_code": sf_code,
+                      "lines": len(sf_code.splitlines()), "conversion_notes": sf_notes, "auto_converted": True}
+        else:
+            result = get_pyspark_code(name)
         if not result["success"]:
             missing.append(name)
             continue
@@ -2895,12 +2912,28 @@ def get_separate_pyspark_codes(object_names: list, objects_with_code: dict = Non
     missing       = []
     valid_names   = []
 
+    try:
+        import notebook_validator as _nv
+        import snowflake_converter as _sfc
+    except Exception:          # sqlglot missing: keep the classic converters only
+        _nv = _sfc = None
+
     for name in object_names:
-        result = get_pyspark_code(name)
+        live = objects_with_code.get(name) or {}
+        live_code = (live.get("code") or "").strip()
+        sf_live = bool(_sfc and live_code and _nv.detect_dialect(
+            live_code, live.get("source_type", "")) == "snowflake")
+        if sf_live:
+            # Snowflake source: dedicated converter (Snowflake SQL / Scripting -> Spark SQL)
+            otype = live.get("type", "stored_procedure")
+            sf_code, sf_notes = _sfc.convert_snowflake_object(name, otype, live_code)
+            result = {"success": True, "sp_name": name, "object_type": otype, "pyspark_code": sf_code,
+                      "lines": len(sf_code.splitlines()), "conversion_notes": sf_notes, "auto_converted": True}
+        else:
+            result = get_pyspark_code(name)
         if not result["success"]:
             # ── No pre-built template: try auto-converter ──────────────────
-            live = objects_with_code.get(name)
-            if live and live.get("code", "").strip():
+            if live and live_code:
                 auto_code, auto_notes_list = sql_to_pyspark_auto(
                     name,
                     live.get("type", "stored_procedure"),
@@ -2922,6 +2955,19 @@ def get_separate_pyspark_codes(object_names: list, objects_with_code: dict = Non
         all_notes[name] = result["conversion_notes"]
         obj_type        = result.get("object_type", "unknown")
         code            = textwrap.dedent(result["pyspark_code"]).strip()
+        if obj_type == "view" and _sfc:
+            # a converted view must create the view, not only build a DataFrame
+            src_sql = live_code
+            if not src_sql:
+                try:
+                    from stored_procedures import ALL_OBJECTS as _ALL
+                    src_sql = (_ALL.get(name) or {}).get("code", "")
+                except Exception:
+                    src_sql = ""
+            code, vnote = _sfc.ensure_view_created(
+                name, code, src_sql, "snowflake" if sf_live else "tsql")
+            if vnote:
+                all_notes[name] = list(all_notes[name] or []) + [vnote]
 
         if obj_type == "udf":
             udf_sections.append((name, code))

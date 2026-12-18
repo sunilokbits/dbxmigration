@@ -1,0 +1,16 @@
+CREATE OR REPLACE PROCEDURE INSURANCE.ECOM.SP_MEDIUM_02_CLAIMS_REPORT_BY_STATUS(STATUS_FILTER VARCHAR)
+RETURNS TABLE ()
+LANGUAGE SQL
+AS
+$$
+DECLARE
+    res RESULTSET;
+BEGIN
+    res := (SELECT claim_type, COUNT(*), SUM(claim_amount), SUM(approved_amount), ROUND(AVG(claim_amount), 2)
+            FROM INSURANCE.ECOM.CLAIMS
+            WHERE status = UPPER(:STATUS_FILTER)
+            GROUP BY claim_type
+            ORDER BY 2 DESC);
+    RETURN TABLE(res);
+END;
+$$;

@@ -98,6 +98,13 @@ def convert_separate():
         objects_with_code = data.get("objects_with_code", {})
         if not object_names:
             return jsonify({"success": False, "error": "object_names list is required"}), 400
+        # objects loaded from a Snowflake source are converted as Snowflake SQL
+        from .validate import _source_type, _stype_for
+        configured = (data.get("source_type") or "").strip().lower() or _source_type()
+        if configured and isinstance(objects_with_code, dict):
+            for key, o in objects_with_code.items():
+                if isinstance(o, dict) and not o.get("source_type"):
+                    o["source_type"] = _stype_for(key, o.get("code", ""), configured)
         return jsonify(get_separate_pyspark_codes(object_names, objects_with_code))
     except Exception as e:
         logger.exception("Separate-convert failed")
@@ -130,7 +137,9 @@ def ai_convert_endpoint():
         if not sql_code:
             return jsonify({"success": False, "error": "No SQL code found for '" + obj_name + "'"}), 404
 
-        result = ai_convert(obj_name, object_type, sql_code, model=model)
+        from .validate import _source_type
+        stype = (data.get("source_type") or "").strip().lower() or ("" if obj else _source_type())
+        result = ai_convert(obj_name, object_type, sql_code, model=model, source_type=stype)
         return jsonify(result)
     except Exception as e:
         logger.exception("AI convert failed")

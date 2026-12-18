@@ -94,7 +94,7 @@ function _valLogicHtml(r){
   const cov = r.logic_coverage || {};
   const note = cov.unparsed ? ` · ${cov.unparsed} source statement${cov.unparsed!==1?'s':''} not analysed` : '';
   return `<details class="val-logic"${bad?' open':''}><summary>Source ⇄ target logic: <b>${rows.length-bad} of ${rows.length}</b> match${note}</summary>
-    <table class="val-ltab"><thead><tr><th></th><th>Logic</th><th>Source (T-SQL)</th><th>Target (PySpark)</th></tr></thead><tbody>` +
+    <table class="val-ltab"><thead><tr><th></th><th>Logic</th><th>Source (${r.dialect==='snowflake'?'Snowflake':'T-SQL'})</th><th>Target (PySpark)</th></tr></thead><tbody>` +
     rows.map(x => `<tr class="val-l-${x.status}"><td>${_VAL_ICON[x.status]||''}</td><td class="val-ldim">${_vesc(x.dimension)}</td>
       <td>${_vesc(x.source)}</td><td>${_vesc(x.target)}${x.detail?`<div class="val-ldet">${_vesc(x.detail)}</div>`:''}</td></tr>`).join('') +
     `</tbody></table></details>`;
@@ -109,7 +109,7 @@ function _valExecHtml(r, idx){
   if(e.reason) h += `<div class="val-det">${_vesc(e.reason)}</div>`;
   if(e.needs_params && e.needs_params.length){
     h += `<div class="val-params">` + e.needs_params.map(p =>
-      `<input class="form-inp" data-vp="${_vesc(p)}" id="vp_${idx}_${_vesc(p)}" placeholder="@${_vesc(p)}" value="${_vesc((r.paramValues||{})[p]||'')}">`).join('') +
+      `<input class="form-inp" data-vp="${_vesc(p)}" id="vp_${idx}_${_vesc(p)}" placeholder="${r.dialect==='snowflake'?'':'@'}${_vesc(p)}" value="${_vesc((r.paramValues||{})[p]||'')}">`).join('') +
       `<button class="btn btn-primary btn-xs" onclick="valRunExec(${idx}, true)">Run</button></div>`;
   }
   (e.checks||[]).forEach(c => { h += _valCheckRow(c); });
@@ -129,7 +129,99 @@ function _valAiHtml(r){
   return h + '</div>';
 }
 
-let _valFilter = 'all', _valQuery = '';
+function _valFixHtml(r){
+  const f = r.fix; if(!f) return '';
+  let h = `<div class="val-sub"><div class="val-sub-hd">Fix with AI ${f.status?_valPill(f.status, f.label):''}</div>`;
+  if(f.state) h += `<div class="val-det"><span class="spin" style="border-top-color:var(--accent-primary);width:10px;height:10px;"></span> ${_vesc(f.state)}</div>`;
+  if(f.message) h += `<div class="val-det">${_vesc(f.message)}</div>`;
+  (f.remaining||[]).slice(0,6).forEach(x => { h += _valCheckRow({status:'fail', label:'Still failing', detail:x}); });
+  return h + '</div>';
+}
+
+/* Everything validation found for one notebook, as plain sentences for the model:
+   failed/warned static checks, logic differences, Run & compare and AI review findings.
+   Missing Unity Catalog tables are data problems, not code problems — left out. */
+function _valProblems(r){
+  const out = [];
+  (r.checks||[]).forEach(c => {
+    if(c.status!=='fail' && c.status!=='warn') return;
+    if(c.id==='catalog' || String(c.id||'').startsWith('logic')) return;
+    const items = (c.items||[]).slice(0,6).join('; ');
+    out.push(`${c.label}: ${c.detail}${items?' ['+items+']':''}`);
+  });
+  (r.logic||[]).forEach(m => { if(m.status!=='pass') out.push(`Logic ${m.dimension}: source ${m.source} vs notebook ${m.target}${m.detail?' — '+m.detail:''}`); });
+  const e = r.exec;
+  if(e && (e.status==='fail' || e.status==='warn')){
+    if(e.reason) out.push('Run & compare: '+e.reason);
+    (e.checks||[]).forEach(c => { if(c.status==='fail' || c.status==='warn') out.push(`Run & compare ${c.label}: ${c.detail}`); });
+  }
+  const a = r.ai;
+  if(a && (a.status==='fail' || a.status==='warn')) (a.issues||[]).forEach(i => out.push(`AI review: ${i.issue}${i.fix?' (fix: '+i.fix+')':''}`));
+  return out.slice(0,30);
+}
+
+async function valFixAi(idx, quiet){
+  const r = VALIDATION && VALIDATION.results[idx]; if(!r) return false;
+  const fi = (HELPER_RESULT.files||[]).findIndex(x => x.name===r.name);
+  if(fi < 0){ toast('Notebook not found — convert again.','terr'); return false; }
+  const f = HELPER_RESULT.files[fi];
+  const problems = _valProblems(r);
+  if(!problems.length){
+    r.fix = {status:'skip', label:'NOTHING TO FIX', message:'Only Unity Catalog / data findings remain — fix those in the catalog, not in the code.'};
+    valRender(); _valSave(); return false;
+  }
+  r.fix = {state:'Regenerating the notebook with the validation findings (up to 2 rounds)…'}; valRender();
+  // keep the provenance header written at conversion time
+  const hm = f.code.match(/^(?:# ={10,}\n(?:#[^\n]*\n)*?# ={10,}\n\n?|# Converted from [^\n]*\n(?:# (?:Review|WARNING)[^\n]*\n)*\n?)/);
+  const header = hm ? hm[0] : '';
+  try{
+    const res = await fetch('/api/v1/notebooks/validate/ai-fix', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({name:f.name, object_type:f.object_type, code:f.code.slice(header.length), source_sql:_valSrcSql(f.name),
+                            helper_code:HELPER_RESULT.helper_code||'', problems})});
+    const d = await res.json();
+    if(!d.success){ r.fix = {status:'skip', label:'UNAVAILABLE', message:'Fix with AI unavailable: '+(d.error||'')}; valRender(); _valSave(); return false; }
+    if(!d.changed){
+      r.fix = {status:'warn', label:'NO CHANGE', message:'The model could not produce a notebook with fewer failures; the notebook was kept.', remaining:d.remaining_issues||[]};
+      valRender(); _valSave(); return false;
+    }
+    const code = header + d.pyspark_code;
+    HELPER_RESULT.files[fi] = Object.assign({}, f, {code, lines:code.split('\n').length});
+    try{ sessionStorage.setItem('ms_helper_result', JSON.stringify(HELPER_RESULT)); }catch(e){}
+    if(typeof renderSeparateFiles==='function' && HELPER_RESULT.sp_view_count!=null){ try{ renderSeparateFiles(HELPER_RESULT); }catch(e){} }
+    // re-validate this notebook exactly like the Validate button (incl. catalog check)
+    const opts = _valOpts();
+    const vr = await fetch('/api/v1/notebooks/validate', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({objects:[{name:f.name, object_type:f.object_type, code, source_sql:_valSrcSql(f.name)}],
+                            helper_code:HELPER_RESULT.helper_code||'', catalog:opts.catalog, schema:opts.schema, check_catalog:opts.check_catalog})});
+    const vd = await vr.json();
+    const before = _valOverall(r);
+    if(vd.success && vd.results && vd.results[0]){
+      const nr = vd.results[0];
+      nr.fix = {status: nr.status==='fail' ? 'warn' : 'pass', label: `FIXED IN ${d.rounds} ROUND${d.rounds!==1?'S':''}`,
+                message: `Notebook regenerated (${before.toUpperCase()} → ${nr.status.toUpperCase()}). Review the change before deploying.`,
+                remaining: nr.status==='fail' ? (d.remaining_issues||[]) : []};
+      VALIDATION.results[idx] = nr;
+    }
+    VALIDATION.sig = _valSig();
+    _valSave(); updDeployList(); valRender();
+    if(_valOpts().ai) await valRunAi(idx);
+    if(!quiet) toast(`${f.name}: notebook regenerated by AI and validated again.`, 'tok', 4500);
+    return true;
+  }catch(e){
+    r.fix = {status:'skip', label:'UNAVAILABLE', message:e.message}; valRender(); _valSave(); return false;
+  }
+}
+
+async function valFixAllFailing(){
+  if(!VALIDATION) return;
+  const btn = G('btnValFixAll'); if(btn) btn.disabled = true;
+  const idxs = VALIDATION.results.map((r, i) => _valOverall(r)==='fail' ? i : -1).filter(i => i >= 0);
+  let fixed = 0;
+  for(const i of idxs){ if(await valFixAi(i, true)) fixed++; }
+  toast(`Fix with AI: ${fixed} of ${idxs.length} failing notebook${idxs.length!==1?'s':''} regenerated.`, fixed ? 'tok' : 'tinfo', 5000);
+}
+
+let _valFilter = 'all', _valQuery = '', _valTyped = false;
 
 // Toolbar (filter chips + search) is built once so typing in the search box keeps focus
 // while Run & compare / AI review progress re-renders the list.
@@ -139,7 +231,10 @@ function _valEnsureLayout(box){
     <div class="val-tools" id="valTools">
       <div class="val-chips">${['all','fail','warn','pass'].map(k =>
         `<button class="val-chip val-chip-${k}${_valFilter===k?' on':''}" data-f="${k}" onclick="valSetFilter('${k}')">${k==='all'?'All':k[0].toUpperCase()+k.slice(1)} <b id="valCnt_${k}">0</b></button>`).join('')}</div>
-      <input class="form-inp val-search" id="valSearch" placeholder="Search notebooks…" value="${_vesc(_valQuery)}" oninput="valSetQuery(this.value)">
+      <input class="form-inp val-search" id="valSearch" type="search" name="val-notebook-filter" autocomplete="off"
+        autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other"
+        readonly onfocus="this.removeAttribute('readonly')" onkeydown="_valTyped=true" onpaste="_valTyped=true"
+        placeholder="Search notebooks…" value="${_vesc(_valQuery)}" oninput="valSetQuery(this.value)">
       <button class="btn btn-ghost btn-xs" onclick="valExpandAll(true)" title="Expand all details">⊕</button>
       <button class="btn btn-ghost btn-xs" onclick="valExpandAll(false)" title="Collapse all details">⊖</button>
     </div>
@@ -151,7 +246,23 @@ function valSetFilter(f){
   document.querySelectorAll('#valTools .val-chip').forEach(b => b.classList.toggle('on', b.dataset.f===f));
   valRender();
 }
-function valSetQuery(q){ _valQuery = q || ''; valRender(); }
+/* The browser's password manager can autofill the search box with the signed-in
+   e-mail (the PAT field is a password input on the same page), which hid every
+   result behind "No notebooks match 'name@company.com'". Text the user did not
+   type or paste is ignored. */
+function valSetQuery(q){
+  q = q || '';
+  if(q && !_valTyped && /@/.test(q)){
+    const el = G('valSearch'); if(el) el.value = _valQuery;
+    return;
+  }
+  _valQuery = q; valRender();
+}
+function valClearSearch(){
+  _valQuery = ''; _valTyped = false;
+  const el = G('valSearch'); if(el) el.value = '';
+  if(_valFilter !== 'all') valSetFilter('all'); else valRender();
+}
 function valExpandAll(open){ document.querySelectorAll('#valList details').forEach(d => { d.open = open; }); }
 
 function _valExportBtn(){
@@ -174,12 +285,16 @@ function valRender(){
   if(stale) head += `<div class="alert a-warn" style="margin-bottom:10px;"><span class="a-ico">⚠</span> The notebooks changed since this validation (${_vesc(VALIDATION.at)}). Click <strong>Validate</strong> again.</div>`;
   else head += `<div class="val-meta">Validated ${_vesc(VALIDATION.at)} · ${total} notebook${total!==1?'s':''}</div>`;
   const pct = n => (100*n/Math.max(total,1)).toFixed(1)+'%';
+  if(counts.fail && !stale) head += `<div class="val-fixall"><button class="btn btn-ghost btn-xs" id="btnValFixAll" onclick="valFixAllFailing()"
+      title="Fix with AI for every failing notebook, one after another">✨ Fix all failing (${counts.fail})</button></div>`;
   head += `<div class="val-bar" title="${counts.pass} pass · ${counts.warn} warn · ${counts.fail} fail">
     <span class="val-bar-pass" style="width:${pct(counts.pass)}"></span><span class="val-bar-warn" style="width:${pct(counts.warn)}"></span><span class="val-bar-fail" style="width:${pct(counts.fail)}"></span></div>`;
   G('valHead').innerHTML = head;
   G('valCnt_all').textContent = total;
   ['pass','warn','fail'].forEach(k => { G('valCnt_'+k).textContent = counts[k]; });
 
+  const sb = G('valSearch');
+  if(sb && sb.value !== _valQuery && !_valTyped) sb.value = _valQuery;
   const q = _valQuery.trim().toLowerCase();
   let h = '', shown = 0;
   VALIDATION.results.forEach((r, idx) => {
@@ -195,15 +310,21 @@ function valRender(){
       <div class="val-obj-hd">${_valPill(s)}<span class="val-name">${_vesc(r.name)}</span>
         <span class="val-type">${_vesc((r.object_type||'').replace('stored_procedure','SP').toUpperCase())}</span>
         ${r.read_only?'<span class="val-ro" title="No writes on either side — eligible for Run & compare">read-only</span>':''}
-        ${(!r.exec && r.read_only && r.status!=='fail') ? `<button class="btn btn-ghost btn-xs" style="margin-left:auto;" onclick="valRunExec(${idx})">▶ Run &amp; compare</button>` : ''}
+        <span style="margin-left:auto;display:flex;gap:6px;">
+        ${(!r.exec && r.read_only && r.status!=='fail') ? `<button class="btn btn-ghost btn-xs" onclick="valRunExec(${idx})">▶ Run &amp; compare</button>` : ''}
+        ${(s==='fail' || s==='warn') && !stale ? `<button class="btn btn-ghost btn-xs" onclick="valFixAi(${idx})" ${r.fix&&r.fix.state?'disabled':''}
+            title="Send the failed checks to the AI converter, regenerate the notebook and validate it again (max 2 rounds)">✨ Fix with AI</button>` : ''}
+        </span>
       </div>
+      ${_valFixHtml(r)}
       ${nonPass.map(_valCheckRow).join('')}
       ${passCnt ? `<details class="val-items val-passed"><summary>${passCnt} check${passCnt!==1?'s':''} passed</summary>${checks.filter(c=>c.status==='pass').map(_valCheckRow).join('')}</details>` : ''}
       ${_valLogicHtml(r)}
       ${_valExecHtml(r, idx)}${_valAiHtml(r)}
     </div>`;
   });
-  if(!shown) h = `<div class="val-none">No notebooks match ${_valFilter!=='all'?'<b>'+_valFilter.toUpperCase()+'</b>':''}${q?' “'+_vesc(_valQuery)+'”':''}.</div>`;
+  if(!shown) h = `<div class="val-none">No notebooks match ${_valFilter!=='all'?'<b>'+_valFilter.toUpperCase()+'</b>':''}${q?' “'+_vesc(_valQuery)+'”':''}.
+    <a href="#" class="val-link" onclick="valClearSearch();return false;">Show all ${total}</a></div>`;
   G('valList').innerHTML = h;
 }
 

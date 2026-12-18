@@ -1084,7 +1084,7 @@ window.aiConvertSelected = async function(){
       }
       // One provenance line; manual-review notes and syntax errors only when present.
       // Token usage stays out of the notebook (logged to the console instead).
-      var header = '# Converted from T-SQL by Migration Studio AI (' + data.model + ', ' + new Date().toISOString().slice(0,10) + ')\n';
+      var header = '# Converted from ' + (data.dialect === 'snowflake' ? 'Snowflake SQL' : 'T-SQL') + ' by Migration Studio AI (' + data.model + ', ' + new Date().toISOString().slice(0,10) + ')\n';
       (data.notes||[]).slice(0,3).forEach(function(n){ header += '# Review: ' + n + '\n'; });
       if(data.valid_syntax === false) header += '# WARNING: syntax error: ' + (data.syntax_errors||[]).join('; ') + '\n';
       header += '\n';
@@ -1135,6 +1135,8 @@ window.aiConvertSelected = async function(){
           object_type: r.objType, lines: full.split('\n').length,
         };
       }),
+      // source SQL travels with the conversion so Validate / Fix with AI can compare against it
+      source_sql: Object.fromEntries(sel.map(function(o){ return [o.key || o.name || '', o.code || '']; })),
     };
     if(typeof updDeployList === 'function') updDeployList();
     if(G('wf1')) G('wf1').className = 'wf-step done';

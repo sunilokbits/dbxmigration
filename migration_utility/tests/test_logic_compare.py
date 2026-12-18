@@ -136,10 +136,32 @@ class TestCompare(unittest.TestCase):
         self.assertNotIn("UPDATE SET", writes.get("items", []))
 
     def test_static_validate_includes_logic_matrix(self):
-        r = nv.static_validate("VW_CustomerOrderSummary", "view", _src(), GOOD_VIEW_NB)
-        self.assertEqual(r["status"], nv.PASS)
+        import snowflake_converter as sfc
+        code, note = sfc.ensure_view_created("VW_CustomerOrderSummary", GOOD_VIEW_NB, _src(), "tsql")
+        self.assertIn("CREATE OR REPLACE VIEW {catalog}.{schema}.VW_CustomerOrderSummary", code)
+        r = nv.static_validate("VW_CustomerOrderSummary", "view", _src(), code)
+        self.assertEqual(r["status"], nv.PASS, [c for c in r["checks"] if c["status"] != nv.PASS])
         self.assertEqual(len(r["logic"]), 6)
         self.assertEqual(r["logic_coverage"]["matching"], 6)
+
+
+    def test_view_that_never_creates_the_view_fails(self):
+        r = nv.static_validate("VW_CustomerOrderSummary", "view", _src(), GOOD_VIEW_NB)
+        persist = next(c for c in r["checks"] if c["id"] == "persist")
+        self.assertEqual(persist["status"], nv.FAIL)
+        temp_only = GOOD_VIEW_NB + '\nresult_df.createOrReplaceTempView("VW_CustomerOrderSummary")\n'
+        r = nv.static_validate("VW_CustomerOrderSummary", "view", _src(), temp_only)
+        self.assertEqual(next(c for c in r["checks"] if c["id"] == "persist")["status"], nv.FAIL)
+
+    def test_create_view_sql_is_not_counted_twice(self):
+        """CREATE VIEW v AS <q> plus spark.sql(<q>) is one query for the logic compare."""
+        code = ('view_sql = f"""SELECT o.CustomerID, COUNT(*) AS n FROM {catalog}.{schema}.Orders o '
+                'LEFT JOIN {catalog}.{schema}.Customers c ON o.CustomerID = c.CustomerID GROUP BY o.CustomerID"""\n'
+                'spark.sql(f"CREATE OR REPLACE VIEW {catalog}.{schema}.v AS {view_sql}")\n'
+                'result_df = spark.sql(view_sql)\n')
+        p = lc.target_profile(code)
+        self.assertEqual(dict(p["joins"]), {"left": 1})
+        self.assertEqual(p["group_by"], {"customerid"})
 
 
 class TestAiConvertCleanup(unittest.TestCase):

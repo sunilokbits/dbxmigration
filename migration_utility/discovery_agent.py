@@ -671,13 +671,16 @@ def _scan_live_snowflake(source_config: dict, password: str, schema_filter: str 
     # Stored Procedures
     try:
         cursor.execute(f"""
-            SELECT PROCEDURE_SCHEMA, PROCEDURE_NAME, PROCEDURE_DEFINITION
+            SELECT PROCEDURE_SCHEMA, PROCEDURE_NAME, PROCEDURE_DEFINITION,
+                   ARGUMENT_SIGNATURE, DATA_TYPE, PROCEDURE_LANGUAGE
             FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.PROCEDURES
             WHERE 1=1 {_sf}
             ORDER BY PROCEDURE_NAME
         """)
         for row in cursor.fetchall():
-            objects.append(('stored_procedure', f"{row[0]}.{row[1]}", row[2] or ''))
+            objects.append(('stored_procedure', f"{row[0]}.{row[1]}",
+                            snowflake_connector.snowflake_object_ddl(
+                                "stored_procedure", row[0], row[1], row[2] or '', row[3], row[4], row[5], database)))
     except Exception:
         pass
 
@@ -697,13 +700,16 @@ def _scan_live_snowflake(source_config: dict, password: str, schema_filter: str 
     # Functions (UDFs)
     try:
         cursor.execute(f"""
-            SELECT FUNCTION_SCHEMA, FUNCTION_NAME, FUNCTION_DEFINITION
+            SELECT FUNCTION_SCHEMA, FUNCTION_NAME, FUNCTION_DEFINITION,
+                   ARGUMENT_SIGNATURE, DATA_TYPE, FUNCTION_LANGUAGE
             FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.FUNCTIONS
             WHERE 1=1 {_sfn}
             ORDER BY FUNCTION_NAME
         """)
         for row in cursor.fetchall():
-            objects.append(('udf', f"{row[0]}.{row[1]}", row[2] or ''))
+            objects.append(('udf', f"{row[0]}.{row[1]}",
+                            snowflake_connector.snowflake_object_ddl(
+                                "udf", row[0], row[1], row[2] or '', row[3], row[4], row[5], database)))
     except Exception:
         pass
 
@@ -831,7 +837,9 @@ def _scan_live_redshift(source_config: dict, password: str, schema_filter: str =
             ORDER BY p.proname
         """)
         for row in cursor.fetchall():
-            objects.append(('stored_procedure', f"{row[0]}.{row[1]}", row[2] or ''))
+            objects.append(('stored_procedure', f"{row[0]}.{row[1]}",
+                            snowflake_connector.snowflake_object_ddl(
+                                "stored_procedure", row[0], row[1], row[2] or '', row[3], row[4], row[5], database)))
     except Exception:
         pass
 

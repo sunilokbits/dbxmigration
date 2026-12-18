@@ -280,17 +280,86 @@ def profile_sql_tree(tree, prof: dict) -> None:
         prof["case_lits"] |= _lits(c)
 
 
-def source_profile(sql: str) -> dict:
+def prepare_snowflake(sql: str) -> str:
+    """Snowflake Scripting / DDL -> data statements separated by ';' (same idea as prepare_tsql)."""
+    s = re.sub(r"/\*.*?\*/", " ", sql or "", flags=re.S)
+    s = re.sub(r"--[^\n]*", " ", s)
+    s = re.sub(r"//[^\n]*", " ", s)
+    body = re.search(r"\$\$(.*)\$\$", s, re.S)
+    if body:
+        s = body.group(1)
+        # scalar SQL function: the body is one expression -> profile it as SELECT <expr>
+        if not re.search(r"(?is)^\s*(?:SELECT|WITH|DECLARE|BEGIN|INSERT|UPDATE|DELETE|MERGE|CREATE|LET|CALL|"
+                         r"def|import|from|function|var|return)\b", s) and ";" not in s.strip().rstrip(";"):
+            if re.search(r"\bLANGUAGE\s+SQL\b", sql or "", re.I) or not re.search(r"\bLANGUAGE\b", sql or "", re.I):
+                return "SELECT " + s.strip().rstrip(";")
+    else:
+        s = re.sub(r"(?is)^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:SECURE\s+)?(?:RECURSIVE\s+)?VIEW\s+[\w\.\"$]+"
+                   r"(?:\s*\([^)]*\))?\s+(?:COPY\s+GRANTS\s+)?(?:COMMENT\s*=\s*'[^']*'\s+)?AS\b", " ", s)
+    masked = _blank_strings(s)
+    # DECLARE section (variable / cursor / exception declarations) up to the first BEGIN
+    dm = re.search(r"\bDECLARE\b.*?\bBEGIN\b", masked, re.I | re.S)
+    if dm:
+        s = s[:dm.start()] + "; BEGIN" + s[dm.end():]
+    s = re.sub(r"\bEXCEPTION\b(?:\s+WHEN\b.*?)(?=\bEND\b\s*;)", ";", s, flags=re.I | re.S)
+    s = re.sub(r"\bINTO\s+:\w+(?:\s*,\s*:\w+)*", " ", s, flags=re.I)                 # SELECT ... INTO :a, :b
+    s = re.sub(r"\b(?:LET\s+)?\w+\s*(?:\w+\s*)?:=\s*(?=\(\s*(?:SELECT|WITH)\b)", ";", s, flags=re.I)  # res := (SELECT
+    s = re.sub(r"\b(?:LET\s+)?\w+(?:\s+\w+)?\s*:=[^;]*;", ";", s, flags=re.I)          # x := expr;
+    s = re.sub(r"\bLET\s+\w+\s+(?:CURSOR|RESULTSET)\b[^;]*;", ";", s, flags=re.I)
+    s = re.sub(r"\bRETURN\b[^;]*;", ";", s, flags=re.I)
+    s = re.sub(r"\bRAISE\b[^;]*;", ";", s, flags=re.I)
+    s = re.sub(r"\bEND\s+(?:IF|FOR|WHILE|LOOP|REPEAT|CASE)\b", ";", s, flags=re.I)
+    s = re.sub(r"\b(?:ELSE)?IF\b.*?\bTHEN\b", ";", s, flags=re.I | re.S)
+    s = re.sub(r"\bFOR\s+\w+\s+IN\b.*?\bDO\b", ";", s, flags=re.I | re.S)
+    s = re.sub(r"\bWHILE\b.*?\bDO\b", ";", s, flags=re.I | re.S)
+    s = re.sub(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:LOCAL\s+|GLOBAL\s+)?(?:TEMP(?:ORARY)?\s+|TRANSIENT\s+|VOLATILE\s+)?"
+               r"TABLE\s+[\w\.\"]+\s+AS\b", ";", s, flags=re.I)                     # CTAS: keep the SELECT
+    s = re.sub(r"\bEXECUTE\s+IMMEDIATE\b[^;]*;", ";", s, flags=re.I)
+    s = re.sub(r"(?<![:\w]):(?=[A-Za-z_])", "", s)                                  # :BIND -> BIND
+    s = _blocks_to_breaks(s)
+    s = re.sub(r"(;\s*)+", ";\n", s)
+    return s
+
+
+def _blocks_to_breaks(s: str) -> str:
+    """BEGIN / END blocks and procedural ELSE -> ';'. CASE ... ELSE ... END is kept."""
+    masked = _blank_strings(s)
+    stack, cut = [], []
+    for t in re.finditer(r"\b(CASE|BEGIN|END|ELSE)\b", masked, re.I):
+        w = t.group(1).upper()
+        if w == "CASE":
+            stack.append("case")
+        elif w == "BEGIN":
+            stack.append("begin")
+            cut.append((t.start(), t.end()))
+        elif w == "END":
+            if (stack.pop() if stack else "begin") == "begin":
+                cut.append((t.start(), t.end()))
+        elif not (stack and stack[-1] == "case"):
+            cut.append((t.start(), t.end()))
+    out, i = [], 0
+    for a, b in cut:
+        out.append(s[i:a])
+        out.append(";")
+        i = b
+    out.append(s[i:])
+    return "".join(out)
+
+
+def source_profile(sql: str, dialect: str = "tsql") -> dict:
     prof = empty_profile()
     if sqlglot is None:
         prof["error"] = "sqlglot not installed"
         return prof
-    text = prepare_tsql(sql)
+    if dialect == "snowflake":
+        text, read = prepare_snowflake(sql), "snowflake"
+    else:
+        text, read = prepare_tsql(sql), "tsql"
     for chunk in [c for c in text.split(";") if c.strip()]:
         if not re.search(r"\b(SELECT|INSERT|UPDATE|DELETE|MERGE|WITH)\b", chunk, re.I):
             continue
         try:
-            trees = sqlglot.parse(chunk, read="tsql", error_level=sqlglot.ErrorLevel.IGNORE)
+            trees = sqlglot.parse(chunk, read=read, error_level=sqlglot.ErrorLevel.IGNORE)
         except Exception:
             prof["unparsed"] += 1
             continue
@@ -320,7 +389,7 @@ def _parse_spark(text: str, as_expr: bool):
 # PySpark side (ast)
 # ═══════════════════════════════════════════════════════════════════════════
 
-def _str_of(node) -> str | None:
+def _str_of(node, svars: dict | None = None) -> str | None:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     if isinstance(node, ast.JoinedStr):
@@ -328,10 +397,30 @@ def _str_of(node) -> str | None:
         for v in node.values:
             if isinstance(v, ast.Constant):
                 parts.append(str(v.value))
+            elif svars and isinstance(v, ast.FormattedValue) and isinstance(v.value, ast.Name) \
+                    and v.value.id in svars:
+                parts.append(svars[v.value.id])
             else:
                 parts.append("x")
         return "".join(parts)
+    if svars and isinstance(node, ast.Name) and node.id in svars:
+        return svars[node.id]
     return None
+
+
+def _string_vars(tree) -> dict:
+    """{name: text} for `name = "..."` / f"..." assignments (view_sql = f\"\"\"...\"\"\")."""
+    out = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            t = _str_of(n.value, out)
+            if t and t.strip():
+                out[n.targets[0].id] = t
+    return out
+
+
+_CREATE_VIEW_AS = re.compile(r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?VIEW\s+"
+                             r"(?:IF\s+NOT\s+EXISTS\s+)?[`\w.]+\s*(?:\([^)]*\)\s*)?AS\s+", re.I)
 
 
 def _attr(call: ast.Call) -> str:
@@ -463,12 +552,14 @@ def target_profile(code: str) -> dict:
                 and isinstance(n.func.value, ast.Call):
             over_inner.add(id(n.func.value))
     prof["statements"] = 1
+    svars = _string_vars(tree)
+    seen_sql, view_bodies = set(), []
     for n in ast.walk(tree):
         if not isinstance(n, ast.Call):
             continue
         a = _attr(n)
         first = n.args[0] if n.args else None
-        s0 = _str_of(first) if first is not None else None
+        s0 = _str_of(first, svars if a == "sql" else None) if first is not None else None
         is_F = isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) \
             and n.func.value.id in ("F", "functions")
         if a == "join" and isinstance(n.func, ast.Attribute) and n.args:
@@ -548,6 +639,16 @@ def target_profile(code: str) -> dict:
             v = _value_const(n.args[0])
             prof["case_lits"] |= ({v} if v else set()) | _py_lits(n.args[0])
         elif a in ("sql",) and s0 is not None:
+            if _CREATE_VIEW_AS.match(s0):
+                # CREATE VIEW v AS <q>: the same query is usually also built as the
+                # result (spark.sql(<q>) or DataFrame code) — profiled at the end
+                # only when nothing else carries the logic, so it is not counted twice.
+                view_bodies.append(_CREATE_VIEW_AS.sub("", s0, count=1))
+                continue
+            key = re.sub(r"\s+", " ", s0).strip().lower()
+            if key in seen_sql:
+                continue
+            seen_sql.add(key)
             for t in _parse_spark(s0, False) or []:
                 if t is not None and not isinstance(t, exp.Command):
                     profile_sql_tree(t, prof)
@@ -556,6 +657,17 @@ def target_profile(code: str) -> dict:
                 s = _str_of(e)
                 t = _parse_spark(s or "", True)
                 if t is not None:
+                    profile_sql_tree(t, prof)
+    has_logic = any(prof[k] for k in ("joins", "filter_cols", "group_by", "aggs", "windows",
+                                       "case_lits", "all_cols", "order_by", "set_ops"))
+    if not has_logic and not _py_cols(tree) - {"catalog", "schema"}:
+        for body in view_bodies:
+            key = re.sub(r"\s+", " ", body).strip().lower()
+            if key in seen_sql:
+                continue
+            seen_sql.add(key)
+            for t in _parse_spark(body, False) or []:
+                if t is not None and not isinstance(t, exp.Command):
                     profile_sql_tree(t, prof)
     prof["all_cols"] |= _py_cols(tree)
     prof["all_lits"] |= _py_lits(tree)
@@ -749,13 +861,19 @@ def compare(src: dict, tgt: dict) -> dict:
     return {"checks": checks, "matrix": rows, "coverage": coverage}
 
 
-def compare_logic(source_sql: str, pyspark_code: str) -> dict:
+def compare_logic(source_sql: str, pyspark_code: str, dialect: str = "tsql", ignore_names=()) -> dict:
+    """ignore_names: source parameters / notebook widgets — names that look like
+    columns in the source SQL (WHERE customer_id = CUST_ID) but are values."""
     if sqlglot is None:
         return {"checks": [{"id": "logic", "label": "Source ⇄ target logic", "status": INFO,
                             "detail": "Logic comparison unavailable (sqlglot is not installed)."}],
                 "matrix": [], "coverage": {}}
-    src = source_profile(source_sql)
+    src = source_profile(source_sql, dialect)
     tgt = target_profile(pyspark_code)
+    ignore = {_n(x) for x in ignore_names or () if x} - {"catalog", "schema"}
+    if ignore:
+        for k in ("filter_cols", "join_keys", "group_by", "win_partitions", "order_by"):
+            src[k] = {c for c in src[k] if c not in ignore}
     if tgt.get("error"):
         return {"checks": [], "matrix": [], "coverage": {}}
     if src["statements"] == 0 and not src["unparsed"]:

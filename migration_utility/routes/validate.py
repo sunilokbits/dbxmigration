@@ -52,6 +52,33 @@ def _connector(data: dict):
     return DatabricksConnector(host, token)
 
 
+def _source_type() -> str:
+    """Connector type of the configured source (snowflake, sqlserver, …) — tells
+    the validator which SQL dialect the source objects are written in."""
+    try:
+        cfg = get_config() or {}
+        src = cfg.get("source") if isinstance(cfg.get("source"), dict) else {}
+        if not src:
+            return ""
+        from source_registry import connector_type
+        return connector_type(src)
+    except Exception:
+        return ""
+
+
+def _stype_for(name: str, sql: str, configured: str) -> str:
+    """Source type for one object: the built-in demo objects are T-SQL whatever
+    source is configured; everything else was loaded from the configured source."""
+    try:
+        from stored_procedures import ALL_OBJECTS
+        o = ALL_OBJECTS.get(name)
+        if o and (not (sql or "").strip() or (o.get("code") or "").strip() == (sql or "").strip()):
+            return "sqlserver"
+    except Exception:
+        pass
+    return configured
+
+
 def _catalog_query(sql: str):
     import dbsql_client
     return dbsql_client.execute_query(sql)
@@ -72,12 +99,14 @@ def validate_notebooks():
         return jsonify({"success": False, "error": bad}), 400
     check_catalog = bool(data.get("check_catalog")) and catalog and schema
 
+    stype = (data.get("source_type") or "").strip().lower() or _source_type()
     results = []
     for o in objects:
         name = (o.get("name") or "").strip()
         try:
-            r = nv.static_validate(name, o.get("object_type", ""), _source_sql_for(name, o.get("source_sql")),
-                                   o.get("code", ""), helper)
+            src_sql = _source_sql_for(name, o.get("source_sql"))
+            r = nv.static_validate(name, o.get("object_type", ""), src_sql,
+                                   o.get("code", ""), helper, source_type=_stype_for(name, src_sql, stype))
             if check_catalog and r["checks"][0]["status"] == nv.PASS:
                 r["checks"].append(nv.catalog_validate(r, catalog, schema, _catalog_query))
                 r["status"] = nv.overall(r["checks"])
@@ -106,9 +135,15 @@ def _profile_source(name: str, object_type: str, static: dict, params: dict):
     src = cfg.get("source") if isinstance(cfg.get("source"), dict) else {}
     from source_registry import connector_type
     stype = connector_type(src) if src else ""
+    dialect = static.get("dialect") or "tsql"
+    if (stype == "snowflake") != (dialect == "snowflake"):
+        return None, (f"The object is {nv.DIALECT_LABEL.get(dialect, dialect)} but the configured source is "
+                      f"{src.get('source_type') or 'none'}; only the Databricks side was run.")
+    if stype == "snowflake":
+        return _profile_snowflake_source(src, name, object_type, static, params)
     if stype not in _SQLSERVER_FAMILY:
-        return None, (f"Source comparison needs a SQL Server / Azure SQL / Synapse source in Settings "
-                      f"(current: {src.get('source_type') or 'none'}); only the Databricks side was run.")
+        return None, (f"Source comparison needs a SQL Server / Azure SQL / Synapse or Snowflake source in "
+                      f"Settings (current: {src.get('source_type') or 'none'}); only the Databricks side was run.")
     stmt, args = nv.source_exec_statement(name, object_type, static, params)
     if stmt is None:
         return None, args
@@ -160,6 +195,48 @@ def _profile_source(name: str, object_type: str, static: dict, params: dict):
             pass
 
 
+def _profile_snowflake_source(src: dict, name: str, object_type: str, static: dict, params: dict):
+    """Snowflake side of Run & compare. Only read-only objects get here (the
+    caller checks static['read_only']); the session also runs in a transaction
+    that is rolled back, and the statement is a SELECT / CALL of that object."""
+    database = (src.get("database") or "").strip()
+    stmt, args = nv.source_exec_statement(name, object_type, static, params, dialect="snowflake",
+                                          database=database, schema=(src.get("schema") or "").strip())
+    if stmt is None:
+        return None, args
+    from config_cache import get_source_password
+    import snowflake_connector
+    password = get_source_password(source_type=src.get("source_type", ""))
+    conn = snowflake_connector.get_snowflake_connection(
+        account=(src.get("account") or src.get("server") or "").strip(),
+        username=(src.get("username") or "").strip(), password=password, database=database,
+        warehouse=(src.get("warehouse") or "").strip(), role=(src.get("role") or "").strip(), timeout=30)
+    try:
+        cur = conn.cursor()
+        cur.execute("BEGIN")
+        cur.execute(stmt, tuple(args)) if args else cur.execute(stmt)
+        if not cur.description:
+            return None, "Source object returned no result set."
+        cols = [d[0] for d in cur.description]
+        rows = cur.fetchmany(_SOURCE_ROW_CAP + 1)
+        capped = len(rows) > _SOURCE_ROW_CAP
+        otype = (object_type or "").lower()
+        # a scalar UDF / a procedure that RETURNs one value -> compare the value
+        scalar = (otype == "udf" and not static.get("returns_table")) or \
+            (otype in ("stored_procedure", "procedure") and len(cols) == 1 and len(rows) == 1
+             and not static.get("returns_table"))
+        return nv.profile_rows(cols, rows[:_SOURCE_ROW_CAP], capped, scalar=scalar), ""
+    finally:
+        try:
+            conn.cursor().execute("ROLLBACK")
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _harness_dir(workspace_path: str) -> str:
     base = (workspace_path or "/Shared/Migrations").rstrip("/")
     return f"{base}/_validation"
@@ -182,7 +259,9 @@ def validate_execute():
     if bad:
         return jsonify({"success": False, "error": bad}), 400
 
-    static = nv.static_validate(name, otype, _source_sql_for(name, d.get("source_sql")), code, helper)
+    src_sql = _source_sql_for(name, d.get("source_sql"))
+    stype = _stype_for(name, src_sql, (d.get("source_type") or "").strip().lower() or _source_type())
+    static = nv.static_validate(name, otype, src_sql, code, helper, source_type=stype)
     if not static["read_only"]:
         return jsonify({"success": True, "skipped": True,
                         "reason": "Execution check only runs for read-only objects (no INSERT/UPDATE/MERGE/"
@@ -193,7 +272,8 @@ def validate_execute():
     need = nv.missing_param_values(static, params)
     if need:
         return jsonify({"success": True, "skipped": True, "needs_params": need,
-                        "reason": "Enter values for parameters without a source default: " + ", ".join("@" + n for n in need)})
+                        "reason": "Enter values for parameters without a source default: "
+                                  + ", ".join(("" if static.get("dialect") == "snowflake" else "@") + n for n in need)})
 
     try:
         src_profile, src_msg = _profile_source(name, otype, static, params)
@@ -282,14 +362,62 @@ def validate_ai_review():
     model = (d.get("model") or "databricks-claude-sonnet-5").strip()
     try:
         from ai_converter import _invoke_chat
-        static = nv.static_validate(name, d.get("object_type", ""), src, code, d.get("helper_code", ""))
-        text, _ = _invoke_chat({"messages": nv.ai_review_messages(name, src, code, static), "max_tokens": 2048}, model,
-                               feature="validate_review")
-        review = nv.parse_ai_review(text)
+        stype = _stype_for(name, src, (d.get("source_type") or "").strip().lower() or _source_type())
+        static = nv.static_validate(name, d.get("object_type", ""), src, code, d.get("helper_code", ""),
+                                    source_type=stype)
+        messages = nv.ai_review_messages(name, src, code, static)
+        # Reasoning models can spend a small budget thinking and never write the
+        # verdict: give room, and retry once with more when no verdict came back.
+        review = {}
+        for budget in (6000, 12000):
+            text, _ = _invoke_chat({"messages": messages, "max_tokens": budget}, model, feature="validate_review")
+            review = nv.parse_ai_review(text)
+            if not review.get("no_verdict"):
+                break
         return jsonify({"success": True, "model": model, **review})
     except Exception as e:
         logger.warning("AI review failed for %s: %s", name, str(e)[:300])
-        return jsonify({"success": False, "error": str(e)[:400]})
+        from ai_converter import short_error
+        return jsonify({"success": False, "error": short_error(e)})
+
+
+@validate_bp.route("/notebooks/validate/ai-fix", methods=["POST"])
+@login_required
+def validate_ai_fix():
+    """Fix with AI: the failed checks go back to the converter model, which
+    regenerates the notebook; re-validated after each round (max 2)."""
+    d = request.get_json(force=True) or {}
+    name = (d.get("name") or "").strip()
+    code = d.get("code", "") or ""
+    otype = d.get("object_type", "") or ""
+    src = _source_sql_for(name, d.get("source_sql"))
+    if not name or not code or not src:
+        return jsonify({"success": False, "error": "Fix with AI needs the source SQL and the converted notebook."}), 400
+    problems = [str(p)[:400] for p in (d.get("problems") or []) if isinstance(p, (str, int, float))][:30]
+    model = (d.get("model") or "databricks-claude-opus-4-7").strip()
+    stype = _stype_for(name, src, (d.get("source_type") or "").strip().lower() or _source_type())
+    try:
+        from ai_converter import ai_fix
+        r = ai_fix(name, otype, src, code, problems, model=model, source_type=stype,
+                   max_rounds=min(int(d.get("max_rounds") or 2), 2))
+    except Exception as e:
+        logger.warning("AI fix failed for %s: %s", name, str(e)[:300])
+        from ai_converter import short_error
+        return jsonify({"success": False, "error": short_error(e)})
+    if r.get("success"):
+        try:
+            static = nv.static_validate(name, otype, src, r["pyspark_code"], d.get("helper_code", "") or "",
+                                        source_type=stype)
+            r["validation"] = static
+        except Exception:
+            pass
+        try:
+            log_action("notebook_ai_fixed", "notebook", name[:200],
+                       {"rounds": r.get("rounds"), "changed": r.get("changed"),
+                        "remaining": len(r.get("remaining_issues") or [])})
+        except Exception:
+            pass
+    return jsonify({"model": model, **r})
 
 
 @validate_bp.route("/notebooks/validate/export", methods=["POST"])
