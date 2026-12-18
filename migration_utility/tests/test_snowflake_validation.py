@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import re
 import logic_compare as lc
 import notebook_validator as nv
 import snowflake_connector
@@ -46,6 +47,8 @@ class TestDialectAndParsing(unittest.TestCase):
 
     def test_every_fixture_parses_for_logic_compare(self):
         for b in ALL:
+            if re.search(r"\bLANGUAGE\s+PYTHON\b", _fixture(b), re.I):
+                continue                                   # Python UDF: no SQL statements
             p = lc.source_profile(_fixture(b), dialect="snowflake")
             self.assertGreaterEqual(p["statements"], 1, b)
             self.assertEqual(p["unparsed"], 0, b)

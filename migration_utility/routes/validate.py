@@ -136,14 +136,17 @@ def _profile_source(name: str, object_type: str, static: dict, params: dict):
     from source_registry import connector_type
     stype = connector_type(src) if src else ""
     dialect = static.get("dialect") or "tsql"
-    if (stype == "snowflake") != (dialect == "snowflake"):
+    src_dialect = sql_dialects.from_source_type(stype)
+    if src_dialect and src_dialect != dialect:
         return None, (f"The object is {nv.DIALECT_LABEL.get(dialect, dialect)} but the configured source is "
                       f"{src.get('source_type') or 'none'}; only the Databricks side was run.")
     if stype == "snowflake":
         return _profile_snowflake_source(src, name, object_type, static, params)
+    if stype == "redshift":
+        return _profile_redshift_source(src, name, object_type, static, params)
     if stype not in _SQLSERVER_FAMILY:
-        return None, (f"Source comparison needs a SQL Server / Azure SQL / Synapse or Snowflake source in "
-                      f"Settings (current: {src.get('source_type') or 'none'}); only the Databricks side was run.")
+        return None, (f"Source comparison needs a SQL Server / Azure SQL / Synapse, Snowflake or Redshift source "
+                      f"in Settings (current: {src.get('source_type') or 'none'}); only the Databricks side was run.")
     stmt, args = nv.source_exec_statement(name, object_type, static, params)
     if stmt is None:
         return None, args
@@ -237,6 +240,48 @@ def _profile_snowflake_source(src: dict, name: str, object_type: str, static: di
             pass
 
 
+def _profile_redshift_source(src: dict, name: str, object_type: str, static: dict, params: dict):
+    """Redshift side of Run & compare: read-only objects only (the caller checks
+    static['read_only']); runs in a transaction that is always rolled back, with a
+    statement timeout."""
+    stmt, args = nv.source_exec_statement(name, object_type, static, params, dialect="redshift",
+                                          schema=(src.get("schema") or "").strip())
+    if stmt is None:
+        return None, args
+    from config_cache import get_source_password
+    from redshift_client import get_redshift_connection
+    password = get_source_password(source_type=src.get("source_type", ""))
+    conn = get_redshift_connection(server=(src.get("server") or "").strip(),
+                                   username=(src.get("username") or "").strip(), password=password,
+                                   database=(src.get("database") or "").strip(), timeout=30)
+    try:
+        try:
+            conn.autocommit = False
+        except Exception:
+            pass
+        cur = conn.cursor()
+        cur.execute("SET statement_timeout TO 120000")
+        cur.execute(stmt, tuple(args)) if args else cur.execute(stmt)
+        if not cur.description:
+            return None, "Source object returned no result set."
+        cols = [d[0] for d in cur.description]
+        rows = cur.fetchmany(_SOURCE_ROW_CAP + 1)
+        capped = len(rows) > _SOURCE_ROW_CAP
+        otype = (object_type or "").lower()
+        scalar = (otype == "udf" and not static.get("returns_table")) or \
+            (otype in ("stored_procedure", "procedure") and len(cols) == 1 and len(rows) == 1)
+        return nv.profile_rows(cols, [tuple(r) for r in rows[:_SOURCE_ROW_CAP]], capped, scalar=scalar), ""
+    finally:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _harness_dir(workspace_path: str) -> str:
     base = (workspace_path or "/Shared/Migrations").rstrip("/")
     return f"{base}/_validation"
@@ -273,7 +318,7 @@ def validate_execute():
     if need:
         return jsonify({"success": True, "skipped": True, "needs_params": need,
                         "reason": "Enter values for parameters without a source default: "
-                                  + ", ".join(("" if static.get("dialect") == "snowflake" else "@") + n for n in need)})
+                                  + ", ".join(("@" if static.get("dialect", "tsql") == "tsql" else "") + n for n in need)})
 
     try:
         src_profile, src_msg = _profile_source(name, otype, static, params)
@@ -396,10 +441,29 @@ def validate_ai_fix():
     problems = [str(p)[:400] for p in (d.get("problems") or []) if isinstance(p, (str, int, float))][:30]
     model = (d.get("model") or "databricks-claude-opus-4-7").strip()
     stype = _stype_for(name, src, (d.get("source_type") or "").strip().lower() or _source_type())
+    # With a validation target, the Unity Catalog table check counts in "never worse" and the
+    # model is told which tables really exist there (names + columns), so it cannot rename them.
+    catalog = (d.get("catalog") or "").strip()
+    schema = (d.get("schema") or "").strip()
+    extra_check, uc_tables = None, None
+    if catalog and schema and not nv.target_name_error(catalog, schema):
+        def extra_check(res):
+            return nv.catalog_validate(res, catalog, schema, _catalog_query)
+        try:
+            before = nv.static_validate(name, otype, src, code, source_type=stype)
+            keys = [k for k in before.get("tables", []) if re.match(r"^\w+$", k)]
+            if keys:
+                found = nv.locate_tables(keys, nv.parse_targets(catalog, schema), _catalog_query)
+                uc_tables = {k: f"{f['target'][0]}.{f['target'][1]}.{f['table']} "
+                                f"({', '.join(sorted(c for c in f['columns'] if c)[:25])})"
+                             for k, f in found.items()}
+        except Exception:
+            logger.info("UC table lookup for AI fix skipped for %s", name, exc_info=True)
     try:
         from ai_converter import ai_fix
         r = ai_fix(name, otype, src, code, problems, model=model, source_type=stype,
-                   max_rounds=min(int(d.get("max_rounds") or 2), 2))
+                   max_rounds=min(int(d.get("max_rounds") or 2), 2),
+                   extra_check=extra_check, uc_tables=uc_tables)
     except Exception as e:
         logger.warning("AI fix failed for %s: %s", name, str(e)[:300])
         from ai_converter import short_error
@@ -408,6 +472,9 @@ def validate_ai_fix():
         try:
             static = nv.static_validate(name, otype, src, r["pyspark_code"], d.get("helper_code", "") or "",
                                         source_type=stype)
+            if extra_check and static["checks"] and static["checks"][0]["status"] == nv.PASS:
+                static["checks"].append(extra_check(static))
+                static["status"] = nv.overall(static["checks"])
             r["validation"] = static
         except Exception:
             pass

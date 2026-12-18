@@ -94,7 +94,7 @@ function _valLogicHtml(r){
   const cov = r.logic_coverage || {};
   const note = cov.unparsed ? ` · ${cov.unparsed} source statement${cov.unparsed!==1?'s':''} not analysed` : '';
   return `<details class="val-logic"${bad?' open':''}><summary>Source ⇄ target logic: <b>${rows.length-bad} of ${rows.length}</b> match${note}</summary>
-    <table class="val-ltab"><thead><tr><th></th><th>Logic</th><th>Source (${r.dialect==='snowflake'?'Snowflake':'T-SQL'})</th><th>Target (PySpark)</th></tr></thead><tbody>` +
+    <table class="val-ltab"><thead><tr><th></th><th>Logic</th><th>Source (${_valDialect(r.dialect)})</th><th>Target (PySpark)</th></tr></thead><tbody>` +
     rows.map(x => `<tr class="val-l-${x.status}"><td>${_VAL_ICON[x.status]||''}</td><td class="val-ldim">${_vesc(x.dimension)}</td>
       <td>${_vesc(x.source)}</td><td>${_vesc(x.target)}${x.detail?`<div class="val-ldet">${_vesc(x.detail)}</div>`:''}</td></tr>`).join('') +
     `</tbody></table></details>`;
@@ -109,7 +109,7 @@ function _valExecHtml(r, idx){
   if(e.reason) h += `<div class="val-det">${_vesc(e.reason)}</div>`;
   if(e.needs_params && e.needs_params.length){
     h += `<div class="val-params">` + e.needs_params.map(p =>
-      `<input class="form-inp" data-vp="${_vesc(p)}" id="vp_${idx}_${_vesc(p)}" placeholder="${r.dialect==='snowflake'?'':'@'}${_vesc(p)}" value="${_vesc((r.paramValues||{})[p]||'')}">`).join('') +
+      `<input class="form-inp" data-vp="${_vesc(p)}" id="vp_${idx}_${_vesc(p)}" placeholder="${(r.dialect||'tsql')==='tsql'?'@':''}${_vesc(p)}" value="${_vesc((r.paramValues||{})[p]||'')}">`).join('') +
       `<button class="btn btn-primary btn-xs" onclick="valRunExec(${idx}, true)">Run</button></div>`;
   }
   (e.checks||[]).forEach(c => { h += _valCheckRow(c); });
@@ -160,6 +160,10 @@ function _valProblems(r){
   return out.slice(0,30);
 }
 
+const _VAL_DIALECTS = {tsql:'T-SQL', snowflake:'Snowflake', redshift:'Redshift', postgres:'PostgreSQL',
+  oracle:'Oracle', mysql:'MySQL', teradata:'Teradata', bigquery:'BigQuery'};
+function _valDialect(d){ return _VAL_DIALECTS[d||'tsql'] || 'SQL'; }
+
 async function valFixAi(idx, quiet){
   const r = VALIDATION && VALIDATION.results[idx]; if(!r) return false;
   const fi = (HELPER_RESULT.files||[]).findIndex(x => x.name===r.name);
@@ -175,13 +179,16 @@ async function valFixAi(idx, quiet){
   const hm = f.code.match(/^(?:# ={10,}\n(?:#[^\n]*\n)*?# ={10,}\n\n?|# Converted from [^\n]*\n(?:# (?:Review|WARNING)[^\n]*\n)*\n?)/);
   const header = hm ? hm[0] : '';
   try{
+    const o0 = _valOpts();
     const res = await fetch('/api/v1/notebooks/validate/ai-fix', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({name:f.name, object_type:f.object_type, code:f.code.slice(header.length), source_sql:_valSrcSql(f.name),
-                            helper_code:HELPER_RESULT.helper_code||'', problems})});
+                            helper_code:HELPER_RESULT.helper_code||'', problems,
+                            catalog: o0.check_catalog ? o0.catalog : '', schema: o0.check_catalog ? o0.schema : ''})});
     const d = await res.json();
     if(!d.success){ r.fix = {status:'skip', label:'UNAVAILABLE', message:'Fix with AI unavailable: '+(d.error||'')}; valRender(); _valSave(); return false; }
     if(!d.changed){
-      r.fix = {status:'warn', label:'NO CHANGE', message:'The model could not produce a notebook with fewer failures; the notebook was kept.', remaining:d.remaining_issues||[]};
+      const why = (d.rejected||[]).length ? ' Rejected attempts: '+d.rejected.join('; ')+'.' : '';
+      r.fix = {status:'warn', label:'NO CHANGE', message:'The model could not produce a better notebook; the notebook was kept.'+why, remaining:d.remaining_issues||[]};
       valRender(); _valSave(); return false;
     }
     const code = header + d.pyspark_code;
@@ -195,6 +202,16 @@ async function valFixAi(idx, quiet){
                             helper_code:HELPER_RESULT.helper_code||'', catalog:opts.catalog, schema:opts.schema, check_catalog:opts.check_catalog})});
     const vd = await vr.json();
     const before = _valOverall(r);
+    const rank = s => ({pass:0, info:0, skip:0, warn:1, fail:2})[s] ?? 1;
+    if(vd.success && vd.results && vd.results[0] && rank(vd.results[0].status) > rank(r.status)){
+      // never worse: the same checks (static + Unity Catalog) got worse — keep the old notebook
+      HELPER_RESULT.files[fi] = f;
+      try{ sessionStorage.setItem('ms_helper_result', JSON.stringify(HELPER_RESULT)); }catch(e){}
+      if(typeof renderSeparateFiles==='function' && HELPER_RESULT.sp_view_count!=null){ try{ renderSeparateFiles(HELPER_RESULT); }catch(e){} }
+      r.fix = {status:'warn', label:'REVERTED', message:`The AI version validated worse (${r.status.toUpperCase()} → ${vd.results[0].status.toUpperCase()}), so the previous notebook was kept.`,
+               remaining:(vd.results[0].checks||[]).filter(c => c.status==='fail').map(c => c.label+': '+c.detail)};
+      valRender(); _valSave(); return false;
+    }
     if(vd.success && vd.results && vd.results[0]){
       const nr = vd.results[0];
       nr.fix = {status: nr.status==='fail' ? 'warn' : 'pass', label: `FIXED IN ${d.rounds} ROUND${d.rounds!==1?'S':''}`,

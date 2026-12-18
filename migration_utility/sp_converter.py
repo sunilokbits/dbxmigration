@@ -2809,12 +2809,14 @@ def get_combined_pyspark_code(object_names: list) -> dict:
     for name in object_names:
         live = objects_with_code.get(name) or {}
         live_code = (live.get("code") or "").strip()
-        sf_live = bool(_sfc and live_code and _nv.detect_dialect(
-            live_code, live.get("source_type", "")) == "snowflake")
+        src_dialect = (_nv.detect_dialect(live_code, live.get("source_type", ""))
+                       if _sfc and live_code else "tsql")
+        sf_live = src_dialect != "tsql"
         if sf_live:
-            # Snowflake source: dedicated converter (Snowflake SQL / Scripting -> Spark SQL)
+            # non-T-SQL source (Snowflake, Redshift, PostgreSQL, Oracle, ...): sqlglot-based
+            # converter that keeps the source's exact function semantics
             otype = live.get("type", "stored_procedure")
-            sf_code, sf_notes = _sfc.convert_snowflake_object(name, otype, live_code)
+            sf_code, sf_notes = _sfc.convert_sql_object(name, otype, live_code, src_dialect)
             result = {"success": True, "sp_name": name, "object_type": otype, "pyspark_code": sf_code,
                       "lines": len(sf_code.splitlines()), "conversion_notes": sf_notes, "auto_converted": True}
         else:
@@ -2921,12 +2923,14 @@ def get_separate_pyspark_codes(object_names: list, objects_with_code: dict = Non
     for name in object_names:
         live = objects_with_code.get(name) or {}
         live_code = (live.get("code") or "").strip()
-        sf_live = bool(_sfc and live_code and _nv.detect_dialect(
-            live_code, live.get("source_type", "")) == "snowflake")
+        src_dialect = (_nv.detect_dialect(live_code, live.get("source_type", ""))
+                       if _sfc and live_code else "tsql")
+        sf_live = src_dialect != "tsql"
         if sf_live:
-            # Snowflake source: dedicated converter (Snowflake SQL / Scripting -> Spark SQL)
+            # non-T-SQL source (Snowflake, Redshift, PostgreSQL, Oracle, ...): sqlglot-based
+            # converter that keeps the source's exact function semantics
             otype = live.get("type", "stored_procedure")
-            sf_code, sf_notes = _sfc.convert_snowflake_object(name, otype, live_code)
+            sf_code, sf_notes = _sfc.convert_sql_object(name, otype, live_code, src_dialect)
             result = {"success": True, "sp_name": name, "object_type": otype, "pyspark_code": sf_code,
                       "lines": len(sf_code.splitlines()), "conversion_notes": sf_notes, "auto_converted": True}
         else:
@@ -2965,7 +2969,7 @@ def get_separate_pyspark_codes(object_names: list, objects_with_code: dict = Non
                 except Exception:
                     src_sql = ""
             code, vnote = _sfc.ensure_view_created(
-                name, code, src_sql, "snowflake" if sf_live else "tsql")
+                name, code, src_sql, src_dialect if sf_live else "tsql")
             if vnote:
                 all_notes[name] = list(all_notes[name] or []) + [vnote]
 

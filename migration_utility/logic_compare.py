@@ -281,38 +281,70 @@ def profile_sql_tree(tree, prof: dict) -> None:
 
 
 def prepare_snowflake(sql: str) -> str:
-    """Snowflake Scripting / DDL -> data statements separated by ';' (same idea as prepare_tsql)."""
+    return prepare_procedural(sql, "snowflake")
+
+
+_HEADER_ROUTINE = re.compile(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*\S+\s+)?(?:EDITIONABLE\s+|NONEDITIONABLE\s+)?"
+                             r"(?:PROCEDURE|FUNCTION|MACRO)\b", re.I)
+
+
+def prepare_procedural(sql: str, dialect: str = "snowflake") -> str:
+    """Procedural SQL of any non-T-SQL dialect (Snowflake Scripting, PL/pgSQL for Redshift /
+    PostgreSQL, Oracle PL/SQL, MySQL, Teradata, BigQuery) -> its data statements separated
+    by ';' (same idea as prepare_tsql)."""
     s = re.sub(r"/\*.*?\*/", " ", sql or "", flags=re.S)
     s = re.sub(r"--[^\n]*", " ", s)
-    s = re.sub(r"//[^\n]*", " ", s)
-    body = re.search(r"\$\$(.*)\$\$", s, re.S)
-    if body:
-        s = body.group(1)
+    if dialect == "snowflake":
+        s = re.sub(r"//[^\n]*", " ", s)
+    body = re.search(r"\$(\w*)\$(.*)\$\1\$", s, re.S)
+    routine = bool(_HEADER_ROUTINE.search(s))
+    hdr = None
+    if routine:
+        try:
+            import notebook_validator as _nv
+            hdr = _nv._parse_header(s, "", dialect)     # body with $1.. replaced by parameter names
+        except Exception:   # noqa: BLE001
+            hdr = None
+    if hdr and hdr.get("body"):
+        s = hdr["body"]
+    elif body:
+        s = body.group(2)
+    elif not routine:
+        s = re.sub(r"(?is)^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:SECURE\s+|MATERIALIZED\s+|FORCE\s+)*(?:RECURSIVE\s+)?VIEW\s+"
+                   r"[\w\.\"$`]+(?:\s*\([^)]*\))?\s+(?:COPY\s+GRANTS\s+)?(?:COMMENT\s*=\s*'[^']*'\s+)?AS\b", " ", s)
+    if body or routine:
         # scalar SQL function: the body is one expression -> profile it as SELECT <expr>
+        one = s.strip().rstrip(";").strip()
+        one = re.sub(r"(?is)^RETURN\s+(?!QUERY\b)", "", one) if not re.search(r"\bBEGIN\b", one, re.I) else one
         if not re.search(r"(?is)^\s*(?:SELECT|WITH|DECLARE|BEGIN|INSERT|UPDATE|DELETE|MERGE|CREATE|LET|CALL|"
-                         r"def|import|from|function|var|return)\b", s) and ";" not in s.strip().rstrip(";"):
-            if re.search(r"\bLANGUAGE\s+SQL\b", sql or "", re.I) or not re.search(r"\bLANGUAGE\b", sql or "", re.I):
-                return "SELECT " + s.strip().rstrip(";")
-    else:
-        s = re.sub(r"(?is)^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:SECURE\s+)?(?:RECURSIVE\s+)?VIEW\s+[\w\.\"$]+"
-                   r"(?:\s*\([^)]*\))?\s+(?:COPY\s+GRANTS\s+)?(?:COMMENT\s*=\s*'[^']*'\s+)?AS\b", " ", s)
+                         r"def|import|from|function|var|return)\b", one) and ";" not in one:
+            lang = re.search(r"\bLANGUAGE\s+'?(\w+)", sql or "", re.I)
+            if not lang or lang.group(1).upper() in ("SQL", "PLPGSQL"):
+                return "SELECT " + one
     masked = _blank_strings(s)
     # DECLARE section (variable / cursor / exception declarations) up to the first BEGIN
     dm = re.search(r"\bDECLARE\b.*?\bBEGIN\b", masked, re.I | re.S)
     if dm:
         s = s[:dm.start()] + "; BEGIN" + s[dm.end():]
     s = re.sub(r"\bEXCEPTION\b(?:\s+WHEN\b.*?)(?=\bEND\b\s*;)", ";", s, flags=re.I | re.S)
-    s = re.sub(r"\bINTO\s+:\w+(?:\s*,\s*:\w+)*", " ", s, flags=re.I)                 # SELECT ... INTO :a, :b
+    s = re.sub(r"\bINTO\s+(?:STRICT\s+)?:\w+(?:\s*,\s*:\w+)*", " ", s, flags=re.I)        # SELECT ... INTO :a, :b
+    s = re.sub(r"\bINTO\s+(?:STRICT\s+)?\w+(?:\s*,\s*\w+)*\s+(?=FROM\b)", " ", s, flags=re.I)  # SELECT ... INTO v FROM
+    s = re.sub(r"\bRETURN\s+QUERY\b", ";", s, flags=re.I)                               # PL/pgSQL: keep the query
+    s = re.sub(r"\bPERFORM\b", "; SELECT", s, flags=re.I)
     s = re.sub(r"\b(?:LET\s+)?\w+\s*(?:\w+\s*)?:=\s*(?=\(\s*(?:SELECT|WITH)\b)", ";", s, flags=re.I)  # res := (SELECT
     s = re.sub(r"\b(?:LET\s+)?\w+(?:\s+\w+)?\s*:=[^;]*;", ";", s, flags=re.I)          # x := expr;
     s = re.sub(r"\bLET\s+\w+\s+(?:CURSOR|RESULTSET)\b[^;]*;", ";", s, flags=re.I)
     s = re.sub(r"\bRETURN\b[^;]*;", ";", s, flags=re.I)
-    s = re.sub(r"\bRAISE\b[^;]*;", ";", s, flags=re.I)
+    s = re.sub(r"\b(?:RAISE|RAISE_APPLICATION_ERROR|SIGNAL)\b[^;]*;", ";", s, flags=re.I)
+    s = re.sub(r"\bDBMS_\w+\.\w+[^;]*;", ";", s, flags=re.I)
+    s = re.sub(r"\bEXIT\b(?:\s+WHEN\b)?[^;]*;", ";", s, flags=re.I)
     s = re.sub(r"\bEND\s+(?:IF|FOR|WHILE|LOOP|REPEAT|CASE)\b", ";", s, flags=re.I)
-    s = re.sub(r"\b(?:ELSE)?IF\b.*?\bTHEN\b", ";", s, flags=re.I | re.S)
-    s = re.sub(r"\bFOR\s+\w+\s+IN\b.*?\bDO\b", ";", s, flags=re.I | re.S)
-    s = re.sub(r"\bWHILE\b.*?\bDO\b", ";", s, flags=re.I | re.S)
-    s = re.sub(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:LOCAL\s+|GLOBAL\s+)?(?:TEMP(?:ORARY)?\s+|TRANSIENT\s+|VOLATILE\s+)?"
+    s = re.sub(r"\b(?:ELSE\s*IF|ELSIF|ELSEIF|IF)\b.*?\bTHEN\b", ";", s, flags=re.I | re.S)
+    s = re.sub(r"\bFOR\s+\w+\s+IN\s+(?=\(?\s*(?:SELECT|WITH)\b)", ";", s, flags=re.I)  # FOR r IN SELECT ... LOOP
+    s = re.sub(r"\bFOR\s+\w+\s+IN\b.*?\b(?:DO|LOOP)\b", ";", s, flags=re.I | re.S)
+    s = re.sub(r"\bWHILE\b.*?\b(?:DO|LOOP)\b", ";", s, flags=re.I | re.S)
+    s = re.sub(r"\bLOOP\b", ";", s, flags=re.I)
+    s = re.sub(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:LOCAL\s+|GLOBAL\s+|MULTISET\s+)?(?:TEMP(?:ORARY)?\s+|TRANSIENT\s+|VOLATILE\s+)?"
                r"TABLE\s+[\w\.\"]+\s+AS\b", ";", s, flags=re.I)                     # CTAS: keep the SELECT
     s = re.sub(r"\bEXECUTE\s+IMMEDIATE\b[^;]*;", ";", s, flags=re.I)
     s = re.sub(r"(?<![:\w]):(?=[A-Za-z_])", "", s)                                  # :BIND -> BIND
@@ -351,8 +383,8 @@ def source_profile(sql: str, dialect: str = "tsql") -> dict:
     if sqlglot is None:
         prof["error"] = "sqlglot not installed"
         return prof
-    if dialect == "snowflake":
-        text, read = prepare_snowflake(sql), "snowflake"
+    if dialect and dialect != "tsql":
+        text, read = prepare_procedural(sql, dialect), dialect
     else:
         text, read = prepare_tsql(sql), "tsql"
     for chunk in [c for c in text.split(";") if c.strip()]:
