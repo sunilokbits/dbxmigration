@@ -1,4 +1,5 @@
 """AI-Powered SQL to PySpark Converter — LLM-based with regex seed."""
+import sql_dialects
 import ast
 import re
 import json
@@ -96,28 +97,8 @@ FORMAT
   (one sentence each, max 120 characters).
 """
 
-_SNOWFLAKE_RULES = """
-SNOWFLAKE SOURCE (this object is Snowflake SQL / Snowflake Scripting, not T-SQL)
-- Parameters are `NAME TYPE` in the header (no "@"); in the body they appear as :NAME or bare
-  NAME. Widget name = the parameter name in lower case, cast to its type.
-- In spark.sql bind values with named markers and args, never string formatting:
-  spark.sql(f"... FROM {catalog}.{schema}.claims WHERE customer_id = :cust_id", args={"cust_id": cust_id}).
-  No :NAME marker may appear without a matching args key.
-- Drop the database.schema prefix of every table (INSURANCE.ECOM.CLAIMS -> {catalog}.{schema}.claims).
-- Snowflake Scripting: DECLARE / LET -> Python variables; SELECT ... INTO :v -> v = spark.sql(...).first()[0];
-  := -> assignment; IF / ELSEIF / ELSE -> Python if; RETURN TABLE(res) -> result_df = res;
-  RETURN <expr> -> result_df = spark.sql("SELECT <expr> AS RESULT", args=...); RESULTSET -> DataFrame;
-  FOR/WHILE/cursor loops -> set-based rewrite; EXCEPTION blocks -> drop; RAISE -> raise ValueError(...).
-- Functions: DIV0(a,b) -> CASE WHEN b = 0 THEN 0 ELSE a / b END; DIV0NULL -> try_divide(a, b);
-  IFF -> if(...) / F.when; x::TYPE -> CAST(x AS TYPE) (NUMBER -> DECIMAL, VARCHAR -> STRING, FLOAT -> DOUBLE);
-  NVL -> coalesce; RATIO_TO_REPORT(x) OVER (w) -> x / SUM(x) OVER (w); DATEADD/DATEDIFF('day', ...) ->
-  date_add / datediff(DAY, ...); LISTAGG -> array_join(collect_list(...), sep); ARRAY_AGG -> collect_list;
-  OBJECT_CONSTRUCT -> named_struct / to_json; LATERAL FLATTEN -> explode; QUALIFY is valid in Databricks SQL.
-- DataFrame columns: use df["col"] or F.col("col"); F.col("p.col") only after .alias("p").
-- RETURNS TABLE (...) functions: a Python function returning a DataFrame with exactly the declared
-  column names (alias unnamed expressions). Scalar SQL functions: a function returning a Column.
-- PYTHON / JAVASCRIPT handler bodies: keep the logic, mark registration with # TODO(manual).
-"""
+# per-dialect rules (exact function semantics etc.) live in sql_dialects.AI_RULES
+_SNOWFLAKE_RULES = "\n" + sql_dialects.AI_RULES["snowflake"] + "\n"
 
 _REPAIR_PROMPT = """The notebook you wrote fails these checks against the source {dialect}:
 {problems}
@@ -140,9 +121,10 @@ Validation found these problems (static checks, execution and AI review):
 {problems}
 
 Fix every problem while keeping the source logic exactly (joins, filters, grouping, CASE
-values, output column names). Problems about tables missing from Unity Catalog are data
-issues — do not invent table names for them. Return the complete corrected notebook in one
-```python block (same layout and rules)."""
+values, sort keys, output column names and types). Problems about tables missing from Unity
+Catalog are data issues — do not invent or rename tables for them, and never add writes
+(INSERT/UPDATE/MERGE/saveAsTable) to a read-only object.{uc}
+Return the complete corrected notebook in one ```python block (same layout and rules)."""
 
 
 def _dialect(sql_code: str, source_type: str = "") -> str:
@@ -154,12 +136,18 @@ def _dialect(sql_code: str, source_type: str = "") -> str:
 
 
 def system_prompt(dialect: str = "tsql") -> str:
-    if dialect != "snowflake":
-        return _SYSTEM_PROMPT
-    p = _SYSTEM_PROMPT.replace("You convert one T-SQL object (SQL Server / Azure SQL / Synapse) into",
-                               "You convert one Snowflake object (SQL / Snowflake Scripting) into")
-    p = p.replace("(T-SQL)", "(Snowflake)").replace("one per T-SQL parameter", "one per source parameter")
-    return p.replace("\nSEMANTICS THAT MUST MATCH THE SOURCE", _SNOWFLAKE_RULES + "\nSEMANTICS THAT MUST MATCH THE SOURCE", 1)
+    """Converter system prompt: the T-SQL layout and rules, plus the source dialect's
+    exact-semantics rules (sql_dialects.AI_RULES) and the common semantic rules."""
+    rules = sql_dialects.ai_rules(dialect)
+    p = _SYSTEM_PROMPT
+    if dialect != "tsql":
+        label = sql_dialects.LABEL.get(dialect, "SQL")
+        p = p.replace("You convert one T-SQL object (SQL Server / Azure SQL / Synapse) into",
+                      f"You convert one {label} object into")
+        p = p.replace("(T-SQL)", f"({label})").replace("one per T-SQL parameter", "one per source parameter")
+        p = p.replace("widget name = the T-SQL parameter without \"@\"", "widget name = the source parameter name")
+    return p.replace("\nSEMANTICS THAT MUST MATCH THE SOURCE",
+                     "\n" + rules + "\n\nSEMANTICS THAT MUST MATCH THE SOURCE", 1)
 
 
 def finalize_code(name: str, object_type: str, sql_code: str, code: str, dialect: str = "tsql") -> str:
@@ -252,7 +240,7 @@ def ai_convert(name: str, object_type: str, sql_code: str, model: str = "databri
         return {"success": False, "error": str(exc), "name": name}
 
 
-_DIALECT_NAMES = {"tsql": "T-SQL", "snowflake": "Snowflake SQL"}
+_DIALECT_NAMES = {k: (v + " SQL" if k != "tsql" else v) for k, v in sql_dialects.LABEL.items()}
 
 
 def short_error(e) -> str:
@@ -261,29 +249,92 @@ def short_error(e) -> str:
     return re.split(r"\s*(?:\[ReqId:|Config:)", str(e), maxsplit=1)[0].strip()[:300] or "model unavailable"
 
 
+def _table_keys(code: str) -> set:
+    try:
+        import notebook_validator as nv
+        return nv._referenced_table_keys(nv.analyze_pyspark(code))
+    except Exception:
+        return set()
+
+
+def _assess(name, object_type, sql_code, code, source_type, extra_check=None) -> dict:
+    """Static validation (+ optional catalog check) of one candidate notebook."""
+    import notebook_validator as nv
+    res = nv.static_validate(name, object_type, sql_code, code, source_type=source_type)
+    checks = list(res.get("checks", []))
+    if extra_check and checks and checks[0].get("status") == "pass":          # compiles
+        try:
+            extra = extra_check(res)
+            if extra:
+                checks.append(extra)
+        except Exception:
+            pass
+    fails = [c for c in checks if c.get("status") == "fail"]
+    warns = [c for c in checks if c.get("status") == "warn"]
+    src = {re.sub(r"[^a-z0-9]", "", str(t).split(".")[-1].lower()) for t in (res.get("source_tables") or [])}
+    return {"fail_ids": {c.get("id") for c in fails}, "warn_ids": {c.get("id") for c in warns},
+            "fails": [f"{c['label']}: {c.get('detail', '')}" + (
+                f" [{'; '.join(str(i) for i in (c.get('items') or [])[:6])}]" if c.get("items") else "")
+                for c in fails],
+            "tables": set(res.get("tables") or []), "source_tables": src,
+            "writes": not res.get("read_only", True), "source_read_only": bool((res.get("source") or {}).get("read_only"))}
+
+
+def _worse(before: dict, after: dict) -> str:
+    """Why `after` is worse than `before` ('' when it is not)."""
+    new_tables = after["tables"] - before["tables"] - before["source_tables"]
+    if new_tables:
+        return "it reads table(s) the source and the current notebook do not use: " + ", ".join(sorted(new_tables))
+    if after["writes"] and not before["writes"] and after["source_read_only"]:
+        return "it writes data although the source object is read-only"
+    added = after["fail_ids"] - before["fail_ids"]
+    if added:
+        return "it fails check(s) that passed before: " + ", ".join(sorted(i for i in added if i))
+    if len(after["fails"]) > len(before["fails"]):
+        return "it has more failing checks"
+    if not after["fails"] and not before["fails"] and len(after["warn_ids"] - before["warn_ids"]) > 0 \
+            and len(after["warn_ids"]) > len(before["warn_ids"]):
+        return "it adds warnings: " + ", ".join(sorted(i for i in after["warn_ids"] - before["warn_ids"] if i))
+    return ""
+
+
 def ai_fix(name: str, object_type: str, sql_code: str, code: str, problems: list,
-           model: str = "databricks-claude-opus-4-7", source_type: str = "", max_rounds: int = 2) -> dict:
+           model: str = "databricks-claude-opus-4-7", source_type: str = "", max_rounds: int = 2,
+           extra_check=None, uc_tables: dict | None = None) -> dict:
     """Fix with AI: send the validation problems back to the converter model and
-    regenerate; re-validate after each round (at most max_rounds). A round's code
-    is kept only when it is valid Python and has no more hard failures than before."""
+    regenerate; re-validate after each round (at most max_rounds).
+
+    Never worse: a round's code is kept only when it is valid Python and, compared with
+    the current best, reads no new tables, adds no writes to a read-only object, fails
+    no check that passed and has no more failures (extra_check(static_result) adds the
+    Unity Catalog table check when the caller has a target). uc_tables
+    ({key: "catalog.schema.table (col, ...)"}) tells the model the real table names."""
     if not (sql_code or "").strip() or not (code or "").strip():
         return {"success": False, "error": "Fix with AI needs the source SQL and the current notebook."}
     probs = [str(p).strip()[:400] for p in (problems or []) if str(p).strip()][:30]
     dialect = _dialect(sql_code, source_type)
-    best = code
-    best_fail = _hard_failures(name, object_type, sql_code, code, source_type)
+    try:
+        best_eval = _assess(name, object_type, sql_code, code, source_type, extra_check)
+    except Exception:
+        best_eval = {"fail_ids": set(), "warn_ids": set(), "fails": [], "tables": set(), "source_tables": set(),
+                     "writes": False, "source_read_only": False}
+    best, best_fail = code, best_eval["fails"]
     probs = list(dict.fromkeys(probs + best_fail))
     if not probs:
         return {"success": True, "pyspark_code": code, "changed": False, "rounds": 0,
                 "remaining_issues": [], "dialect": dialect}
-    usage, rounds, notes = {}, 0, []
+    uc = ""
+    if uc_tables:
+        uc = ("\nTables that exist in the validation target (use these names, keep "
+              "{catalog}.{schema} placeholders):\n" + "\n".join(f"- {v}" for v in list(uc_tables.values())[:20]))
+    usage, rounds, notes, rejected = {}, 0, [], []
     otype = (object_type or "stored_procedure").replace("_", " ")
     current, current_probs = code, probs
     for rounds in range(1, max(1, min(max_rounds, 3)) + 1):
         messages = [{"role": "system", "content": system_prompt(dialect)},
                     {"role": "user", "content": _FIX_PROMPT.format(
                         name=name, otype=otype, dialect=_DIALECT_NAMES.get(dialect, "SQL"),
-                        sql=sql_code[:12000], code=current[:16000],
+                        sql=sql_code[:12000], code=current[:16000], uc=uc,
                         problems="\n".join(f"- {p}" for p in current_probs))}]
         try:
             text, resp = _chat(messages, model)
@@ -296,16 +347,22 @@ def ai_fix(name: str, object_type: str, sql_code: str, code: str, problems: list
                 usage[k] = usage.get(k, 0) + v
         new = finalize_code(name, object_type, sql_code, _extract_code(text), dialect)
         if not new or not _validate_python(new)["valid"]:
+            rejected.append(f"round {rounds}: the model's notebook did not compile")
             continue
-        fails = _hard_failures(name, object_type, sql_code, new, source_type)
-        if len(fails) <= len(best_fail):
-            best, best_fail = new, fails
-            notes = extract_notes(text)
-        if not fails:
+        ev = _assess(name, object_type, sql_code, new, source_type, extra_check)
+        why = _worse(best_eval, ev)
+        if why:
+            rejected.append(f"round {rounds}: rejected because {why}")
+            current_probs = list(dict.fromkeys(current_probs + [f"Your previous attempt was rejected: {why}."]))
+            continue
+        best, best_eval, best_fail = new, ev, ev["fails"]
+        notes = extract_notes(text)
+        if not ev["fails"]:
             break
-        current, current_probs = new, fails
+        current, current_probs = new, ev["fails"]
     return {"success": True, "pyspark_code": best, "changed": best.strip() != code.strip(),
             "rounds": rounds, "remaining_issues": best_fail, "notes": notes, "dialect": dialect,
+            "rejected": rejected,
             "usage": {k: usage.get(k, 0) for k in ("prompt_tokens", "completion_tokens", "total_tokens")}}
 
 

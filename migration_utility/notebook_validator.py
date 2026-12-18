@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import ast
 import base64
+
+import sql_dialects
 import builtins
 import json
 import re
@@ -78,25 +80,12 @@ _TSQL_LEFTOVERS = [
 _CREATE_OBJ = re.compile(
     r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(VIEW|TABLE|MATERIALIZED\s+VIEW)\s+"
     r"(?:IF\s+NOT\s+EXISTS\s+)?([`\w\.\{\}]+)", re.I)
-
-# Snowflake constructs Databricks SQL does not accept (searched like the T-SQL list).
-_SNOWFLAKE_LEFTOVERS = [
-    (re.compile(r"(?<![:\w])(?<!\w:):(?!:)[A-Za-z_]\w*\b"), "Snowflake :bind variable"),
-    (re.compile(r"\$\$"), "$$ script block"),
-    (re.compile(r"\bLATERAL\s+FLATTEN\b|\bFLATTEN\s*\(\s*(?:INPUT\s*=>)?", re.I), "FLATTEN (use explode / posexplode)"),
-    (re.compile(r"\bOBJECT_CONSTRUCT\s*\(", re.I), "OBJECT_CONSTRUCT (use named_struct / to_json)"),
-    (re.compile(r"\bARRAY_CONSTRUCT\s*\(", re.I), "ARRAY_CONSTRUCT (use array())"),
-    (re.compile(r"\bDIV0(?:NULL)?\s*\(", re.I), "DIV0 / DIV0NULL (use try_divide or CASE)"),
-    (re.compile(r"\bRATIO_TO_REPORT\s*\(", re.I), "RATIO_TO_REPORT (use x / SUM(x) OVER ())"),
-    (re.compile(r"\bIDENTIFIER\s*\(\s*:", re.I), "IDENTIFIER(:variable)"),
-    (re.compile(r"\bGENERATOR\s*\(", re.I), "GENERATOR (use range())"),
-    (re.compile(r"\bSEQ[1248]\s*\(", re.I), "SEQn() (use monotonically_increasing_id / range)"),
-    (re.compile(r"\bRESULT_SCAN\s*\(|\bLAST_QUERY_ID\s*\(", re.I), "RESULT_SCAN / LAST_QUERY_ID"),
-    (re.compile(r"\bEXECUTE\s+IMMEDIATE\b", re.I), "EXECUTE IMMEDIATE"),
-    (re.compile(r"\bRESULTSET\b", re.I), "RESULTSET variable"),
-    (re.compile(r"\bUNIFORM\s*\(|\bRANDSTR\s*\(", re.I), "UNIFORM / RANDSTR"),
-    (re.compile(r"::\s*(?:NUMBER|OBJECT|TIMESTAMP_LTZ|TIMESTAMP_TZ)\b", re.I), "Snowflake-only type in a :: cast"),
-]
+# Statements that only register logic (temp views, functions, caches) — not data changes.
+_LOGIC_DDL = re.compile(
+    r"^\s*(?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:GLOBAL\s+)?TEMP(?:ORARY)?\s+)(VIEW)|"
+    r"CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(FUNCTION)|"
+    r"(DROP)\s+(?:TEMPORARY\s+)?(?:VIEW|FUNCTION)|(CACHE|UNCACHE)\s+(?:LAZY\s+)?TABLE)\s*"
+    r"(?:IF\s+(?:NOT\s+)?EXISTS\s+)?([`\w\.\{\}]+)?", re.I)
 
 _TODO = re.compile(r"\b(TODO|FIXME|MANUAL(?:\s+|_)REVIEW|NOT\s+SUPPORTED|UNSUPPORTED)\b", re.I)
 
@@ -149,30 +138,13 @@ def _split_top_level(text: str, sep: str = ",") -> list[str]:
     return out
 
 
-_SNOWFLAKE_HINTS = [
-    r"\$\$", r"::\s*[A-Za-z]", r"\bLANGUAGE\s+(?:SQL|JAVASCRIPT|PYTHON|JAVA|SCALA)\b", r"\bINTO\s+:\w",
-    r"\bRESULTSET\b", r"\bRETURN\s+TABLE\s*\(", r"\bIFF\s*\(", r"\bDIV0(?:NULL)?\s*\(",
-    r"\bDATE(?:ADD|DIFF)\s*\(\s*'", r"\bELSEIF\b", r"\bEND\s+(?:IF|FOR|WHILE|LOOP)\b", r":=",
-    r"\bCREATE\s+OR\s+REPLACE\b", r"\bOBJECT_CONSTRUCT\b", r"\bFLATTEN\s*\(", r"\bCOUNT_IF\s*\(",
-]
-_TSQL_HINTS = [
-    r"(?<![\w@])@\w", r"\bGETDATE\s*\(", r"\[\w+\]", r"\bNOLOCK\b", r"\bSET\s+NOCOUNT\b",
-    r"\bCREATE\s+OR\s+ALTER\b", r"\bISNULL\s*\(", r"\bTOP\s*\(?\s*\d", r"(?im)^\s*GO\s*$", r"\bNVARCHAR\b",
-]
-DIALECT_LABEL = {"snowflake": "Snowflake", "tsql": "T-SQL"}
+DIALECT_LABEL = dict(sql_dialects.LABEL)
 
 
 def detect_dialect(sql: str, source_type: str = "") -> str:
-    """'snowflake' or 'tsql'. The configured source type wins; otherwise the SQL is scored."""
-    st = (source_type or "").lower()
-    if st == "snowflake":
-        return "snowflake"
-    if st in ("sqlserver", "azuresql", "synapse", "mssql"):
-        return "tsql"
-    s = _strip_sql_comments(sql)
-    sf = sum(bool(re.search(p, s, re.I)) for p in _SNOWFLAKE_HINTS)
-    ts = sum(bool(re.search(p, s, re.I)) for p in _TSQL_HINTS)
-    return "snowflake" if sf > ts else "tsql"
+    """Source dialect (sqlglot name: tsql, snowflake, redshift, postgres, oracle, mysql,
+    teradata, bigquery). The configured source type wins; otherwise the SQL is scored."""
+    return sql_dialects.detect(sql, source_type, strip=_strip_sql_comments)
 
 
 def _balanced(text: str, start: int) -> tuple[str, int]:
@@ -223,54 +195,131 @@ def _infer_snowflake_params(body: str, otype: str, declared: set) -> list[dict]:
     return [{"name": n, "type": "", "default": None, "output": False, "inferred": True} for n in found]
 
 
-def _parse_snowflake_header(clean: str, otype: str) -> dict | None:
-    head = re.search(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:SECURE\s+|TEMP(?:ORARY)?\s+)*"
-                     r"(PROCEDURE|FUNCTION|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?([\w\.\"$]+)", clean, re.I)
+_PARAM_MODE = re.compile(r"^\s*(?:IN\s+OUT|INOUT|IN|OUT|VARIADIC|NOCOPY)\s+", re.I)
+_TYPE_WORD = re.compile(
+    r"^(?:int\w*|bigint|smallint|tinyint|byteint|integer|numeric|number|decimal|dec|float\d*|real|double|money|bit|"
+    r"bool\w*|char\w*|varchar\w*|nvarchar\w*|nchar|text|string|date|datetime\w*|time\w*|interval|json\w*|uuid|"
+    r"bytea|binary|varbinary|blob|clob|nclob|variant|object|array|geography|geometry|refcursor|record|super|long|raw|"
+    r"rowid|pls_integer|binary_\w+|anyelement|regclass|struct|int64|float64|bignumeric|bytes)\b", re.I)
+
+
+def _parse_param(chunk: str, idx: int) -> dict | None:
+    """One parameter in any dialect: T-SQL-free forms `name type [DEFAULT v]`,
+    `[IN|OUT|INOUT] name type`, Oracle `name IN OUT type := v`, unnamed `type` ($n)."""
+    text = chunk.strip()
+    if not text:
+        return None
+    output = bool(re.match(r"^\s*(?:IN\s+OUT|INOUT|OUT)\b", text, re.I))
+    text = _PARAM_MODE.sub("", text)
+    default = None
+    dm = re.search(r"\s+(?:DEFAULT\b|:=|=)\s*(.+)$", text, re.I | re.S)
+    if dm:
+        default, text = dm.group(1).strip(), text[:dm.start()]
+    toks = text.split(None, 1)
+    unnamed = len(toks) == 1 or (_TYPE_WORD.match(toks[0]) and re.match(
+        r"^(?:precision|varying|with(?:out)?\b|\(|unsigned)", toks[1], re.I))
+    if unnamed:
+        return {"name": f"arg{idx}", "type": text.strip().upper(), "default": default, "output": output,
+                "positional": True}
+    name, rest = toks[0].strip('"`[]'), toks[1]
+    if re.match(r"^\s*(?:IN\s+OUT|INOUT|OUT)\b", rest, re.I):
+        output = True
+    rest = _PARAM_MODE.sub("", rest)
+    return {"name": name, "type": rest.strip().upper(), "default": default, "output": output}
+
+
+def _parse_header(clean: str, otype: str, dialect: str = "snowflake") -> dict | None:
+    """CREATE PROCEDURE / FUNCTION / VIEW header + body for every non-T-SQL dialect
+    (Snowflake, Redshift / PostgreSQL, Oracle, MySQL, Teradata, BigQuery)."""
+    head = re.search(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*\S+\s+)?"
+                     r"(?:SECURE\s+|TEMP(?:ORARY)?\s+|MATERIALIZED\s+|FORCE\s+|EDITIONABLE\s+|NONEDITIONABLE\s+|"
+                     r"RECURSIVE\s+|MULTISET\s+)*"
+                     r"(PROCEDURE|FUNCTION|VIEW|MACRO)\s+(?:IF\s+NOT\s+EXISTS\s+)?([\w\.\"$`\[\]-]+)", clean, re.I)
     if not head:
         return None
+    kind = head.group(1).upper()
     pos, params, out_cols, returns_table = head.end(), [], [], False
     rest = clean[pos:]
     lead = len(rest) - len(rest.lstrip())
     if rest.lstrip().startswith("("):
         plist, end = _balanced(clean, pos + lead)
         pos = end
-        for chunk in _split_top_level(plist):
-            pm = re.match(r"\s*\"?(\w+)\"?\s+([\w]+(?:\s*\([^)]*\))?)\s*(?:DEFAULT\s+(.+?))?\s*$", chunk, re.I | re.S)
-            if pm:
-                params.append({"name": pm.group(1), "type": pm.group(2).upper(),
-                               "default": pm.group(3).strip() if pm.group(3) else None, "output": False})
-    rm = re.match(r"\s*(?:COPY\s+GRANTS\s+)?RETURNS\s+", clean[pos:], re.I)
+        if kind != "VIEW":
+            for i, chunk in enumerate(_split_top_level(plist), start=1):
+                pm = _parse_param(chunk, i)
+                if pm:
+                    params.append(pm)
+    rm = re.match(r"\s*(?:COPY\s+GRANTS\s+)?(RETURNS?)\s+", clean[pos:], re.I)
     if rm:
         rpos = pos + rm.end()
-        tm = re.match(r"TABLE\s*(?=\()", clean[rpos:], re.I)
+        tm = re.match(r"(?:TABLE|SETOF\s+TABLE)\s*(?=\()", clean[rpos:], re.I)
         if tm:
             returns_table = True
-            cols, _ = _balanced(clean, rpos + tm.end())
-            out_cols = [re.match(r"\s*\"?(\w+)", c).group(1) for c in _split_top_level(cols)
-                        if re.match(r"\s*\"?\w+", c)]
-    body_m = re.search(r"\$\$(.*)\$\$", clean[pos:], re.S)
-    if body_m:
-        body = body_m.group(1)
-    else:
+            cols, after = _balanced(clean, rpos + tm.end())
+            out_cols = [re.match(r"\s*[\"`]?(\w+)", c).group(1) for c in _split_top_level(cols)
+                        if re.match(r"\s*[\"`]?\w+", c)]
+            pos = after
+        elif re.match(r"SETOF\b", clean[rpos:], re.I):
+            returns_table = True
+    body = None
+    dq = re.search(r"\$(\w*)\$(.*)\$\1\$", clean[pos:], re.S)
+    if dq:
+        body = dq.group(2)
+    elif kind == "VIEW":
         am = re.search(r"\bAS\b", clean[pos:], re.I)
         body = clean[pos + am.end():] if am else clean[pos:]
-        body = body.strip().strip("'")
-    return {"name": _clean_ident(head.group(2)), "params": params, "body": body,
+    else:
+        am = re.search(r"\b(AS|IS)\b", clean[pos:], re.I)
+        bm = re.search(r"\bBEGIN\b", clean[pos:], re.I)
+        if am and (not bm or am.start() < bm.start()):
+            body = clean[pos + am.end():].strip()
+            quoted = re.match(r"^'((?:[^']|'')*)'", body, re.S)
+            if quoted:
+                body = quoted.group(1).replace("''", "'")
+            elif dialect == "oracle" and not re.match(r"\s*BEGIN\b", body, re.I):
+                body = "DECLARE " + body                      # PL/SQL: declarations sit before BEGIN
+        elif bm:
+            body = clean[pos + bm.start():]
+        else:
+            rt = re.search(r"\bRETURN\b", clean[pos:], re.I)
+            body = clean[pos + rt.start():] if rt else clean[pos:]
+    body = re.sub(r"(?is)\bEND\s*(?:\w+)?\s*;?\s*/?\s*$", "END;", body.strip()) if re.search(r"\bBEGIN\b", body, re.I) \
+        else body.strip().rstrip("/").strip()
+    if kind == "FUNCTION" and dialect == "bigquery" and body.startswith("(") and body.endswith(")"):
+        body = body[1:-1]
+    # positional parameters ($1, $2) -> their names, so the body reads like the others
+    if any(p.get("positional") for p in params):
+        body = re.sub(r"(?<![\w$])\$(\d+)\b",
+                      lambda m: params[int(m.group(1)) - 1]["name"] if int(m.group(1)) <= len(params) else m.group(0),
+                      body)
+    return {"name": _clean_ident(head.group(2).replace("`", "")), "params": params, "body": body,
             "output_columns": out_cols, "returns_table": returns_table}
 
 
-def _declared_snowflake_vars(body: str) -> set:
+def _parse_snowflake_header(clean: str, otype: str) -> dict | None:
+    return _parse_header(clean, otype, "snowflake")
+
+
+def _declared_vars(body: str) -> set:
+    """Procedural variables: DECLARE sections (Snowflake / PL/pgSQL / PL/SQL), DECLARE x (MySQL,
+    Teradata, BigQuery), LET, loop variables, := targets and cursors."""
     names = set()
     dm = re.search(r"\bDECLARE\b(.*?)\bBEGIN\b", body, re.I | re.S)
     if dm:
         for ln in re.split(r";", dm.group(1)):
-            m = re.match(r"\s*(\w+)\s+", ln)
+            m = re.match(r"\s*(?:CURSOR\s+)?(\w+)\s+", ln, re.I)
             if m:
                 names.add(m.group(1).lower())
+    names |= {m.group(1).lower() for m in re.finditer(r"\bDECLARE\s+(\w+)\b(?!\s+(?:CONTINUE|EXIT|UNDO)\b)", body, re.I)}
     names |= {m.group(1).lower() for m in re.finditer(r"\bLET\s+(\w+)", body, re.I)}
     names |= {m.group(1).lower() for m in re.finditer(r"\bFOR\s+(\w+)\s+IN\b", body, re.I)}
     names |= {m.group(1).lower() for m in re.finditer(r"(?<![:\w])(\w+)\s*:=", body)}
-    return names
+    names |= {m.group(1).lower() for m in re.finditer(r"\bCURSOR\s+(\w+)", body, re.I)}
+    names |= {m.group(1).lower() for m in re.finditer(r"\bSET\s+@?(\w+)\s*=", body, re.I)}
+    return names - {"begin", "end", "exception"}
+
+
+_declared_snowflake_vars = _declared_vars
 
 
 def parse_source_sql(sql: str, object_type: str = "", dialect: str = "") -> dict:
@@ -282,30 +331,39 @@ def parse_source_sql(sql: str, object_type: str = "", dialect: str = "") -> dict
         m = re.search(r"\bCREATE\s+(?:OR\s+(?:ALTER|REPLACE)\s+)?(?:SECURE\s+)?(PROC(?:EDURE)?|VIEW|FUNCTION)\b", clean, re.I)
         otype = {"proc": "stored_procedure", "procedure": "stored_procedure",
                  "view": "view", "function": "udf"}.get((m.group(1) if m else "").lower(), "stored_procedure")
-    if dialect == "snowflake":
-        return _parse_snowflake(clean, otype)
-    return _parse_tsql(clean, otype)
+    if dialect == "tsql":
+        return _parse_tsql(clean, otype)
+    return _parse_procedural(clean, otype, dialect)
 
 
-def _parse_snowflake(clean: str, otype: str) -> dict:
-    hdr = _parse_snowflake_header(clean, otype)
+_INTO_VARS = re.compile(r"\bINTO\s+(?:STRICT\s+)?:?\w+(?:\s*,\s*:?\w+)*\s*(?=\bFROM\b|;|$)", re.I)
+
+
+def _parse_procedural(clean: str, otype: str, dialect: str) -> dict:
+    """Snowflake, Redshift / PostgreSQL, Oracle, MySQL, Teradata, BigQuery objects."""
+    hdr = _parse_header(clean, otype, dialect)
     body = hdr["body"] if hdr else clean
-    declared = _declared_snowflake_vars(body)
+    declared = _declared_vars(body)
     params = hdr["params"] if hdr else []
-    if not hdr and otype != "view":
+    if not hdr and otype != "view" and dialect == "snowflake":
         params = _infer_snowflake_params(body, otype, declared)
     pkeys = {p["name"].lower() for p in params}
-    res = _parse_tsql(body, otype, header=False)
-    temp = {m.group(1).split(".")[-1].lower() for m in re.finditer(
-        r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:LOCAL\s+|GLOBAL\s+)?(?:TEMP(?:ORARY)?|VOLATILE)\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([\w\.\"]+)",
-        body, re.I)}
+    # SELECT ... INTO v assigns variables outside T-SQL — it does not create a table
+    scan = _INTO_VARS.sub(" ", body)
+    res = _parse_tsql(scan, otype, header=False)
+    temp = {m.group(1).split(".")[-1].strip('"`').lower() for m in re.finditer(
+        r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:LOCAL\s+|GLOBAL\s+|MULTISET\s+)?(?:TEMP(?:ORARY)?|VOLATILE)\s+TABLE\s+"
+        r"(?:IF\s+NOT\s+EXISTS\s+)?([\w\.\"`]+)", body, re.I)}
     res["tables"] = [t for t in res["tables"] if t.split(".")[-1].lower() not in temp | pkeys | declared]
-    writes = [w for w in res["writes"] if w["table"].split(".")[-1].lower() not in temp]
-    for m in re.finditer(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TRANSIENT\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([\w\.\"]+)", body, re.I):
-        writes.append({"op": "CREATE", "table": _clean_ident(m.group(1))})
+    writes = [w for w in res["writes"] if w["table"].split(".")[-1].lower() not in temp | declared]
+    for m in re.finditer(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TRANSIENT\s+|MULTISET\s+|SET\s+)?TABLE\s+"
+                         r"(?:IF\s+NOT\s+EXISTS\s+)?([\w\.\"`]+)", body, re.I):
+        writes.append({"op": "CREATE", "table": _clean_ident(m.group(1).replace("`", ""))})
     res["writes"] = writes
-    res["calls_other_procs"] = bool(re.search(r"\bCALL\s+[\w\.\"]+\s*\(", body, re.I))
-    res["dynamic_sql"] = bool(re.search(r"\bEXECUTE\s+IMMEDIATE\b|\bIDENTIFIER\s*\(", body, re.I))
+    res["calls_other_procs"] = bool(re.search(r"\b(?:CALL|PERFORM|EXEC(?:UTE)?\s+PROCEDURE)\s+[\w\.\"]+\s*\(", body, re.I))
+    res["dynamic_sql"] = bool(re.search(
+        r"\bEXECUTE\s+IMMEDIATE\b|\bIDENTIFIER\s*\(|\bEXECUTE\s+(?:format\s*\(|'|\w+\s*(?:USING\b|;))|"
+        r"\bPREPARE\s+\w+\s+FROM\b|\bDBMS_SQL\b|\bsp_executesql\b", body, re.I))
     res["read_only"] = not res["writes"] and not res["calls_other_procs"] and not res["dynamic_sql"]
     res["params"] = params
     res["object_name"] = hdr["name"] if hdr else ""
@@ -313,8 +371,12 @@ def _parse_snowflake(clean: str, otype: str) -> dict:
         res["output_columns"] = hdr["output_columns"]
     res["returns_table"] = bool(hdr and hdr["returns_table"]) or otype == "view"
     res["has_header"] = bool(hdr)
-    res["dialect"] = "snowflake"
+    res["dialect"] = dialect
     return res
+
+
+def _parse_snowflake(clean: str, otype: str) -> dict:
+    return _parse_procedural(clean, otype, "snowflake")
 
 
 def _parse_tsql(clean: str, otype: str, header: bool = True) -> dict:
@@ -649,7 +711,15 @@ def analyze_pyspark(code: str, helper_code: str = "") -> dict:
                     res["sql_args"].update(k.value.lower() for k in kw.value.keys
                                            if isinstance(k, ast.Constant) and isinstance(k.value, str))
             res["reads_data"] = True
-            if _WRITE_SQL.match(first_txt):
+            lm = _LOGIC_DDL.match(first_txt)
+            if lm:
+                # temp views / functions / caches register logic — no data changes
+                kind = "TEMP VIEW" if lm.group(1) else ("FUNCTION" if lm.group(2) else None)
+                if kind:
+                    res["created"].append({"kind": kind, "name": lm.group(5) or ""})
+                    if kind == "TEMP VIEW":
+                        res["temp_views"].append(lm.group(5) or "")
+            elif _WRITE_SQL.match(first_txt):
                 res["writes"].append(f"spark.sql: {first_txt.strip()[:80]}")
                 cm = _CREATE_OBJ.match(first_txt)
                 if cm:
@@ -717,14 +787,60 @@ def _table_key(name: str) -> str:
     return _norm(_last_part(name))
 
 
+_REF_CACHE: dict = {}
+
+
+def sql_table_refs(sql: str) -> list[str]:
+    """Tables a Spark SQL string reads or writes, as written (catalog.schema.table).
+    CTE names, the object a CREATE ... AS defines, table functions and
+    EXTRACT(x FROM col) are not tables. Placeholders from f-strings ({}) become x."""
+    if sql in _REF_CACHE:
+        return _REF_CACHE[sql]
+    text = re.sub(r"\{[^{}]*\}", "x", sql or "")
+    out: list[str] = []
+    try:
+        import sqlglot
+        from sqlglot import exp
+        trees = sqlglot.parse(text, read="databricks", error_level=sqlglot.ErrorLevel.IGNORE)
+        if not trees or any(t is None or isinstance(t, exp.Command) for t in trees):
+            raise ValueError("unparsed")
+        for t in trees:
+            ctes = {c.alias_or_name.lower() for c in t.find_all(exp.CTE)}
+            skip = None
+            if isinstance(t, exp.Create):
+                skip = t.this if isinstance(t.this, exp.Table) else t.this.find(exp.Table)
+            for tb in t.find_all(exp.Table):
+                if tb is skip or not tb.name or tb.name.lower() in ctes or isinstance(tb.this, exp.Func):
+                    continue
+                out.append(".".join(p for p in (tb.catalog, tb.db, tb.name) if p))
+    except Exception:
+        masked = re.sub(r"\b(?:EXTRACT|TRIM|SUBSTRING|POSITION|OVERLAY)\s*\([^()]*\)", " ", text, flags=re.I)
+        ctes = {m.group(1).lower() for m in re.finditer(r"(?:\bWITH|,)\s*(\w+)\s*(?:\([^)]*\))?\s+AS\s*\(", masked, re.I)}
+        created = {m.group(2).lower() for m in [_CREATE_OBJ.match(masked)] if m}
+        for m in re.finditer(r"\b(?:FROM|JOIN|INTO|UPDATE|USING)\s+([`\w\.]+)", masked, re.I):
+            nm = m.group(1).replace("`", "")
+            if nm.lower() not in ctes and nm.lower() not in created and nm.split(".")[-1].lower() not in _SQL_KEYWORDS:
+                out.append(nm)
+    _REF_CACHE[sql] = out
+    return out
+
+
+def _local_names(an: dict) -> set:
+    """Objects the notebook defines itself (temp views, created views/functions) —
+    they do not have to exist in Unity Catalog."""
+    names = {_table_key(v.replace("{}", "x")) for v in an.get("temp_views", []) if v}
+    names |= {_table_key(c["name"].replace("{}", "x")) for c in an.get("created", []) if c.get("name")}
+    return names
+
+
 def _referenced_table_keys(an: dict) -> set:
     keys = set()
     for t in an["tables"]:
         keys.add(_table_key(t.replace("{}", "x")))
     for s in an["sql_strings"]:
-        for m in re.finditer(r"\b(?:FROM|JOIN|TABLE|INTO|UPDATE|USING)\s+([`\w\.\{\}]+)", s, re.I):
-            keys.add(_table_key(m.group(1).replace("`", "")))
-    return keys
+        for t in sql_table_refs(s):
+            keys.add(_table_key(t))
+    return {k for k in keys if k and k != "x"} - _local_names(an)
 
 
 def _view_only_writes(an: dict) -> bool:
@@ -745,8 +861,8 @@ def _table_names(an: dict) -> dict:
         nm = _last_part(t.replace("{}", "x"))
         out.setdefault(_norm(nm), nm)
     for s in an["sql_strings"]:
-        for m in re.finditer(r"\b(?:FROM|JOIN|TABLE|INTO|UPDATE|USING)\s+([`\w\.\{\}]+)", s, re.I):
-            nm = _last_part(m.group(1).replace("`", ""))
+        for t in sql_table_refs(s):
+            nm = _last_part(t)
             out.setdefault(_norm(nm), nm)
     return out
 
@@ -869,14 +985,14 @@ def static_validate(name: str, object_type: str, source_sql: str, pyspark_code: 
             checks.append(_chk("aliases", "Table aliases", PASS, "Every alias-qualified column has a matching DataFrame alias."))
 
     # 7. source-dialect leftovers inside Spark SQL strings
-    patterns = _SNOWFLAKE_LEFTOVERS if dialect == "snowflake" else _TSQL_LEFTOVERS
+    patterns = _TSQL_LEFTOVERS if dialect == "tsql" else sql_dialects.LEFTOVERS.get(dialect, [])
     spark_markers = set(an.get("sql_args") or ()) | set(an.get("widgets") or {})
     left = []
     for s in an["strings"]:
         if len(s) < 4 or not re.search(r"[A-Za-z]", s):
             continue
-        if dialect == "snowflake" and not re.search(r"\b(SELECT|FROM|WHERE|JOIN|CREATE|CASE|WHEN|OVER)\b|\$\$|::", s, re.I):
-            continue          # ':' in plain messages / paths is not a bind variable
+        if dialect != "tsql" and not re.search(r"\b(SELECT|FROM|WHERE|JOIN|CREATE|CASE|WHEN|OVER|SEL)\b|\$\$|::", s, re.I):
+            continue          # ':' / '$1' in plain messages / paths is not SQL
         for rx, why in patterns:
             for m in rx.finditer(s):
                 if why.endswith(":bind variable") and m.group(0)[1:].lower() in spark_markers:
@@ -890,6 +1006,19 @@ def static_validate(name: str, object_type: str, source_sql: str, pyspark_code: 
                            f"{len(left)} {dlabel}-only construct(s) remain inside Spark SQL strings.", left))
     else:
         checks.append(_chk("tsql", f"{dlabel} leftovers", PASS, f"No {dlabel}-only syntax left in Spark SQL strings."))
+
+    # 7b. source functions translated with different semantics (DIV0NULL -> try_divide, ...)
+    if src:
+        code_only = "\n".join(ln for ln in _strip_magics(pyspark_code).splitlines() if not ln.lstrip().startswith("#"))
+        found = sql_dialects.semantic_findings(_strip_sql_comments(source_sql), dialect, code_only)
+        if found:
+            worst = FAIL if any(st == "fail" for st, _ in found) else WARN
+            checks.append(_chk("semantics", "Function semantics", worst,
+                               f"{len(found)} {dlabel} function(s) were translated to Databricks functions that "
+                               f"return different results.", [m for _, m in found]))
+        else:
+            checks.append(_chk("semantics", "Function semantics", PASS,
+                               f"No {dlabel} functions with different Databricks semantics found."))
 
     # 8. a converted VIEW must create the view (the source object is CREATE VIEW)
     view_writes = otype == "view" and _view_only_writes(an)
@@ -1368,6 +1497,40 @@ def _snowflake_exec_statement(object_name: str, otype: str, static_result: dict,
     return None, f"Unsupported object type '{otype}'."
 
 
+def _pg_exec_statement(object_name: str, otype: str, static_result: dict, param_values: dict, schema: str = ""):
+    """Redshift / PostgreSQL: SELECT from a view or function, CALL a procedure (%s placeholders)."""
+    parts = [p for p in _clean_ident(static_result.get("source_object") or object_name).split(".") if p]
+    if len(parts) == 1 and schema:
+        parts = [schema] + parts
+    parts = parts[-2:]
+    if not all(re.match(r"^[A-Za-z_][\w$]*$", p) for p in parts):
+        return None, f"Unsupported object name '{object_name}'."
+    fq = ".".join(f'"{p}"' if not p.islower() else p for p in parts)
+    if otype == "view":
+        return f"SELECT * FROM {fq}", []
+    vals = {k.lstrip("@:").lower(): v for k, v in (param_values or {}).items()}
+    args, holes = [], []
+    for prm in static_result.get("params", []):
+        v = vals.get(prm["name"].lower())
+        if prm.get("output") and v in (None, ""):
+            holes.append("NULL")              # INOUT / OUT: NULL is the neutral input
+            continue
+        if v is None or str(v).strip() == "":
+            if prm.get("default") is not None:
+                break
+            return None, f"Enter a value for {prm['name']} to run the source side."
+        args.append(v)
+        holes.append("%s")
+    call_args = ", ".join(holes)
+    if otype == "stored_procedure":
+        return f"CALL {fq}({call_args})", args
+    if otype == "udf":
+        if static_result.get("returns_table"):
+            return f"SELECT * FROM {fq}({call_args})", args
+        return f"SELECT {fq}({call_args}) AS result", args
+    return None, f"Unsupported object type '{otype}'."
+
+
 def source_exec_statement(object_name: str, object_type: str, static_result: dict, param_values: dict,
                           dialect: str = "tsql", database: str = "", schema: str = ""):
     """(sql, args) that returns the source object's result set, or (None, reason)."""
@@ -1376,6 +1539,10 @@ def source_exec_statement(object_name: str, object_type: str, static_result: dic
         otype = "stored_procedure"
     if dialect == "snowflake":
         return _snowflake_exec_statement(object_name, otype, static_result, param_values, database, schema)
+    if dialect in ("redshift", "postgres"):
+        return _pg_exec_statement(object_name, otype, static_result, param_values, schema)
+    if dialect != "tsql":
+        return None, f"Running {DIALECT_LABEL.get(dialect, dialect)} objects on the source is not supported yet."
     q = ".".join(f"[{p}]" for p in _clean_ident(object_name).split("."))
     if otype == "view":
         return f"SELECT * FROM {q}", []
@@ -1551,6 +1718,11 @@ DISTINCT vs UNION/UNION ALL, window partitions/order/frames, parameter handling 
 missing IF/ELSE branches, procedural RETURN values, lost writes (a VIEW must be created in
 Unity Catalog, not only displayed), and Spark runtime errors (unresolved columns/aliases,
 source database names like DB.SCHEMA.TABLE that do not exist in Unity Catalog).
+Not differences (do not report): a temp table rebuilt as a temp view or DataFrame; integer
+results held in a wider integer type (COUNT as BIGINT vs NUMBER(18,0)); widget/parameter
+plumbing; catalog/schema placeholders replacing database.schema prefixes. Report a type change
+only when values or precision change (decimal -> double rounding, truncation).
+Facts about {dialect}: {facts}
 A deterministic structural comparison is given; confirm or refute its findings and add what it
 cannot see (expressions, semantics). Ignore style and formatting. Think briefly.
 Respond ONLY with JSON:
@@ -1559,7 +1731,8 @@ Respond ONLY with JSON:
 
 def ai_review_messages(name: str, source_sql: str, pyspark_code: str, static_result: dict | None = None) -> list[dict]:
     known = ""
-    dialect = DIALECT_LABEL.get((static_result or {}).get("dialect") or detect_dialect(source_sql or ""), "SQL")
+    dkey = (static_result or {}).get("dialect") or detect_dialect(source_sql or "")
+    dialect = DIALECT_LABEL.get(dkey, "SQL")
     if static_result:
         found = [f"- {c['label']}: {c['detail']}" for c in static_result.get("checks", []) if c["status"] in (FAIL, WARN)]
         if found:
@@ -1570,7 +1743,8 @@ def ai_review_messages(name: str, source_sql: str, pyspark_code: str, static_res
                 f"- {m['dimension']}: {m['source']} | {m['target']} | {m['status']}"
                 + (f" ({m['detail']})" if m.get("detail") else "") for m in matrix)
     return [
-        {"role": "system", "content": AI_REVIEW_SYSTEM.format(dialect=dialect)},
+        {"role": "system", "content": AI_REVIEW_SYSTEM.format(
+            dialect=dialect, facts=sql_dialects.REVIEW_FACTS.get(dkey, "standard SQL semantics."))},
         {"role": "user", "content": f"Object: {name} ({dialect})\n\n```sql\n{(source_sql or '')[:8000]}\n```\n\n"
                                     f"```python\n{(pyspark_code or '')[:10000]}\n```{known}"},
     ]

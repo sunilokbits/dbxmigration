@@ -1084,7 +1084,7 @@ window.aiConvertSelected = async function(){
       }
       // One provenance line; manual-review notes and syntax errors only when present.
       // Token usage stays out of the notebook (logged to the console instead).
-      var header = '# Converted from ' + (data.dialect === 'snowflake' ? 'Snowflake SQL' : 'T-SQL') + ' by Migration Studio AI (' + data.model + ', ' + new Date().toISOString().slice(0,10) + ')\n';
+      var header = '# Converted from ' + (({snowflake:'Snowflake SQL', redshift:'Redshift SQL', postgres:'PostgreSQL', oracle:'Oracle PL/SQL', mysql:'MySQL', teradata:'Teradata SQL', bigquery:'BigQuery SQL'})[data.dialect] || 'T-SQL') + ' by Migration Studio AI (' + data.model + ', ' + new Date().toISOString().slice(0,10) + ')\n';
       (data.notes||[]).slice(0,3).forEach(function(n){ header += '# Review: ' + n + '\n'; });
       if(data.valid_syntax === false) header += '# WARNING: syntax error: ' + (data.syntax_errors||[]).join('; ') + '\n';
       header += '\n';
