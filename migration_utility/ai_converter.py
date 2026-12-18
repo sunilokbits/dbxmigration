@@ -51,6 +51,11 @@ RULES
 - Variable names: snake_case nouns (orders, order_stats, result_df). The final rows a view /
   function / proc returns are ALWAYS in `result_df`.
 - Views and procs that return rows: end with result_df and display(result_df).
+- VIEWS MUST CREATE THE VIEW in Unity Catalog (a temp view or a DataFrame alone is not a
+  migration): build the SELECT once as view_sql (Spark SQL f-string, tables as
+  {catalog}.{schema}.<Table>), then
+  spark.sql(f"CREATE OR REPLACE VIEW {catalog}.{schema}.<ViewName> AS {view_sql}"),
+  then result_df = spark.sql(view_sql) and display(result_df). Keep the source view name.
 - Procs that change data: write to Delta (saveAsTable / DeltaTable.merge / .update / .delete)
   with the same target table, keys and match conditions; no display unless the proc also
   returns rows.
@@ -91,14 +96,87 @@ FORMAT
   (one sentence each, max 120 characters).
 """
 
-_REPAIR_PROMPT = """The notebook you wrote fails these checks against the source T-SQL:
+_SNOWFLAKE_RULES = """
+SNOWFLAKE SOURCE (this object is Snowflake SQL / Snowflake Scripting, not T-SQL)
+- Parameters are `NAME TYPE` in the header (no "@"); in the body they appear as :NAME or bare
+  NAME. Widget name = the parameter name in lower case, cast to its type.
+- In spark.sql bind values with named markers and args, never string formatting:
+  spark.sql(f"... FROM {catalog}.{schema}.claims WHERE customer_id = :cust_id", args={"cust_id": cust_id}).
+  No :NAME marker may appear without a matching args key.
+- Drop the database.schema prefix of every table (INSURANCE.ECOM.CLAIMS -> {catalog}.{schema}.claims).
+- Snowflake Scripting: DECLARE / LET -> Python variables; SELECT ... INTO :v -> v = spark.sql(...).first()[0];
+  := -> assignment; IF / ELSEIF / ELSE -> Python if; RETURN TABLE(res) -> result_df = res;
+  RETURN <expr> -> result_df = spark.sql("SELECT <expr> AS RESULT", args=...); RESULTSET -> DataFrame;
+  FOR/WHILE/cursor loops -> set-based rewrite; EXCEPTION blocks -> drop; RAISE -> raise ValueError(...).
+- Functions: DIV0(a,b) -> CASE WHEN b = 0 THEN 0 ELSE a / b END; DIV0NULL -> try_divide(a, b);
+  IFF -> if(...) / F.when; x::TYPE -> CAST(x AS TYPE) (NUMBER -> DECIMAL, VARCHAR -> STRING, FLOAT -> DOUBLE);
+  NVL -> coalesce; RATIO_TO_REPORT(x) OVER (w) -> x / SUM(x) OVER (w); DATEADD/DATEDIFF('day', ...) ->
+  date_add / datediff(DAY, ...); LISTAGG -> array_join(collect_list(...), sep); ARRAY_AGG -> collect_list;
+  OBJECT_CONSTRUCT -> named_struct / to_json; LATERAL FLATTEN -> explode; QUALIFY is valid in Databricks SQL.
+- DataFrame columns: use df["col"] or F.col("col"); F.col("p.col") only after .alias("p").
+- RETURNS TABLE (...) functions: a Python function returning a DataFrame with exactly the declared
+  column names (alias unnamed expressions). Scalar SQL functions: a function returning a Column.
+- PYTHON / JAVASCRIPT handler bodies: keep the logic, mark registration with # TODO(manual).
+"""
+
+_REPAIR_PROMPT = """The notebook you wrote fails these checks against the source {dialect}:
 {problems}
 
 Return the complete corrected notebook (same layout and rules) in one ```python block."""
 
+_FIX_PROMPT = """Object: {name}
+Type: {otype}
+Source ({dialect}):
+```sql
+{sql}
+```
+
+Current Databricks notebook:
+```python
+{code}
+```
+
+Validation found these problems (static checks, execution and AI review):
+{problems}
+
+Fix every problem while keeping the source logic exactly (joins, filters, grouping, CASE
+values, output column names). Problems about tables missing from Unity Catalog are data
+issues — do not invent table names for them. Return the complete corrected notebook in one
+```python block (same layout and rules)."""
+
+
+def _dialect(sql_code: str, source_type: str = "") -> str:
+    try:
+        import notebook_validator as nv
+        return nv.detect_dialect(sql_code or "", source_type)
+    except Exception:
+        return "tsql"
+
+
+def system_prompt(dialect: str = "tsql") -> str:
+    if dialect != "snowflake":
+        return _SYSTEM_PROMPT
+    p = _SYSTEM_PROMPT.replace("You convert one T-SQL object (SQL Server / Azure SQL / Synapse) into",
+                               "You convert one Snowflake object (SQL / Snowflake Scripting) into")
+    p = p.replace("(T-SQL)", "(Snowflake)").replace("one per T-SQL parameter", "one per source parameter")
+    return p.replace("\nSEMANTICS THAT MUST MATCH THE SOURCE", _SNOWFLAKE_RULES + "\nSEMANTICS THAT MUST MATCH THE SOURCE", 1)
+
+
+def finalize_code(name: str, object_type: str, sql_code: str, code: str, dialect: str = "tsql") -> str:
+    """Deterministic safety net after the model: tidy, and make a view notebook
+    create its view when the model forgot."""
+    code = tidy_code(code)
+    if code and (object_type or "").lower() == "view":
+        try:
+            import snowflake_converter as sfc
+            code, _ = sfc.ensure_view_created(name, code, sql_code, dialect)
+        except Exception:
+            pass
+    return code
+
 
 def ai_convert(name: str, object_type: str, sql_code: str, model: str = "databricks-claude-opus-4-7",
-               use_seed: bool = False) -> dict:
+               use_seed: bool = False, source_type: str = "") -> dict:
     """Convert a SQL object to a clean PySpark notebook with an LLM.
 
     The regex converter's draft is no longer sent by default: its boilerplate and
@@ -123,21 +201,24 @@ def ai_convert(name: str, object_type: str, sql_code: str, model: str = "databri
         user_msg += ("\n\nA rule-based draft is attached for reference only (do not copy its "
                      f"boilerplate):\n```python\n{seed_code[:3000]}\n```")
 
-    messages = [{"role": "system", "content": _SYSTEM_PROMPT},
+    dialect = _dialect(sql_code, source_type)
+    messages = [{"role": "system", "content": system_prompt(dialect)},
                 {"role": "user", "content": user_msg}]
     try:
         response_text, resp = _chat(messages, model)
-        pyspark_code = tidy_code(_extract_code(response_text))
+        pyspark_code = finalize_code(name, object_type, sql_code, _extract_code(response_text), dialect)
         usage = dict(resp.get("usage") or {})
 
-        repaired, problems = False, _hard_failures(name, object_type, sql_code, pyspark_code)
+        repaired, problems = False, _hard_failures(name, object_type, sql_code, pyspark_code, source_type)
         if problems:
             messages += [{"role": "assistant", "content": f"```python\n{pyspark_code}\n```"},
-                         {"role": "user", "content": _REPAIR_PROMPT.format(problems="\n".join(f"- {p}" for p in problems))}]
+                         {"role": "user", "content": _REPAIR_PROMPT.format(
+                             dialect=_DIALECT_NAMES.get(dialect, "SQL"),
+                             problems="\n".join(f"- {p}" for p in problems))}]
             try:
                 text2, resp2 = _chat(messages, model)
-                code2 = tidy_code(_extract_code(text2))
-                if code2 and len(_hard_failures(name, object_type, sql_code, code2)) < len(problems):
+                code2 = finalize_code(name, object_type, sql_code, _extract_code(text2), dialect)
+                if code2 and len(_hard_failures(name, object_type, sql_code, code2, source_type)) < len(problems):
                     pyspark_code, response_text, repaired = code2, text2, True
                 for k, v in (resp2.get("usage") or {}).items():
                     if isinstance(v, (int, float)):
@@ -163,10 +244,69 @@ def ai_convert(name: str, object_type: str, sql_code: str, model: str = "databri
             },
             "had_seed": bool(seed_code),
             "repaired": repaired,
-            "remaining_issues": _hard_failures(name, object_type, sql_code, pyspark_code) if repaired or problems else [],
+            "remaining_issues": _hard_failures(name, object_type, sql_code, pyspark_code, source_type)
+            if repaired or problems else [],
+            "dialect": dialect,
         }
     except Exception as exc:
         return {"success": False, "error": str(exc), "name": name}
+
+
+_DIALECT_NAMES = {"tsql": "T-SQL", "snowflake": "Snowflake SQL"}
+
+
+def short_error(e) -> str:
+    """Model/SDK error for the UI: first part only (SDK messages append the
+    client config — host, account and workspace ids)."""
+    return re.split(r"\s*(?:\[ReqId:|Config:)", str(e), maxsplit=1)[0].strip()[:300] or "model unavailable"
+
+
+def ai_fix(name: str, object_type: str, sql_code: str, code: str, problems: list,
+           model: str = "databricks-claude-opus-4-7", source_type: str = "", max_rounds: int = 2) -> dict:
+    """Fix with AI: send the validation problems back to the converter model and
+    regenerate; re-validate after each round (at most max_rounds). A round's code
+    is kept only when it is valid Python and has no more hard failures than before."""
+    if not (sql_code or "").strip() or not (code or "").strip():
+        return {"success": False, "error": "Fix with AI needs the source SQL and the current notebook."}
+    probs = [str(p).strip()[:400] for p in (problems or []) if str(p).strip()][:30]
+    dialect = _dialect(sql_code, source_type)
+    best = code
+    best_fail = _hard_failures(name, object_type, sql_code, code, source_type)
+    probs = list(dict.fromkeys(probs + best_fail))
+    if not probs:
+        return {"success": True, "pyspark_code": code, "changed": False, "rounds": 0,
+                "remaining_issues": [], "dialect": dialect}
+    usage, rounds, notes = {}, 0, []
+    otype = (object_type or "stored_procedure").replace("_", " ")
+    current, current_probs = code, probs
+    for rounds in range(1, max(1, min(max_rounds, 3)) + 1):
+        messages = [{"role": "system", "content": system_prompt(dialect)},
+                    {"role": "user", "content": _FIX_PROMPT.format(
+                        name=name, otype=otype, dialect=_DIALECT_NAMES.get(dialect, "SQL"),
+                        sql=sql_code[:12000], code=current[:16000],
+                        problems="\n".join(f"- {p}" for p in current_probs))}]
+        try:
+            text, resp = _chat(messages, model)
+        except Exception as e:
+            if rounds == 1:
+                return {"success": False, "error": short_error(e)}
+            break
+        for k, v in (resp.get("usage") or {}).items():
+            if isinstance(v, (int, float)):
+                usage[k] = usage.get(k, 0) + v
+        new = finalize_code(name, object_type, sql_code, _extract_code(text), dialect)
+        if not new or not _validate_python(new)["valid"]:
+            continue
+        fails = _hard_failures(name, object_type, sql_code, new, source_type)
+        if len(fails) <= len(best_fail):
+            best, best_fail = new, fails
+            notes = extract_notes(text)
+        if not fails:
+            break
+        current, current_probs = new, fails
+    return {"success": True, "pyspark_code": best, "changed": best.strip() != code.strip(),
+            "rounds": rounds, "remaining_issues": best_fail, "notes": notes, "dialect": dialect,
+            "usage": {k: usage.get(k, 0) for k in ("prompt_tokens", "completion_tokens", "total_tokens")}}
 
 
 def extract_notes(text: str) -> list[str]:
@@ -184,11 +324,11 @@ def extract_notes(text: str) -> list[str]:
     return out[:3]
 
 
-def _hard_failures(name: str, object_type: str, sql_code: str, code: str) -> list[str]:
+def _hard_failures(name: str, object_type: str, sql_code: str, code: str, source_type: str = "") -> list[str]:
     """FAIL-level findings of the Deploy page validator (offline checks only)."""
     try:
         import notebook_validator as nv
-        res = nv.static_validate(name, object_type, sql_code, code)
+        res = nv.static_validate(name, object_type, sql_code, code, source_type=source_type)
     except Exception:
         return []
     out = []
@@ -278,12 +418,15 @@ def _invoke_chat(payload: dict, model: str, feature: str = "ai_convert"):
     # Handle array content (reasoning models)
     raw_content = choices[0].get("message", {}).get("content", "") if choices else ""
     if isinstance(raw_content, list):
+        # Reasoning models return [{"type": "reasoning", ...}, {"type": "text", ...}]. When the
+        # token budget runs out while reasoning there is no text block — return "" (callers
+        # treat that as "no answer") instead of the stringified reasoning blocks.
         response_text = "\n".join(
             item.get("text", "") for item in raw_content
             if isinstance(item, dict) and item.get("type") == "text"
-        ) or str(raw_content)
+        ).strip()
     else:
-        response_text = raw_content or "No response"
+        response_text = raw_content or ""
 
     return response_text, resp
 

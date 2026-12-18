@@ -7,6 +7,7 @@ and falls back to JDBC via SQL Warehouse when the library is unavailable.
 from security import safe_source_name, source_literal
 import threading
 from log_config import get_logger
+import re
 
 logger = get_logger(__name__)
 
@@ -33,6 +34,37 @@ def get_snowflake_connection(account: str, username: str, password: str,
 
     conn = snowflake.connector.connect(**conn_params)
     return conn
+
+
+def snowflake_object_ddl(kind: str, schema: str, name: str, definition: str,
+                         arguments: str = "", returns: str = "", language: str = "",
+                         database: str = "") -> str:
+    """Full CREATE statement for a Snowflake procedure / function.
+
+    INFORMATION_SCHEMA.PROCEDURES / FUNCTIONS keep only the body in *_DEFINITION;
+    the parameter list (ARGUMENT_SIGNATURE) and return type (DATA_TYPE) live in
+    their own columns. Without them the converter and the validator see bare
+    names like CUST_ID with no idea they are parameters, so rebuild the
+    statement the object was created with. Views already come as full DDL."""
+    body = (definition or "").strip("\n")
+    if not body.strip() or re.match(r"\s*CREATE\b", body, re.I):
+        return definition or ""
+    kw = "PROCEDURE" if (kind or "").lower() in ("stored_procedure", "procedure") else "FUNCTION"
+    fq = ".".join(p for p in (database, schema, name) if p)
+    args = (arguments or "").strip() or "()"
+    if not args.startswith("("):
+        args = f"({args})"
+    lines = [f"CREATE OR REPLACE {kw} {fq}{args}"]
+    if (returns or "").strip():
+        lines.append(f"RETURNS {returns.strip()}")
+    lang = (language or "").strip().upper()
+    if lang:
+        lines.append(f"LANGUAGE {lang}")
+    lines.append("AS")
+    lines.append("$$")
+    lines.append(body.strip("\n"))
+    lines.append("$$;")
+    return "\n".join(lines)
 
 
 def test_connection(account: str, username: str, password: str,
@@ -166,7 +198,8 @@ def load_objects(account: str, username: str, password: str,
         cur.execute("""
             SELECT PROCEDURE_SCHEMA || '.' || PROCEDURE_NAME AS key,
                    PROCEDURE_NAME AS name,
-                   COALESCE(PROCEDURE_DEFINITION, '') AS code
+                   COALESCE(PROCEDURE_DEFINITION, '') AS code,
+                   PROCEDURE_SCHEMA, ARGUMENT_SIGNATURE, DATA_TYPE, PROCEDURE_LANGUAGE
             FROM INFORMATION_SCHEMA.PROCEDURES
             WHERE PROCEDURE_CATALOG = CURRENT_DATABASE()
             ORDER BY PROCEDURE_NAME
@@ -174,7 +207,9 @@ def load_objects(account: str, username: str, password: str,
         for row in cur.fetchall():
             grouped["stored_procedure"].append({
                 "key": row[0], "name": row[1],
-                "description": "Stored procedure", "code": row[2],
+                "description": "Stored procedure",
+                "code": snowflake_object_ddl("stored_procedure", row[3], row[1], row[2],
+                                             row[4], row[5], row[6], database),
                 "object_type": "stored_procedure"
             })
 
@@ -199,7 +234,8 @@ def load_objects(account: str, username: str, password: str,
         cur.execute("""
             SELECT FUNCTION_SCHEMA || '.' || FUNCTION_NAME AS key,
                    FUNCTION_NAME AS name,
-                   COALESCE(FUNCTION_DEFINITION, '') AS code
+                   COALESCE(FUNCTION_DEFINITION, '') AS code,
+                   FUNCTION_SCHEMA, ARGUMENT_SIGNATURE, DATA_TYPE, FUNCTION_LANGUAGE
             FROM INFORMATION_SCHEMA.FUNCTIONS
             WHERE FUNCTION_CATALOG = CURRENT_DATABASE()
               AND FUNCTION_SCHEMA != 'INFORMATION_SCHEMA'
@@ -208,7 +244,9 @@ def load_objects(account: str, username: str, password: str,
         for row in cur.fetchall():
             grouped["udf"].append({
                 "key": row[0], "name": row[1],
-                "description": "User-defined function", "code": row[2],
+                "description": "User-defined function",
+                "code": snowflake_object_ddl("udf", row[3], row[1], row[2],
+                                             row[4], row[5], row[6], database),
                 "object_type": "udf"
             })
 
@@ -251,9 +289,9 @@ def load_objects_via_warehouse(account: str, username: str, password: str,
         errors = []
 
         queries = {
-            "stored_procedure": f"SELECT PROCEDURE_SCHEMA || '.' || PROCEDURE_NAME, PROCEDURE_NAME, COALESCE(PROCEDURE_DEFINITION, '') FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.PROCEDURES WHERE PROCEDURE_CATALOG = {source_literal(safe_source_name(database, 'database'))} ORDER BY PROCEDURE_NAME",
+            "stored_procedure": f"SELECT PROCEDURE_SCHEMA || '.' || PROCEDURE_NAME, PROCEDURE_NAME, COALESCE(PROCEDURE_DEFINITION, ''), PROCEDURE_SCHEMA, ARGUMENT_SIGNATURE, DATA_TYPE, PROCEDURE_LANGUAGE FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.PROCEDURES WHERE PROCEDURE_CATALOG = {source_literal(safe_source_name(database, 'database'))} ORDER BY PROCEDURE_NAME",
             "view": f"SELECT TABLE_SCHEMA || '.' || TABLE_NAME, TABLE_NAME, COALESCE(VIEW_DEFINITION, '') FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.VIEWS WHERE TABLE_CATALOG = {source_literal(safe_source_name(database, 'database'))} AND TABLE_SCHEMA != 'INFORMATION_SCHEMA' ORDER BY TABLE_NAME",
-            "udf": f"SELECT FUNCTION_SCHEMA || '.' || FUNCTION_NAME, FUNCTION_NAME, COALESCE(FUNCTION_DEFINITION, '') FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.FUNCTIONS WHERE FUNCTION_CATALOG = {source_literal(safe_source_name(database, 'database'))} AND FUNCTION_SCHEMA != 'INFORMATION_SCHEMA' ORDER BY FUNCTION_NAME",
+            "udf": f"SELECT FUNCTION_SCHEMA || '.' || FUNCTION_NAME, FUNCTION_NAME, COALESCE(FUNCTION_DEFINITION, ''), FUNCTION_SCHEMA, ARGUMENT_SIGNATURE, DATA_TYPE, FUNCTION_LANGUAGE FROM {safe_source_name(database, 'database')}.INFORMATION_SCHEMA.FUNCTIONS WHERE FUNCTION_CATALOG = {source_literal(safe_source_name(database, 'database'))} AND FUNCTION_SCHEMA != 'INFORMATION_SCHEMA' ORDER BY FUNCTION_NAME",
         }
 
         def _esc(val: str) -> str:
@@ -270,6 +308,9 @@ def load_objects_via_warehouse(account: str, username: str, password: str,
                 if "SUCCEEDED" in _st and stmt.result and stmt.result.data_array:
                     for row in stmt.result.data_array:
                         code_val = row[2] if (len(row) > 2 and row[2]) else ""
+                        if obj_type != "view" and len(row) > 6:
+                            code_val = snowflake_object_ddl(obj_type, row[3], row[1], code_val,
+                                                            row[4], row[5], row[6], database)
                         grouped[obj_type].append({
                             "key": row[0], "name": row[1],
                             "description": obj_type.replace("_", " ").title(),

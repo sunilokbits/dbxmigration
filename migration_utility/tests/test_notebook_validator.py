@@ -176,8 +176,9 @@ class TestCatalogCheck(unittest.TestCase):
         q = MagicMock(return_value=[{"t": "employees", "c": "employeeid"}])
         c = nv.catalog_validate(self.static, "silver", "hr", q)
         self.assertEqual(c["status"], nv.FAIL)
-        self.assertIn("silver.hr.departments", c["items"])
-        self.assertIn("`silver`.information_schema.columns", q.call_args[0][0])
+        # the real (source-cased) name, plus where else it was looked for
+        self.assertTrue(any(i.lower().startswith("silver.hr.departments") for i in c["items"]), c["items"])
+        self.assertIn("`silver`.information_schema.columns", q.call_args_list[0][0][0])
 
     def test_all_tables_present(self):
         rows = [{"t": t, "c": c} for t in ("employees", "departments")
@@ -224,12 +225,14 @@ class TestMultipleTargets(unittest.TestCase):
         self.assertIn("silver.hr, gold.hr", c["detail"])
         c = nv.catalog_validate(self.static, "silver", "hr", self._uc)
         self.assertEqual(c["status"], nv.FAIL)
-        self.assertEqual(c["items"], ["silver.hr.departments"])
+        self.assertEqual(len(c["items"]), 1)
+        self.assertTrue(c["items"][0].lower().startswith("silver.hr.departments"), c["items"])
 
     def test_missing_everywhere_lists_searched_targets(self):
         c = nv.catalog_validate(self.static, "bronze, gold", "hr", self._uc)
         self.assertEqual(c["status"], nv.FAIL)
-        self.assertEqual(c["items"], ["employees (not in bronze.hr, gold.hr)"])
+        self.assertEqual(len(c["items"]), 1)
+        self.assertTrue(c["items"][0].lower().startswith("employees (not in bronze.hr, gold.hr)"), c["items"])
 
     def test_table_map_only_for_several_targets(self):
         self.assertEqual(nv.harness_table_map(self.static, "silver", "hr", self._uc), {})
@@ -379,7 +382,12 @@ class TestExecutionCheck(unittest.TestCase):
     def test_ai_review_parsing(self):
         r = nv.parse_ai_review('noise {"verdict":"warn","summary":"s","issues":[{"severity":"warn","issue":"i","fix":"f"}]}')
         self.assertEqual((r["status"], r["summary"], len(r["issues"])), (nv.WARN, "s", 1))
-        self.assertEqual(nv.parse_ai_review("not json")["status"], nv.WARN)
+        # no verdict (empty, cut off while reasoning, raw content blocks) -> SKIP, never shown raw
+        for bad in ("not json", "", "[{'type': 'reasoning', 'summary': [{'text': 'thinking'}]}]"):
+            r = nv.parse_ai_review(bad)
+            self.assertEqual(r["status"], nv.SKIP, bad)
+            self.assertTrue(r.get("no_verdict"))
+            self.assertNotIn("reasoning", r["summary"])
 
 
 USER = {"email": "a@t.com", "role": "Admin", "display_name": "A"}
