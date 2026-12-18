@@ -2,6 +2,7 @@
 the generic (non-T-SQL) converter, false-positive table / write findings and the
 "Fix with AI never makes it worse" guard."""
 import os
+import re
 import sys
 import unittest
 from unittest import mock
@@ -88,7 +89,8 @@ class TestDetection(unittest.TestCase):
 class TestSemantics(unittest.TestCase):
     def test_div0null_is_zero_not_null(self):
         out = _db("SELECT DIV0NULL(a, b) FROM t", "snowflake")
-        self.assertIn("IF(b = 0 OR b IS NULL, 0, a / b)", out)
+        # sqlglot 28: IF(b = 0 OR b IS NULL, 0, a / b); 30+: also NULL when a is NULL
+        self.assertRegex(out, r"IF\(b = 0 OR b IS NULL, (?:0|IF\(a IS NULL, NULL, 0\)), a / b\)")
         self.assertNotIn("TRY_DIVIDE", out.upper())
 
     def test_ratio_to_report_nullif(self):
@@ -266,8 +268,9 @@ class TestAiFixNeverWorse(unittest.TestCase):
 
     def test_accepts_a_real_fix(self):
         broken = self.code.replace("NULLIF(SUM(total_claimed) OVER (), 0)", "SUM(total_claimed) OVER ()")
-        broken = broken.replace("IF(total_claimed = 0 OR total_claimed IS NULL, 0, total_approved / total_claimed)",
-                                "try_divide(total_approved, total_claimed)")
+        broken = re.sub(r"IF\(\s*total_claimed = 0 OR total_claimed IS NULL,\s*(?:0|IF\([^)]*\)),\s*"
+                        r"total_approved / total_claimed\s*\)", "try_divide(total_approved, total_claimed)", broken)
+        self.assertIn("try_divide", broken)
         before = nv.static_validate("x", "udf", GOOD_SRC, broken, source_type="snowflake")
         self.assertEqual(before["status"], nv.FAIL)
         with self._reply(self.code):

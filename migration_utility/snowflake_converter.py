@@ -486,7 +486,8 @@ def _convert_procedure(name: str, info: dict, notes: list, dialect: str = "snowf
         rm_ = re.match(r"(?is)^RAISE\s+(DEBUG|LOG|INFO|NOTICE|WARNING)\b(.*)$", s)
         if rm_:
             msg = re.search(r"'((?:[^']|'')*)'", rm_.group(2))
-            emit(f"print({(msg.group(1) if msg else re.sub(r'\s+', ' ', rm_.group(2).strip()))[:120]!r})")
+            text = msg.group(1) if msg else re.sub(r"\s+", " ", rm_.group(2).strip())
+            emit(f"print({text[:120]!r})")
             continue
         rm_ = re.match(r"(?is)^(?:RAISE(?:\s+EXCEPTION)?|RAISE_APPLICATION_ERROR\s*\()\s*(.*)$", s)
         if rm_:
