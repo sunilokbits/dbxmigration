@@ -61,6 +61,34 @@ class TestTableJobSettings(unittest.TestCase):
         self.assertEqual(p["silver"]["job_id"], "js")
         self.assertEqual(p["cleanup"]["job_id"], "je")
 
+    def test_reconciliation_gets_the_bronze_location(self):
+        # Without these, recon fell back to <meta_catalog>.<meta_schema>.bronze_<T>
+        # whenever target_config held the location only under layer_mapping.
+        for mode, expected_mode in (("dlt", "dlt"), ("standard", "standard")):
+            recon = next(t for t in _settings(mode)["tasks"] if t["task_key"] == "reconciliation")
+            p = recon["notebook_task"]["base_parameters"]
+            self.assertEqual((p["bronze_catalog"], p["target_schema"], p["pipeline_mode"]),
+                             ("bz", "sales", expected_mode))
+
+    def test_reconciliation_reads_layer_mapping(self):
+        code = _nbs("dlt")["04_Meta_Reconciliation"]
+        start = code.index("target_config = json.loads")
+        end = code.index("# Defensive fallback")
+        tc = {"catalog": "m", "schema": "s", "metadata_catalog": "m",
+              "layer_mapping": {"landing": {"catalog": "vol", "schema": "sales"},
+                                "bronze": {"catalog": "bz", "schema": "sales"}}}
+
+        class _W:
+            def __init__(self, vals): self.vals = vals
+            def get(self, k): return self.vals.get(k, "")
+
+        for widgets, expected in (({}, "`bz`.`sales`.`T`"),
+                                  ({"pipeline_mode": "dlt"}, "`bz`.`sales`.`t`")):
+            ns = {"json": json, "dbutils": mock.Mock(widgets=_W(widgets)),
+                  "job": {"target_config": json.dumps(tc)}, "CATALOG": "m", "SCHEMA": "s", "TABLE_NAME": "T"}
+            exec(code[start:end], ns)
+            self.assertEqual(ns["BRONZE_TABLE"], expected)
+
     def test_sdp_needs_a_pipeline(self):
         with self.assertRaises(ValueError):
             pj.build_table_job_settings(name="n", group_id="g", full_table="S.T", workspace_path=WS, mode="dlt",
