@@ -258,6 +258,15 @@ def _resolve_bronze_table(target_config, metadata_catalog, metadata_schema, tabl
         vs single-catalog-with-bronze_-prefix fallback logic exactly, so
         Extract's read and Bronze's write always agree on the same name.
     """
+    # Newer pipelines keep the Bronze location only under layer_mapping;
+    # fold it into the flat keys the rest of this function reads.
+    _lm = target_config.get("layer_mapping") or {{}}
+    _lm_brz = _lm.get("bronze") or {{}}
+    _lm_lnd = _lm.get("landing") or {{}}
+    target_config = dict(target_config,
+                         bronze_catalog=target_config.get("bronze_catalog", "") or _lm_brz.get("catalog", ""),
+                         target_schema=target_config.get("target_schema", "") or _lm_brz.get("schema", ""),
+                         volumes_catalog=target_config.get("volumes_catalog", "") or _lm_lnd.get("catalog", ""))
     bronze_cat = target_config.get("bronze_catalog", "") or "bronze"
     tgt_schema = target_config.get("target_schema", "") or metadata_schema
 
@@ -2180,6 +2189,9 @@ dbutils.widgets.text("password_b64", "", "Source DB Password (base64)")
 dbutils.widgets.text("catalog", "{catalog}", "Metadata Catalog")
 dbutils.widgets.text("schema", "{schema}", "Metadata Schema")
 dbutils.widgets.text("landing_path", "{landing_path}", "Landing Base Path")
+dbutils.widgets.text("bronze_catalog", "", "Bronze Catalog (override)")
+dbutils.widgets.text("target_schema", "", "Bronze/Silver Schema (override)")
+dbutils.widgets.text("pipeline_mode", "", "Pipeline Mode (dlt|standard)")
 
 import base64, json, uuid
 from datetime import datetime
@@ -2276,16 +2288,30 @@ SERVER   = source_config.get("server", "") or source_config.get("account", "")
 DATABASE = source_config.get("database", "")
 
 target_config = json.loads(job.get("target_config", "{{}}") or "{{}}")
-BRONZE_CATALOG = target_config.get("bronze_catalog", "")
-TGT_SCHEMA     = target_config.get("target_schema", "")
-VOLUMES_CATALOG= target_config.get("volumes_catalog", "")
+# Bronze location, first non-empty of: explicit task parameter (set by the
+# per-table job from the resolved run params) -> flat target_config keys ->
+# target_config.layer_mapping.{{landing,bronze}} (newer pipelines store the
+# location only there; missing it made recon fall back to the metadata catalog).
+_lm = target_config.get("layer_mapping") or {{}}
+_lm_brz = _lm.get("bronze") or {{}}
+_lm_lnd = _lm.get("landing") or {{}}
+BRONZE_CATALOG = (dbutils.widgets.get("bronze_catalog").strip()
+                  or target_config.get("bronze_catalog", "") or _lm_brz.get("catalog", ""))
+TGT_SCHEMA     = (dbutils.widgets.get("target_schema").strip()
+                  or target_config.get("target_schema", "") or _lm_brz.get("schema", ""))
+VOLUMES_CATALOG= target_config.get("volumes_catalog", "") or _lm_lnd.get("catalog", "")
+PIPELINE_MODE  = (dbutils.widgets.get("pipeline_mode").strip()
+                  or job.get("pipeline_mode") or "standard").lower()
 
 # Mirror Bronze notebook's MULTI_CATALOG logic to resolve the actual bronze table name.
 # In multi-catalog medallion mode (volumes + bronze + schema all set), the bronze
 # notebook writes the table WITHOUT the legacy "bronze_" prefix.
 MULTI_CATALOG = bool(VOLUMES_CATALOG and BRONZE_CATALOG and TGT_SCHEMA)
 
-if MULTI_CATALOG:
+if PIPELINE_MODE == "dlt" and BRONZE_CATALOG and TGT_SCHEMA:
+    # SDP publishes Bronze directly: no bronze_ prefix, lowercase name.
+    BRONZE_TABLE = f"`{{BRONZE_CATALOG}}`.`{{TGT_SCHEMA}}`.`{{TABLE_NAME.lower()}}`"
+elif MULTI_CATALOG:
     BRONZE_TABLE = f"`{{BRONZE_CATALOG}}`.`{{TGT_SCHEMA}}`.`{{TABLE_NAME}}`"
 elif BRONZE_CATALOG and TGT_SCHEMA:
     # bronze_catalog + schema set, but volumes missing → bronze still uses prefix
@@ -2312,8 +2338,9 @@ def _table_exists(fq: str) -> bool:
 
 if not _table_exists(BRONZE_TABLE):
     _alt_candidates = []
-    if MULTI_CATALOG:
-        _alt_candidates.append(f"`{{BRONZE_CATALOG}}`.`{{TGT_SCHEMA}}`.`bronze_{{TABLE_NAME}}`")
+    if BRONZE_CATALOG and TGT_SCHEMA:
+        _alt_candidates += [f"`{{BRONZE_CATALOG}}`.`{{TGT_SCHEMA}}`.`{{TABLE_NAME}}`",
+                            f"`{{BRONZE_CATALOG}}`.`{{TGT_SCHEMA}}`.`bronze_{{TABLE_NAME}}`"]
     else:
         _alt_candidates.append(f"`{{BRONZE_CATALOG or CATALOG}}`.`{{TGT_SCHEMA or SCHEMA}}`.`{{TABLE_NAME}}`")
     for _alt in _alt_candidates:

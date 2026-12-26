@@ -243,8 +243,13 @@ def build_table_job_settings(*, name, group_id, full_table, workspace_path, mode
         tasks.append(nb_task("silver", "03_Meta_Silver", {
             "job_id": stage_jobs["bronze_to_silver"], "run_id": jp("silver_run_id")}, depends="bronze"))
         loaded, final = "bronze", "silver"
+    # Pass the resolved Bronze location explicitly: wf_job_metadata.target_config
+    # may only carry it under layer_mapping.bronze, which the notebook's flat
+    # bronze_catalog/target_schema lookup missed (fell back to the metadata catalog).
     tasks.append(nb_task("reconciliation", "04_Meta_Reconciliation", {
-        "job_id": extract_id, "run_id": jp("extract_run_id"), "password_b64": jp("password_b64")},
+        "job_id": extract_id, "run_id": jp("extract_run_id"), "password_b64": jp("password_b64"),
+        "bronze_catalog": bronze_catalog, "target_schema": target_schema,
+        "pipeline_mode": "dlt" if mode == "dlt" else "standard"},
         depends=loaded, timeout=1800))
     tasks.append(nb_task("cleanup", "06_Meta_Cleanup", {"job_id": extract_id}, depends=final, timeout=900))
 
