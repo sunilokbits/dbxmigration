@@ -202,6 +202,61 @@ def generate_metadata_notebooks(
 #  0. SHARED HELPER FUNCTIONS — %run'd by every other notebook below
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+# Medallion "current state" of a Bronze history. Plain (non-f-string) source,
+# injected verbatim into _Meta_CommonFunctions AND the SDP pipeline notebook
+# (which cannot %run it), so Silver, Reconciliation and SDP share one rule:
+#   * Bronze is the append-only raw history (every batch, tagged with
+#     __batch_id / __load_type by Extract).
+#   * The current state starts at the latest FULL snapshot: rows from older
+#     batches are superseded by it (a full load = truncate + reload).
+#   * Incremental batches after it are upserts: keep the newest version of
+#     each primary key (by __batch_id, then watermark, then landing time).
+#   * Without a primary key, exact duplicate data rows collapse to one.
+_CURRENT_STATE_SRC = '''
+def _job_primary_keys(job):
+    """Primary keys configured for a job (source_config.primary_keys)."""
+    import json as _json
+    sc = job.get("source_config") or "{}"
+    try:
+        sc = _json.loads(sc) if isinstance(sc, str) else dict(sc)
+    except Exception:
+        sc = {}
+    pks = sc.get("primary_keys") or []
+    if isinstance(pks, str):
+        pks = pks.split(",")
+    return [str(p).strip() for p in pks if str(p).strip()]
+
+def _current_state(df, primary_keys=None, watermark_col="", dedupe_without_key=True):
+    """Collapse a Bronze history DataFrame to the current state (see above)."""
+    from pyspark.sql import functions as _F
+    from pyspark.sql.window import Window as _W
+    _by_lower = {c.lower(): c for c in df.columns}
+    if "__load_type" in _by_lower and "__batch_id" in _by_lower:
+        _last_full = (df.filter(_F.col("__load_type") == "full")
+                        .agg(_F.max("__batch_id").alias("__last_full_batch")))
+        df = (df.crossJoin(_last_full)
+                .filter(_F.col("__last_full_batch").isNull()
+                        | (_F.col("__batch_id") >= _F.col("__last_full_batch")))
+                .drop("__last_full_batch"))
+    pks = [_by_lower[k.lower()] for k in (primary_keys or []) if k and k.lower() in _by_lower]
+    if pks:
+        _order = []
+        for _c in ("__batch_id", watermark_col or "", "__landing_ts"):
+            if _c and _c.lower() in _by_lower:
+                _order.append(_F.col("`" + _by_lower[_c.lower()] + "`").desc_nulls_last())
+        if not _order:
+            return df.dropDuplicates(pks)
+        _w = _W.partitionBy(*[_F.col("`" + k + "`") for k in pks]).orderBy(*_order)
+        return (df.withColumn("__cs_rn", _F.row_number().over(_w))
+                  .filter(_F.col("__cs_rn") == 1).drop("__cs_rn"))
+    if dedupe_without_key:
+        _data_cols = [c for c in df.columns if not c.startswith("__")]
+        if _data_cols:
+            return df.dropDuplicates(_data_cols)
+    return df
+'''
+
+
 def _gen_common_functions(ts):
     """SQL-escaping helpers shared by Extract/Bronze/Silver/ExecutionLog.
 
@@ -297,7 +352,7 @@ def _resolve_bronze_table(target_config, metadata_catalog, metadata_schema, tabl
         target_schema = metadata_schema
 
     return f"`{{target_catalog}}`.`{{target_schema}}`.`bronze_{{table_name}}`"
-
+{_CURRENT_STATE_SRC}
 # COMMAND ----------
 
 # Source connections. Serverless allows only a fixed whitelist of Spark data
@@ -986,6 +1041,22 @@ try:
         df.write.mode("overwrite").option("overwriteSchema", "true").parquet(landing_dest)
         print(f"✅ Written to {{landing_dest}} (overwrite — watermark controls incrementality)")
 
+    # Medallion full load = truncate + reload. Standard-mode Bronze overwrites
+    # on a full load itself; SDP Bronze is an append-only streaming table, so
+    # without this every full run appended another complete copy of the table.
+    # Done only AFTER the new snapshot is safely in landing (a failed read
+    # never empties Bronze); the SDP update that follows re-ingests it. Silver
+    # is built from the latest full snapshot either way (_current_state).
+    if PIPELINE_MODE == "dlt" and not (use_incremental and watermark):
+        try:
+            _brz_fqn = _resolve_bronze_table(target_config, CATALOG, SCHEMA, TABLE_NAME, PIPELINE_MODE)
+            if spark.catalog.tableExists(_brz_fqn.replace("`", "")):
+                spark.sql(f"DELETE FROM {{_brz_fqn}}")
+                print(f"🧹 Full load: cleared {{_brz_fqn}} — the SDP update reloads it from this snapshot")
+        except Exception as _trunc_err:
+            print(f"⚠️ Full load: could not clear Bronze before reload ({{_trunc_err}}). "
+                  "Silver still keeps only the latest snapshot; Bronze keeps the older batch(es).")
+
 except Exception as e:
     msg = f"❌ Extract failed: {{e}}"
     print(msg)
@@ -1571,8 +1642,22 @@ print(f"📋 Silver: {{silver_table}}")
 
 # COMMAND ----------
 
+PRIMARY_KEYS = _job_primary_keys(job)
+WM_COL       = job.get("watermark_column") or ""
+print(f"🔑 Primary key(s): {{PRIMARY_KEYS or '(none — exact-duplicate rows collapse)'}}")
+
 try:
     df = spark.read.table(bronze_table)
+    # Bronze keeps every incremental batch (append-only history). An
+    # incremental Silver run only processes the batch just loaded and MERGEs
+    # it below -- re-reading all of Bronze and appending it was what
+    # duplicated Silver on every run. A full load overwrote Bronze with one
+    # snapshot, so it reads (and replaces Silver with) that snapshot.
+    if LOAD_TYPE != "full" and "__batch_id" in df.columns:
+        _latest_batch = df.agg(F.max("__batch_id")).collect()[0][0]
+        if _latest_batch is not None:
+            df = df.filter(F.col("__batch_id") == _latest_batch)
+            print(f"🔄 Incremental: processing Bronze batch {{_latest_batch}}")
     initial_count = df.count()
     print(f"📊 Bronze rows: {{initial_count:,}}")
 except Exception as e:
@@ -1640,7 +1725,9 @@ if total_for_null > 0 and data_cols:
 
 # ── DQ-04: Deduplication ────────────────────────────────────────────
 before_dedup = df_clean.count()
-df_clean = df_clean.dropDuplicates(data_cols) if data_cols else df_clean
+# Latest version per primary key (exact duplicates when no key) -- the same
+# current-state rule SDP Silver and Reconciliation use.
+df_clean = _current_state(df_clean, PRIMARY_KEYS, WM_COL)
 after_dedup = df_clean.count()
 dupes_removed = before_dedup - after_dedup
 print(f"🔄 DQ-04 Deduplication: {{dupes_removed}} duplicates removed")
@@ -1738,7 +1825,8 @@ print(f"   DQ Score:       {{dq_score}}% ({{checks_passed}}/{{checks_total}} che
 # COMMAND ----------
 
 try:
-    if LOAD_TYPE == "full":
+    if LOAD_TYPE == "full" or not spark.catalog.tableExists(silver_table.replace("`", "")):
+        # Full load = truncate + reload: Silver becomes exactly this snapshot.
         (df_silver.write
             .format("delta")
             .mode("overwrite")
@@ -1746,11 +1834,20 @@ try:
             .saveAsTable(silver_table))
         print(f"✅ Full load → {{silver_table}} ({{final_count:,}} rows)")
     else:
-        (df_silver.write
-            .format("delta")
-            .mode("append")
-            .saveAsTable(silver_table))
-        print(f"✅ Append → {{silver_table}} ({{final_count:,}} rows)")
+        # Incremental = upsert, so re-running a batch never duplicates rows.
+        # With a primary key: update the existing row, insert new keys.
+        # Without one: insert only rows not already present (null-safe match
+        # on every data column).
+        _src_view = f"__silver_src_{{_re.sub(r'[^A-Za-z0-9_]', '_', RUN_ID or 'run')}}"
+        df_silver.createOrReplaceTempView(_src_view)
+        _pk_cols = [c for c in df_silver.columns if c.lower() in {{k.lower() for k in PRIMARY_KEYS}}]
+        _on_cols = _pk_cols or [c for c in df_silver.columns if not c.startswith("__")]
+        _on = " AND ".join(f"t.`{{c}}` <=> s.`{{c}}`" for c in _on_cols)
+        _matched = "WHEN MATCHED THEN UPDATE SET * " if _pk_cols else ""
+        spark.sql(f"MERGE WITH SCHEMA EVOLUTION INTO {{silver_table}} AS t USING {{_src_view}} AS s "
+                  f"ON {{_on}} {{_matched}}WHEN NOT MATCHED THEN INSERT *")
+        print(f"✅ Merge → {{silver_table}} ({{final_count:,}} rows upserted on "
+              f"{{'key ' + ', '.join(_pk_cols) if _pk_cols else 'all data columns'}})")
 
     # Explicit retention: 30 days of history, 7 days of time travel. Idempotent.
     try:
@@ -2456,7 +2553,11 @@ except Exception as e:
 # COMMAND ----------
 
 try:
-    brz_df = spark.table(BRONZE_TABLE)
+    # Compare the source with Bronze's CURRENT state (latest full snapshot
+    # onward, newest row per key), not its full batch history -- otherwise an
+    # updated row loaded twice by incremental runs would count twice.
+    brz_df = _current_state(spark.table(BRONZE_TABLE), _job_primary_keys(job),
+                            job.get("watermark_column") or "", dedupe_without_key=False)
     brz_count = brz_df.count()
     print(f"📊 Bronze row count: {{brz_count:,}}")
 
@@ -3044,6 +3145,10 @@ import dlt
 from pyspark.sql import functions as F
 import json
 
+# Current-state rule shared with _Meta_CommonFunctions (this pipeline
+# notebook cannot %run it): latest full snapshot onward, newest row per key.
+{_CURRENT_STATE_SRC}
+
 # ─── Pipeline configuration (injected via Spark Declarative Pipeline settings) ──────
 # Note: The Spark Declarative Pipeline spec's catalog/schema controls where tables are created.
 # meta_catalog/meta_schema point to where wf_job_metadata lives (may differ).
@@ -3077,7 +3182,8 @@ job_tbl = f"`{{META_CATALOG}}`.`{{META_SCHEMA}}`.wf_job_metadata"
 # multiple groups sharing a schema no longer spawn competing pipelines that
 # fight over table ownership. Dedup by table_name across groups.
 _all_rows = [r.asDict() for r in spark.sql(f"""
-    SELECT DISTINCT table_name, full_table, target_config, load_type, group_id
+    SELECT DISTINCT table_name, full_table, target_config, load_type, group_id,
+           source_config, watermark_column
     FROM {{job_tbl}}
     WHERE stage IN ('landing_to_bronze', 'bronze_to_silver', 'dlt_bronze_silver')
       AND (enabled = true OR enabled IS NULL)
@@ -3317,10 +3423,15 @@ def _make_silver(job):
         else:
             _dq_status = F.lit("passed")
 
+        # Silver = current state, not the Bronze history: rows from the latest
+        # full snapshot onward, newest version per primary key (exact duplicate
+        # rows when the table has no key). A plain dropDuplicates() here kept
+        # every reloaded copy, because each batch's audit columns differ.
+        current = _current_state(trimmed, _job_primary_keys(job), job.get("watermark_column") or "")
+
         return (
-            trimmed
+            current
                 .drop("__is_quarantined")
-                .dropDuplicates()
                 .withColumn("__silver_ts",  F.current_timestamp())
                 .withColumn("__dq_status",  _dq_status)
         )
