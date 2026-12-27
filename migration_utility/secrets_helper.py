@@ -28,7 +28,7 @@ def is_masked(val: str | None) -> bool:
     if v in (MASKED_VALUE, "********", "***"):
         return True
     # CI/CD scaffolds missing secret-scope keys with this literal placeholder
-    # (see azure-pipelines.yml / .github/workflows/cicd.yml) so every expected
+    # (see .github/workflows/cicd.yml) so every expected
     # key is visible/discoverable in the workspace. Treat it as "not really
     # configured" everywhere, the same as a masked display value -- otherwise
     # callers (get_source_password, get_devops_token, etc.) would try to use

@@ -215,6 +215,16 @@ jobs:
           # running, so start it and wait for compute before shipping the code.
           bash deploy/wait_for_app.sh dbxmigration
           databricks apps deploy dbxmigration --source-code-path "$SRC_PATH" --mode SNAPSHOT
+      - name: Republish metadata pipeline notebooks
+        # The app deploy above ships app code only; the per-table jobs run the
+        # notebooks in /Shared/DBX/MetadataPipeline, which otherwise stayed on
+        # the old code until someone clicked "Deploy notebooks" in the app.
+        # Refreshes an existing deployment in place with its own settings.
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          NOTEBOOKS_WORKSPACE_PATH: ${{ vars.NOTEBOOKS_WORKSPACE_PATH }}
+        run: python3 deploy/publish_metadata_notebooks.py
       - name: Scaffold secret scope keys
         env:
           DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
