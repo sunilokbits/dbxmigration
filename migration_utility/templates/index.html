@@ -6,7 +6,7 @@
 <title>SQL → Databricks Migration Studio</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/main.css?v=64">
+<link rel="stylesheet" href="/static/main.css?v=65">
 <link rel="stylesheet" href="/static/supplementary.css?v=50">
 <link rel="stylesheet" href="/static/analytics.css?v=4">
 <style>
@@ -791,6 +791,50 @@
           <div class="jd-kpis" id="jdKpis"></div>
           <div class="jd-table-wrap" id="jdRuns"><div class="jd-empty">Loading runs…</div></div>
           <div id="jdDiag" class="jd-diag" style="display:none;"></div>
+        </div>
+
+        <!-- Failure Forecast (predictive) -->
+        <div class="card ff-card" style="flex-shrink:0;" id="ffCard">
+          <div class="card-hd">
+            <div class="card-ico" style="color:#7c3aed;"><svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 14l4-4 3 3 6-6"/><circle cx="20" cy="7" r="1.5"/></svg></div>
+            <div>
+              <div class="card-title">Failure Forecast <span class="ff-badge">Predictive · AI agent</span></div>
+              <div class="jd-sub">Which jobs are likely to fail next — statistical anomaly detection on run history (failure trend, duration outliers, slow-down drift, recurring errors, contention) plus an AI reliability agent</div>
+            </div>
+            <div style="margin-left:auto;display:flex;gap:6px;align-items:center;">
+              <button class="btn btn-ghost btn-xs" onclick="ffLoad(true)">&#8635; Recompute</button>
+            </div>
+          </div>
+          <div class="jd-toolbar">
+            <select id="ffDays" class="form-inp jd-sel" onchange="ffLoad()" aria-label="History window">
+              <option value="14">Learn from last 14 days</option>
+              <option value="30" selected>Learn from last 30 days</option>
+              <option value="60">Learn from last 60 days</option>
+            </select>
+            <div class="jd-seg" id="ffLevelSeg" role="tablist" aria-label="Risk level">
+              <button class="on" data-lv="all" onclick="ffSetLevel('all')">All</button>
+              <button data-lv="high" onclick="ffSetLevel('high')"><i class="jd-dot failed"></i>High <span id="ffCntHigh"></span></button>
+              <button data-lv="medium" onclick="ffSetLevel('medium')"><i class="jd-dot ff-med"></i>Watch <span id="ffCntMed"></span></button>
+              <button data-lv="low" onclick="ffSetLevel('low')"><i class="jd-dot success"></i>Healthy <span id="ffCntLow"></span></button>
+            </div>
+            <label class="jd-toggle"><input type="checkbox" id="ffMigOnly" checked onchange="ffLoad()"> Migration jobs only</label>
+          </div>
+          <div class="jd-kpis" id="ffKpis"></div>
+          <div class="ff-grid">
+            <div class="jd-table-wrap" id="ffJobs"><div class="jd-empty">Open this page to compute the forecast…</div></div>
+            <div class="ff-side" id="ffSide"></div>
+          </div>
+          <div class="ff-agent">
+            <div class="ff-agent-hd">
+              <div><b>AI reliability agent</b><div class="jd-sub">Plans which at-risk jobs to inspect, reads their latest failure evidence, then writes a prevention brief</div></div>
+              <div style="margin-left:auto;display:flex;gap:6px;align-items:center;">
+                <select id="ffModel" class="form-inp jd-sel" aria-label="AI model"><option value="">Loading models…</option></select>
+                <button class="btn btn-primary btn-xs" id="ffAgentBtn" onclick="ffRunAgent()">Run AI agent</button>
+              </div>
+            </div>
+            <div id="ffSteps" class="ff-steps"></div>
+            <div id="ffBrief"></div>
+          </div>
         </div>
 
         <!-- Active Monitors -->
@@ -4907,7 +4951,8 @@
 <script src="/static/supplementary.js?v=47"></script>
 <script src="/static/validate.js?v=7"></script>
 <script src="/static/finops.js?v=7"></script>
-<script src="/static/job-diagnostics.js?v=2"></script>
+<script src="/static/job-diagnostics.js?v=3"></script>
+<script src="/static/failure-forecast.js?v=1"></script>
 <script src="/static/preflight.js?v=1"></script>
 <script src="/static/genie-mcp.js?v=2"></script>
 

@@ -379,3 +379,124 @@ def healer_run_ai_diagnosis(run_id):
     return jsonify({"success": True, "analysis": out["text"], "model": out["endpoint"],
                     "model_display": model_gateway.display_name(out["endpoint"]), "note": out.get("note", ""),
                     "usage": out.get("usage", {})})
+
+
+# ── Failure Forecast (predictive failure detection) ─────────────────────────
+_FC_CACHE: dict = {}
+
+
+def _forecast(days: int, migration_only: bool, tz: int, fresh: bool = False):
+    import failure_forecast as ff
+    key = (days, migration_only, tz)
+    hit = _FC_CACHE.get(key)
+    if hit and not fresh and time.time() - hit[0] < 60:
+        return hit[1]
+    c = _jd_client()
+    runs = [jd.slim_run(r, c.host) for r in c.list_runs(days=days, limit=500)]
+    if migration_only:
+        runs = [r for r in runs if r["migration"]]
+    fc = ff.forecast(runs, tz)
+    fc["days"], fc["migration_only"] = days, migration_only
+    _FC_CACHE.clear()
+    _FC_CACHE[key] = (time.time(), fc)
+    return fc
+
+
+def _fc_args(src):
+    days = max(3, min(int(src.get("days") or 30), 60))
+    tz = max(-840, min(int(src.get("tz") or 0), 840))
+    mig = str(src.get("migration_only", "1")).lower() in ("1", "true")
+    return days, mig, tz
+
+
+@healer_bp.route("/healer/forecast", methods=["GET"])
+@login_required
+def healer_forecast():
+    """Statistical failure forecast: ?days=30&migration_only=1&tz=<minutes east of UTC>&fresh=1"""
+    try:
+        days, mig, tz = _fc_args(request.args)
+    except ValueError:
+        return jsonify({"success": False, "error": "invalid days/tz"}), 400
+    try:
+        return jsonify({"success": True, **_forecast(days, mig, tz, request.args.get("fresh") == "1")})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)[:300]}), 500
+
+
+def _diag_brief(d: dict) -> dict:
+    rc = d.get("root_cause") or {}
+    failed = [t for t in d.get("tasks") or [] if t.get("status") == "failed"]
+    t0 = failed[0] if failed else {}
+    return {"run_id": (d.get("run") or {}).get("run_id"), "category": rc.get("category"),
+            "title": rc.get("title"), "summary": (rc.get("summary") or rc.get("explanation") or "")[:400],
+            "failed_task": t0.get("task_key"), "error": str(t0.get("error") or t0.get("state_message") or "")[:600],
+            "hints": d.get("hints") or [], "verdict": (d.get("pattern") or {}).get("verdict")}
+
+
+@healer_bp.route("/healer/forecast/ai-agent", methods=["POST"])
+@login_required
+def healer_forecast_agent():
+    """AI agent: plans which at-risk jobs to inspect, pulls their latest failure evidence, writes the brief."""
+    import failure_forecast as ff
+    import model_gateway
+    body = request.get_json(silent=True) or {}
+    try:
+        days, mig, tz = _fc_args(body)
+        fc = _forecast(days, mig, tz)
+    except ValueError:
+        return jsonify({"success": False, "error": "invalid days/tz"}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)[:300]}), 500
+    if not fc["jobs"]:
+        return jsonify({"success": False, "error": "No job runs in this window to forecast from."}), 400
+    models = model_gateway.chat_models()
+    model = (body.get("model") or "").strip() or (models[0]["name"] if models else "databricks-claude-opus-5")
+    ctx = ff.agent_context(fc)
+    steps, usage_total, note, used = [], 0, "", model
+    try:
+        plan = model_gateway.invoke(model, {"messages": [{"role": "system", "content": ff.AGENT_PLAN},
+                                                         {"role": "user", "content": ctx}],
+                                            "max_tokens": 300, "temperature": 0}, feature="failure_forecast",
+                                    timeout=90)
+        used, note = plan["endpoint"], plan.get("note", "")
+        usage_total += (plan.get("usage") or {}).get("total_tokens", 0) or 0
+        picked = ff.parse_plan(plan["text"], fc["jobs"])
+        steps.append({"step": "plan", "text": f"Chose {len(picked)} job(s) to investigate"})
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)[:300]}), 400
+    except model_gateway.ModelError as e:
+        return jsonify({"success": False, "error": str(e)[:400]}), (429 if e.status == 429 else 502)
+    evidence = []
+    by = {j["job"]: j for j in fc["jobs"]}
+    c = None
+    for name in picked:
+        rid = by[name]["last_failed_run_id"]
+        try:
+            c = c or _jd_client()
+            evidence.append({"job": name, **_diag_brief(c.diagnose(rid))})
+            steps.append({"step": "investigate", "job": by[name]["name"], "run_id": rid,
+                          "text": f"Inspected run {rid}: {evidence[-1].get('title') or 'failure'}"})
+        except Exception as e:
+            steps.append({"step": "investigate", "job": by[name]["name"], "run_id": rid,
+                          "text": f"Could not inspect run {rid} ({str(e)[:80]})"})
+    try:
+        out = model_gateway.invoke(used, {"messages": [
+            {"role": "system", "content": ff.AGENT_BRIEF},
+            {"role": "user", "content": "FORECAST:\n" + ctx + "\n\nEVIDENCE FROM LATEST FAILURES:\n"
+             + json.dumps(evidence, default=str)[:12000]
+             + (f"\n\nEngineer's question: {str(body.get('question'))[:800]}" if body.get("question") else "")}],
+            "max_tokens": 1800, "temperature": 0.1}, feature="failure_forecast", timeout=120)
+    except model_gateway.ModelError as e:
+        return jsonify({"success": False, "error": str(e)[:400], "steps": steps}), (429 if e.status == 429 else 502)
+    usage_total += (out.get("usage") or {}).get("total_tokens", 0) or 0
+    note = note or out.get("note", "")
+    steps.append({"step": "brief", "text": "Wrote the predictive brief"})
+    try:
+        healer._log_event("DIAGNOSIS", healer.Severity.INFO,
+                          f"Failure Forecast agent: {fc['summary']['high']} high-risk job(s) ({out['endpoint']})",
+                          details={"model": out["endpoint"], "investigated": picked})
+    except Exception:
+        pass
+    return jsonify({"success": True, "brief": out["text"], "steps": steps, "model": out["endpoint"],
+                    "model_display": model_gateway.display_name(out["endpoint"]), "note": note,
+                    "tokens": usage_total, "summary": fc["summary"]})

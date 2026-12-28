@@ -257,6 +257,7 @@
     if(code)out.push('<pre class="jd-code">'+esc(buf.join('\n'))+'</pre>');
     close();return out.join('');
   }
+  window.jdMd=md;
   window.jdAiAnalyse=function(runId,question){
     var sel=$('jdAiModel'),model=sel?sel.value:'';
     try{if(model)localStorage.setItem(MKEY,model);}catch(e){}
