@@ -207,7 +207,8 @@ def _sizes(uc, wh, cat, sch, summary) -> None:
         if errs:
             note.append("first error: " + errs[0])
     fo.attach_size(summary, sizes, "; ".join(note), layer="Silver" if layers == {"silver"} or not layers
-                   else ("Bronze" if layers == {"bronze"} else "Silver/Bronze"))
+                   else ("Bronze" if layers == {"bronze"} else "Silver/Bronze"),
+                   layers={k: l for k, v, l in res if v})
     if missing:
         logger.info("FinOps sizes: %s", "; ".join(note)[:400])
 

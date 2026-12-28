@@ -1,0 +1,220 @@
+/* Job Diagnostics — System Health Check page.
+   Status-filtered run list, per-run root cause / failed task / fix steps,
+   task timeline, job history pattern and one-click repair / cancel / monitor. */
+(function(){
+  'use strict';
+  var $=function(id){return document.getElementById(id);};
+  var esc=function(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});};
+  var state={status:'all',runs:[],summary:null,sel:null,timer:null,seq:0,searchT:null};
+  var LABEL={failed:'Failed',success:'Succeeded',running:'Running',canceled:'Canceled',skipped:'Skipped',pending:'Pending'};
+
+  function note(msg,kind){if(typeof window.toast==='function')window.toast(msg,kind||'tinfo',4000);}
+  function dur(ms){
+    ms=Number(ms)||0;var s=Math.round(ms/1000);if(s<60)return s+'s';
+    var m=Math.floor(s/60),h=Math.floor(m/60);
+    return h?h+'h '+(m%60)+'m':m+'m '+(s%60)+'s';
+  }
+  function ago(ts){
+    if(!ts)return '—';var d=(Date.now()-ts)/1000;
+    if(d<60)return 'just now';if(d<3600)return Math.floor(d/60)+' min ago';
+    if(d<86400)return Math.floor(d/3600)+' h ago';return Math.floor(d/86400)+' d ago';
+  }
+  function when(ts){return ts?new Date(ts).toLocaleString(undefined,{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}):'—';}
+  function pill(st){return '<span class="jd-pill '+esc(st)+'">'+esc(LABEL[st]||st)+'</span>';}
+  function shortName(n){return String(n||'').replace(/^Migration Studio\s*-\s*/,'');}
+
+  /* ── list ─────────────────────────────────────────────────────────── */
+  window.jdSetStatus=function(st){
+    state.status=st;
+    [].forEach.call(document.querySelectorAll('#jdStatusSeg button'),function(b){b.classList.toggle('on',b.dataset.st===st);});
+    window.jdLoad();
+  };
+  window.jdSearchChanged=function(){clearTimeout(state.searchT);state.searchT=setTimeout(window.jdLoad,350);};
+  window.jdAutoRefresh=function(on){
+    clearInterval(state.timer);state.timer=null;
+    if(on)state.timer=setInterval(function(){if($('jdCard')&&$('jdCard').offsetParent)window.jdLoad(true);},30000);
+  };
+
+  window.jdLoad=function(quiet){
+    if(!$('jdRuns'))return;
+    var my=++state.seq;
+    var q=new URLSearchParams({status:state.status,days:($('jdDays')||{}).value||'7',
+      q:($('jdSearch')||{}).value||'',migration_only:($('jdMigOnly')||{}).checked?'1':'0'});
+    if(!quiet)$('jdRuns').innerHTML='<div class="jd-empty">Loading runs…</div>';
+    fetch('/api/v1/healer/runs?'+q.toString(),{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+      if(my!==state.seq)return;
+      if(!d.success){$('jdRuns').innerHTML='<div class="jd-empty">'+esc(d.error||'Could not load runs')+'</div>';return;}
+      state.runs=d.runs||[];state.summary=d.summary||{};
+      renderKpis();renderRuns();
+      if(state.sel&&quiet)window.jdDiagnose(state.sel,true);
+    }).catch(function(e){if(my===state.seq)$('jdRuns').innerHTML='<div class="jd-empty">'+esc(e.message||e)+'</div>';});
+  };
+
+  function renderKpis(){
+    var s=state.summary||{};
+    var set=function(id,v){var e=$(id);if(e)e.textContent=v?'('+v+')':'';};
+    set('jdCntAll',s.total);set('jdCntFailed',s.failed);set('jdCntSuccess',s.success);set('jdCntRunning',(s.running||0)+(s.pending||0));set('jdCntCanceled',s.canceled);
+    var k=function(l,v,cls,t){return '<div class="jd-kpi" title="'+esc(t||'')+'"><div class="l">'+l+'</div><div class="v '+(cls||'')+'">'+v+'</div></div>';};
+    $('jdKpis').innerHTML=
+      k('Runs',s.total||0,'','All runs in the range (after search / migration filter)')
+      +k('Success rate',s.success_rate!=null?s.success_rate+'%':'—',s.success_rate==null?'':(s.success_rate>=95?'good':s.success_rate<80?'bad':''),'Succeeded ÷ (succeeded + failed)')
+      +k('Failed',s.failed||0,s.failed?'bad':'','Runs that ended FAILED / TIMEDOUT')
+      +k('Running',(s.running||0)+(s.pending||0),(s.running||s.pending)?'info':'','Running or queued now')
+      +k('Avg duration',s.avg_duration_ms?dur(s.avg_duration_ms):'—','','Mean duration of finished runs');
+  }
+
+  function renderRuns(){
+    var rows=state.runs;
+    if(!rows.length){
+      $('jdRuns').innerHTML='<div class="jd-empty">'+(state.status==='failed'?'No failed runs in this range — all good.':'No runs match these filters.')+'</div>';return;
+    }
+    $('jdRuns').innerHTML='<table class="jd-table"><thead><tr><th>Status</th><th>Job</th><th>Started</th><th>Duration</th><th>Trigger</th><th style="text-align:right;">Actions</th></tr></thead><tbody>'
+      +rows.map(function(r){
+        var acts='<button class="btn btn-ghost" onclick="event.stopPropagation();jdDiagnose('+r.run_id+')">'+(r.status==='failed'?'Diagnose':'Details')+'</button>';
+        if(r.status==='failed')acts+='<button class="btn btn-primary" onclick="event.stopPropagation();jdRepair('+r.run_id+')" title="Re-run only the failed tasks">Repair</button>';
+        if(r.status==='running'||r.status==='pending')acts+='<button class="btn btn-ghost" onclick="event.stopPropagation();jdCancel('+r.run_id+')">Cancel</button>';
+        if(r.url)acts+='<a class="btn btn-ghost" href="'+esc(r.url)+'" target="_blank" rel="noopener" onclick="event.stopPropagation();" title="Open in Databricks">&#8599;</a>';
+        return '<tr class="jd-row'+(state.sel===r.run_id?' sel':'')+'" onclick="jdDiagnose('+r.run_id+')">'
+          +'<td>'+pill(r.status)+'</td>'
+          +'<td><div class="jd-name" title="'+esc(r.run_name)+'">'+esc(shortName(r.run_name)||('Job '+r.job_id))+'</div>'
+          +(r.status==='failed'&&r.state_message?'<div class="jd-msg" title="'+esc(r.state_message)+'">'+esc(r.state_message)+'</div>':'<div class="jd-kv">Run #'+esc(r.run_id)+'</div>')+'</td>'
+          +'<td title="'+esc(when(r.start_time))+'">'+esc(ago(r.start_time))+'</td>'
+          +'<td>'+esc(dur(r.duration_ms))+'</td>'
+          +'<td>'+esc(r.trigger||'—')+'</td>'
+          +'<td><div class="jd-acts">'+acts+'</div></td></tr>';
+      }).join('')+'</tbody></table>';
+  }
+
+  /* ── diagnosis ────────────────────────────────────────────────────── */
+  window.jdDiagnose=function(runId,quiet){
+    state.sel=runId;
+    [].forEach.call(document.querySelectorAll('#jdRuns tr.jd-row'),function(tr){tr.classList.toggle('sel',tr.getAttribute('onclick')==='jdDiagnose('+runId+')');});
+    var box=$('jdDiag');box.style.display='';
+    if(!quiet){box.innerHTML='<div class="jd-empty">Analysing run #'+esc(runId)+' — reading task errors, stack traces and pipeline events…</div>';
+      box.scrollIntoView({behavior:'smooth',block:'nearest'});}
+    fetch('/api/v1/healer/runs/'+runId+'/diagnosis',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+      if(state.sel!==runId)return;
+      if(!d.success){box.innerHTML='<div class="jd-empty">'+esc(d.error||'Diagnosis failed')+'</div>';return;}
+      renderDiag(d);
+    }).catch(function(e){box.innerHTML='<div class="jd-empty">'+esc(e.message||e)+'</div>';});
+  };
+
+  function renderDiag(d){
+    var r=d.run,rc=d.root_cause,p=d.pattern||{};
+    var h='<div class="jd-diag-hd"><div style="flex:1;min-width:240px;"><div class="jd-diag-title">'+esc(shortName(r.run_name)||('Run '+r.run_id))+'</div>'
+      +'<div class="jd-diag-meta">'+pill(r.status)+' &nbsp;Run #'+esc(r.run_id)+' · started '+esc(when(r.start_time))+' · '+esc(dur(r.duration_ms))
+      +(r.trigger?' · '+esc(r.trigger):'')+(r.attempt?' · attempt '+(r.attempt+1):'')+'</div></div>'
+      +'<button class="btn btn-ghost btn-xs" onclick="jdCloseDiag()">Close</button></div>';
+
+    if(rc){
+      h+='<div class="jd-rc '+esc(rc.severity)+'"><div class="jd-rc-t"><span class="jd-sev '+esc(rc.severity)+'">'+esc(rc.severity)+'</span>'
+        +esc(rc.title)+'<span class="jd-cat">'+esc(rc.category)+'</span></div>'
+        +'<p><b>Root cause:</b> '+esc(rc.summary||'')+' '+esc(rc.explanation||'')+'</p>'
+        +(d.cascaded_tasks?'<p style="color:var(--t3);">'+d.cascaded_tasks+' downstream task(s) failed only because this one did — fixing it fixes them.</p>':'')
+        +(rc.error?'<div class="jd-err"><button class="jd-copy" onclick="jdCopy(this)">Copy</button>'+esc(rc.error)+'</div>':'')
+        +'<div style="font-size:12px;font-weight:700;color:var(--t1);margin-top:6px;">Recommended fix</div><ol class="jd-steps">'
+        +(rc.steps||[]).map(function(s){return '<li>'+esc(s)+'</li>';}).join('')+'</ol>'
+        +actionBar(d)+'</div>';
+    }else if(r.status==='success'){
+      h+='<div class="jd-rc ok"><div class="jd-rc-t">&#10003; Run succeeded</div><p>All '+d.tasks.length+' task(s) completed in '+esc(dur(r.duration_ms))+'.</p>'+actionBar(d)+'</div>';
+    }else{
+      h+='<div class="jd-rc warning"><div class="jd-rc-t">'+esc(LABEL[r.status]||r.status)+'</div><p>'+esc(r.state_message||'No error recorded for this run.')+'</p>'+actionBar(d)+'</div>';
+    }
+
+    // timeline
+    var total=Math.max(1,Math.max.apply(null,d.tasks.map(function(t){return (t.offset_ms||0)+(t.duration_ms||0);}).concat([1])));
+    var tl=d.tasks.slice().sort(function(a,b){return (a.offset_ms||0)-(b.offset_ms||0);}).map(function(t,i){
+      var left=100*(t.offset_ms||0)/total,width=Math.max(0.6,100*(t.duration_ms||0)/total);
+      var x='';
+      if(t.status==='failed'){
+        x='<div class="jd-task-x">'+(t.diagnosis?'<div style="font-size:12px;"><b>'+esc(t.diagnosis.title)+'</b> <span class="jd-cat">'+esc(t.diagnosis.category)+'</span></div>':'')
+          +(t.error_full?'<div class="jd-err"><button class="jd-copy" onclick="jdCopy(this)">Copy</button>'+esc(t.error_full)+'</div>':'')
+          +((t.pipeline_errors||[]).length?'<div style="font-size:11px;font-weight:700;margin-top:4px;">Pipeline error events</div>'+t.pipeline_errors.map(function(m){return '<div class="jd-err">'+esc(m)+'</div>';}).join(''):'')
+          +(t.error_trace?'<details><summary style="font-size:11px;cursor:pointer;">Stack trace</summary><div class="jd-err"><button class="jd-copy" onclick="jdCopy(this)">Copy</button>'+esc(t.error_trace)+'</div></details>':'')
+          +(t.url?'<a class="btn btn-ghost btn-xs" target="_blank" rel="noopener" href="'+esc(t.url)+'">Open task run &#8599;</a>':'')+'</div>';
+      }
+      return '<div class="jd-task'+(t.status==='failed'&&i===0?'':'')+'" '+(t.status==='failed'?'onclick="this.classList.toggle(\'open\')"':'')+'>'
+        +'<div class="jd-task-row" title="'+esc(t.kind+(t.notebook?' · '+t.notebook:''))+'"><div class="jd-task-k"><i class="jd-dot '+esc(t.status)+'"></i> '+esc(t.task_key)+'</div>'
+        +'<div class="jd-track"><div class="jd-bar '+esc(t.status)+'" style="left:'+left.toFixed(2)+'%;width:'+width.toFixed(2)+'%;"></div></div>'
+        +'<div class="jd-task-d">'+(t.status==='failed'?'<b style="color:#b91c1c;">failed</b>':esc(dur(t.duration_ms)))+'</div></div>'+x+'</div>';
+    }).join('');
+
+    var hist=(p.recent||[]).slice().reverse().map(function(x){return '<i class="'+esc(x.status)+'" title="'+esc(when(x.start_time)+' · '+(LABEL[x.status]||x.status)+' · '+dur(x.duration_ms))+'"></i>';}).join('');
+    h+='<div class="jd-grid"><div class="jd-sec"><div class="jd-sec-t">Task timeline'+(d.failed_tasks?' · click a failed task for its error':'')+'</div>'+(tl||'<div class="jd-empty">No task details.</div>')+'</div>'
+      +'<div class="jd-sec"><div class="jd-sec-t">This job\'s recent runs</div>'
+      +(hist?'<div class="jd-hist">'+hist+'</div>':'<div class="jd-kv">No earlier runs in the last 60 days.</div>')
+      +(p.verdict?'<div class="jd-verdict">'+esc(p.verdict.charAt(0).toUpperCase()+p.verdict.slice(1))+'</div>':'')
+      +(p.failure_rate!=null?'<div class="jd-kv">Failure rate: '+p.failure_rate+'% of the last '+p.runs+' run(s)</div>':'')
+      +(p.failed_before_in_row?'<div class="jd-kv">Failed '+p.failed_before_in_row+' time(s) in a row before this run</div>':'')
+      +(p.last_success?'<div class="jd-kv">Last success: '+esc(when(p.last_success.start_time))+' ('+esc(dur(p.last_success.duration_ms))+')</div>':'')
+      +'</div></div>';
+    $('jdDiag').innerHTML=h;
+    var firstFail=$('jdDiag').querySelector('.jd-task [class*="failed"]');
+    if(firstFail){var t=firstFail.closest('.jd-task');if(t)t.classList.add('open');}
+  }
+
+  function actionBar(d){
+    var r=d.run;
+    return '<div class="jd-actbar">'+(d.actions||[]).map(function(a){
+      if(a.url)return '<a class="btn btn-ghost btn-xs" target="_blank" rel="noopener" href="'+esc(a.url)+'">'+esc(a.label)+' &#8599;</a>';
+      return '<button class="btn '+(a.primary?'btn-primary':'btn-ghost')+' btn-xs" onclick="jdAction(\''+esc(a.id)+'\','+r.run_id+','+(r.job_id||0)+')">'+esc(a.label)+'</button>';
+    }).join('')
+    +(d.root_cause?'<button class="btn btn-ghost btn-xs" onclick="jdAskGenie('+r.run_id+')">Ask Genie</button>':'')+'</div>';
+  }
+
+  var NAV={open_settings:['wf-settings','nav-wf-settings'],open_pipeline_studio:['wf-pipelines','nav-wf-pipelines'],
+    open_schema_comparison:['wf-schema','nav-wf-schema'],open_reconciliation:['wf-recon','nav-wf-recon'],
+    open_deploy_notebooks:['wf-metadata','nav-wf-metadata']};
+  window.jdAction=function(id,runId,jobId){
+    if(id==='repair')return window.jdRepair(runId);
+    if(id==='cancel')return window.jdCancel(runId);
+    if(id==='monitor'){
+      var sel=$('hlRunId');
+      if(sel){if(![].some.call(sel.options,function(o){return o.value==String(runId);})){var o=document.createElement('option');o.value=runId;o.textContent='#'+runId;sel.appendChild(o);}sel.value=String(runId);}
+      if(typeof window.hlStartMonitor==='function')window.hlStartMonitor();
+      var mc=$('hlMonitorCard');if(mc)mc.scrollIntoView({behavior:'smooth',block:'center'});return;
+    }
+    if(NAV[id]&&typeof window.switchTab==='function'){var n=NAV[id];window.switchTab(n[0],document.getElementById(n[1]));return;}
+    var run=(state.runs.filter(function(x){return x.run_id===runId;})[0])||{};
+    if(id==='open_job'&&run.url){window.open(run.url.replace(/\/run\/\d+$/,''),'_blank','noopener');return;}
+    if(id==='open_pipeline'&&run.url){window.open(run.url,'_blank','noopener');return;}
+  };
+
+  window.jdRepair=function(runId){
+    if(!confirm('Repair run #'+runId+'? Only the failed tasks (and the tasks after them) are re-run with the original parameters.'))return;
+    fetch('/api/v1/healer/runs/'+runId+'/repair',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})
+      .then(function(r){return r.json();}).then(function(d){
+        if(d.success){note('Repair started for run #'+runId+(d.repair_id?' (repair '+d.repair_id+')':''),'tok');setTimeout(function(){window.jdLoad(true);},2500);}
+        else note('Repair failed: '+(d.error||'unknown error'),'terr');
+        if(typeof window.hlRefreshHistory==='function')window.hlRefreshHistory();
+      }).catch(function(e){note(e.message||String(e),'terr');});
+  };
+  window.jdCancel=function(runId){
+    if(!confirm('Cancel run #'+runId+'?'))return;
+    fetch('/api/v1/healer/runs/'+runId+'/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})
+      .then(function(r){return r.json();}).then(function(d){
+        if(d.success){note('Cancel requested for run #'+runId,'tok');setTimeout(function(){window.jdLoad(true);},2000);}
+        else note('Cancel failed: '+(d.error||'unknown error'),'terr');
+      }).catch(function(e){note(e.message||String(e),'terr');});
+  };
+  window.jdCloseDiag=function(){state.sel=null;$('jdDiag').style.display='none';renderRuns();};
+  window.jdCopy=function(btn){
+    var t=btn.parentNode.textContent.replace(/^Copy/,'');
+    (navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(function(){btn.textContent='Copied';setTimeout(function(){btn.textContent='Copy';},1200);},function(){});
+  };
+  window.jdAskGenie=function(runId){
+    var box=$('jdDiag'),rc=box.querySelector('.jd-rc .jd-err');
+    var title=(box.querySelector('.jd-rc-t')||{}).textContent||'';
+    var q='Databricks job run '+runId+' failed ('+title.trim()+'). Error: '+((rc&&rc.textContent.replace(/^Copy/,''))||'').slice(0,800)+' — explain the root cause and how to fix it.';
+    if(typeof window.genieTogglePanel==='function')window.genieTogglePanel(true);
+    setTimeout(function(){var i=$('genieInput');if(!i)return;i.value=q;i.focus();},400);
+  };
+
+  /* load when the Health Check page opens */
+  var orig=window.switchTab;
+  if(typeof orig==='function'){
+    window.switchTab=function(id,btn){var r=orig.apply(this,arguments);if(id==='healer')window.jdLoad();return r;};
+  }
+  document.addEventListener('DOMContentLoaded',function(){if(location.hash==='#healer')setTimeout(window.jdLoad,300);});
+  if(document.readyState!=='loading'&&location.hash==='#healer')setTimeout(window.jdLoad,300);
+})();

@@ -7,6 +7,7 @@ from log_config import get_logger
 from config_cache import get_config, get_databricks_token, get_source_password
 from databricks_connector import DatabricksConnector
 import self_healing_bot as healer
+import job_diagnostics as jd
 from keyvault_helper import is_masked
 from security import stored_databricks_token_for
 
@@ -235,3 +236,90 @@ def healer_clear_history():
 @login_required
 def healer_stats():
     return jsonify({"success": True, **healer.get_stats()})
+
+
+# ── Job diagnostics (status filters, root cause, repair/cancel) ───────────────
+def _jd_client():
+    cfg = get_config()
+    host = cfg.get("databricks_host", "").rstrip("/")
+    token = get_databricks_token()
+    if not host or not token:
+        raise RuntimeError("Databricks not configured")
+    return jd.Client(host, token)
+
+
+def _audit(action, run_id, details=None):
+    try:
+        from audit import log_action
+        log_action(action, "job_run", str(run_id), details or {})
+    except Exception:
+        pass
+
+
+@healer_bp.route("/healer/runs", methods=["GET"])
+@login_required
+def healer_runs():
+    """Job runs with status filter: ?status=all|failed|success|running|canceled&days=7&q=&migration_only=1"""
+    status = (request.args.get("status") or "all").lower()
+    if status not in jd.STATUS_FILTERS:
+        return jsonify({"success": False, "error": "invalid status"}), 400
+    try:
+        days = max(0, min(int(request.args.get("days") or 7), 60))
+        limit = max(25, min(int(request.args.get("limit") or 150), 500))
+    except ValueError:
+        return jsonify({"success": False, "error": "invalid days/limit"}), 400
+    try:
+        c = _jd_client()
+        runs = [jd.slim_run(r, c.host) for r in c.list_runs(days=days, limit=limit)]
+        mig = request.args.get("migration_only") in ("1", "true")
+        scoped = jd.filter_runs(runs, "all", request.args.get("q", ""), mig)
+        return jsonify({"success": True, "summary": jd.summarize_runs(scoped),
+                        "runs": jd.filter_runs(scoped, status), "days": days})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)[:300]}), 500
+
+
+@healer_bp.route("/healer/runs/<int:run_id>/diagnosis", methods=["GET"])
+@login_required
+def healer_run_diagnosis(run_id):
+    try:
+        d = _jd_client().diagnose(run_id)
+        rc = d.get("root_cause")
+        if rc:
+            try:
+                healer._log_event("DIAGNOSIS", healer.Severity(rc["severity"]) if rc["severity"] in
+                                  [s.value for s in healer.Severity] else healer.Severity.ERROR,
+                                  f"Run {run_id}: {rc.get('summary', rc.get('title'))}",
+                                  details={"run_id": run_id, "category": rc.get("category")})
+            except Exception:
+                pass
+        return jsonify({"success": True, **d})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)[:300]}), 500
+
+
+@healer_bp.route("/healer/runs/<int:run_id>/repair", methods=["POST"])
+@login_required
+def healer_run_repair(run_id):
+    try:
+        r = _jd_client().repair(run_id)
+        _audit("job_run_repaired", run_id, {"repair_id": r.get("repair_id")})
+        try:
+            healer._log_event("HEAL", healer.Severity.INFO, f"Repair started for run {run_id} (failed tasks re-run)",
+                              details={"run_id": run_id, "repair_id": r.get("repair_id")})
+        except Exception:
+            pass
+        return jsonify({"success": True, "repair_id": r.get("repair_id")})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)[:300]}), 500
+
+
+@healer_bp.route("/healer/runs/<int:run_id>/cancel", methods=["POST"])
+@login_required
+def healer_run_cancel(run_id):
+    try:
+        _jd_client().cancel(run_id)
+        _audit("job_run_canceled", run_id)
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)[:300]}), 500

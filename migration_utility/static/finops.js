@@ -220,9 +220,15 @@
     var zEl=$('foKpiSize');
     if(zEl){
       zEl.textContent=t.data_gb!=null?gb(t.data_gb):'—';
-      zEl.title=((d.volume||{}).size_source||'')+((d.volume||{}).size_note?' · '+d.volume.size_note:'');
+      var bl=t.size_by_layer||{},parts=[];
+      if(bl.silver)parts.push('Silver '+gb(bl.silver.gb)+' on '+bl.silver.tables+' table(s) = current state');
+      if(bl.bronze)parts.push('Bronze '+gb(bl.bronze.gb)+' on '+bl.bronze.tables+' table(s) (Silver size unreadable; Bronze keeps every loaded batch)');
+      if(bl.other)parts.push('Other '+gb(bl.other.gb)+' on '+bl.other.tables+' table(s)');
+      zEl.title=(parts.length?parts.join('\n')+'\n\n':'')+'Compressed Delta/Parquet size in Databricks. SQL Server/Azure SQL reports uncompressed pages plus indexes and free space, so the source is typically 2–5× larger than this.'
+        +((d.volume||{}).size_note?'\n'+d.volume.size_note:'');
       $('foKpiSizeSub').textContent=t.data_gb!=null
-        ?(t.size_layer||'Silver')+' Delta (compressed) · '+num(t.size_tables,0)+' tables'+(t.size_tables?' · avg '+gb(t.data_gb/t.size_tables):'')+(t.gb_per_hour?' · '+num(t.gb_per_hour,1)+' GB/h':'')
+        ?((bl.silver&&bl.bronze)?'Silver '+gb(bl.silver.gb)+' ('+bl.silver.tables+') + Bronze '+gb(bl.bronze.gb)+' ('+bl.bronze.tables+')':(t.size_layer||'Silver')+' · '+num(t.size_tables,0)+' tables')
+          +' · compressed Delta'+(t.gb_per_hour?' · '+num(t.gb_per_hour,1)+' GB/h':'')+' · hover for details'
         :((d.volume||{}).size_note||'table sizes unavailable');
     }
     $('foKpiTables').textContent=num(t.tables,0);

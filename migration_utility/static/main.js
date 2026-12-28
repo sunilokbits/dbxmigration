@@ -1205,7 +1205,7 @@ async function hlRefreshMonitors(){
     const r=await fetch('/api/v1/healer/monitors');
     const d=await r.json();
     const mons=d.monitors||[];
-    if(!mons.length){G('hlMonitors').innerHTML='<div style="font-size:12px;color:var(--t4);text-align:center;padding:10px;">No active monitors</div>';return;}
+    if(!mons.length){G('hlMonitors').innerHTML='<div style="font-size:12px;color:var(--t4);text-align:center;padding:10px;">No active monitors — start one with “Monitor with auto-heal” on a running job above</div>';return;}
     G('hlMonitors').innerHTML=mons.map(m=>{
       const heals=m.heals||[];
       const lastEvt=(m.events||[]).slice(-1)[0];

@@ -6,7 +6,7 @@
 <title>SQL → Databricks Migration Studio</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/main.css?v=62">
+<link rel="stylesheet" href="/static/main.css?v=63">
 <link rel="stylesheet" href="/static/supplementary.css?v=50">
 <link rel="stylesheet" href="/static/analytics.css?v=4">
 <style>
@@ -758,16 +758,51 @@
           </div>
         </div>
 
+        <!-- Job Diagnostics -->
+        <div class="card jd-card" style="flex-shrink:0;" id="jdCard">
+          <div class="card-hd">
+            <div class="card-ico" style="color:var(--accent-primary);"><svg viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg></div>
+            <div>
+              <div class="card-title">Job Diagnostics</div>
+              <div class="jd-sub">Every Databricks job run, filtered by status — click a run for root cause, failed task, fix steps and one-click repair</div>
+            </div>
+            <div style="margin-left:auto;display:flex;gap:6px;align-items:center;">
+              <label class="jd-toggle" title="Refresh the list every 30 seconds"><input type="checkbox" id="jdAuto" onchange="jdAutoRefresh(this.checked)"> Auto-refresh</label>
+              <button class="btn btn-ghost btn-xs" onclick="jdLoad()">&#8635; Refresh</button>
+            </div>
+          </div>
+          <div class="jd-toolbar">
+            <div class="jd-seg" id="jdStatusSeg" role="tablist" aria-label="Run status">
+              <button data-st="all" class="on" onclick="jdSetStatus('all')">All <span id="jdCntAll"></span></button>
+              <button data-st="failed" onclick="jdSetStatus('failed')"><i class="jd-dot failed"></i>Failed <span id="jdCntFailed"></span></button>
+              <button data-st="success" onclick="jdSetStatus('success')"><i class="jd-dot success"></i>Succeeded <span id="jdCntSuccess"></span></button>
+              <button data-st="running" onclick="jdSetStatus('running')"><i class="jd-dot running"></i>Running <span id="jdCntRunning"></span></button>
+              <button data-st="canceled" onclick="jdSetStatus('canceled')"><i class="jd-dot canceled"></i>Canceled <span id="jdCntCanceled"></span></button>
+            </div>
+            <select id="jdDays" class="form-inp jd-sel" onchange="jdLoad()" aria-label="Time range">
+              <option value="1">Last 24 hours</option>
+              <option value="7" selected>Last 7 days</option>
+              <option value="30">Last 30 days</option>
+              <option value="60">Last 60 days</option>
+            </select>
+            <input id="jdSearch" class="form-inp jd-search" placeholder="Search job, table or run ID…" aria-label="Search runs" oninput="jdSearchChanged()">
+            <label class="jd-toggle"><input type="checkbox" id="jdMigOnly" checked onchange="jdLoad()"> Migration jobs only</label>
+          </div>
+          <div class="jd-kpis" id="jdKpis"></div>
+          <div class="jd-table-wrap" id="jdRuns"><div class="jd-empty">Loading runs…</div></div>
+          <div id="jdDiag" class="jd-diag" style="display:none;"></div>
+        </div>
+
         <!-- Active Monitors -->
-        <div class="card" style="flex-shrink:0;">
+        <div class="card" style="flex-shrink:0;" id="hlMonitorCard">
           <div class="card-hd">
             <div class="card-ico" style="color:var(--blue);"><svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></div>
-            <div class="card-title">Job Monitor</div>
-            <button class="btn btn-ghost btn-xs" style="margin-left:auto;font-size:10px;" onclick="hlFetchRecentRuns()">
+            <div class="card-title">Live Monitors &amp; Auto-heal</div>
+            <button class="btn btn-ghost btn-xs" style="margin-left:auto;font-size:10px;display:none;" onclick="hlFetchRecentRuns()">
               <svg viewBox="0 0 24 24" style="width:12px;height:12px;"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 11-2.12-9.36L23 10"/></svg> Refresh Runs
             </button>
           </div>
-          <div style="display:flex;gap:6px;margin-bottom:8px;">
+          <div style="display:none;gap:6px;margin-bottom:8px;" id="hlRunPickRow">
             <select id="hlRunId" class="form-inp" aria-label="Select a Run ID" style="flex:1;padding:6px 10px;font-size:12px;">
               <option value="">-- Select a Run ID --</option>
             </select>
@@ -775,7 +810,7 @@
             <button class="btn btn-primary btn-xs" onclick="hlStartMonitor()">Monitor</button>
           </div>
           <div id="hlMonitors" style="display:flex;flex-direction:column;gap:6px;max-height:200px;overflow-y:auto;">
-            <div style="font-size:12px;color:var(--t4);text-align:center;padding:10px;">No active monitors</div>
+            <div style="font-size:12px;color:var(--t4);text-align:center;padding:10px;">No active monitors — start one with “Monitor with auto-heal” on a running job above</div>
           </div>
         </div>
 
@@ -4825,7 +4860,7 @@
      ════════════════════════════════════════════════════════════════════════════ -->
 <script src="/api/v1/sources/registry.js"></script>
 <script src="/static/sources.js?v=1"></script>
-<script src="/static/main.js?v=11122026m"></script>
+<script src="/static/main.js?v=12282026a"></script>
 <script src="/static/discovery.js?v=36"></script>
 <script src="/static/discovery-deps.js?v=1"></script>
 
@@ -4871,7 +4906,8 @@
 </div>
 <script src="/static/supplementary.js?v=46"></script>
 <script src="/static/validate.js?v=7"></script>
-<script src="/static/finops.js?v=6"></script>
+<script src="/static/finops.js?v=7"></script>
+<script src="/static/job-diagnostics.js?v=1"></script>
 <script src="/static/preflight.js?v=1"></script>
 <script src="/static/genie-mcp.js?v=2"></script>
 

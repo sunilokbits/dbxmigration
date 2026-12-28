@@ -1118,16 +1118,27 @@ def silver_candidates(table_name: str, target_config, default_mapping: dict | No
     return res
 
 
-def attach_size(s: dict, sizes: dict, note: str = "", layer: str = "Silver") -> dict:
-    """``sizes``: full_table -> bytes (Silver Delta size)."""
+def attach_size(s: dict, sizes: dict, note: str = "", layer: str = "Silver", layers: dict | None = None) -> dict:
+    """``sizes``: full_table -> bytes (Delta size). ``layers``: full_table -> "silver" | "bronze" | "other"."""
     t = s["totals"]
+    layers = layers or {}
     tot = sum(v for v in sizes.values() if v)
     t["data_gb"] = round(tot / 1024 ** 3, 2) if sizes else None
     t["size_tables"] = len([v for v in sizes.values() if v])
+    by_layer: dict = {}
+    for k, v in sizes.items():
+        if v:
+            lyr = layers.get(k) or layer.lower()
+            b = by_layer.setdefault(lyr, [0, 0])
+            b[0] += v
+            b[1] += 1
+    t["size_by_layer"] = {k: {"gb": round(v[0] / 1024 ** 3, 2), "tables": v[1]} for k, v in by_layer.items()}
     low = {_tkey(k): v for k, v in sizes.items()}
+    lowl = {_tkey(k): v for k, v in layers.items()}
     for x in (s.get("by_table") or []) + (s.get("by_table_all") or []):
         v = low.get(_tkey(x.get("name")))
         x["gb"] = round(v / 1024 ** 3, 2) if v else None
+        x["size_layer"] = lowl.get(_tkey(x.get("name")))
     t["size_layer"] = layer
     s.setdefault("volume", {})["size_source"] = f"{layer} Delta table size (compressed)"
     if note:
