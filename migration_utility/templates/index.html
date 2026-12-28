@@ -3878,6 +3878,7 @@
         <input id="foTo" type="date" class="form-input" aria-label="To date" onchange="foCustomChanged()">
       </span>
       <button class="btn btn-ghost btn-sm" onclick="foLoad(true)" title="Reload cost data for the selected period">&#8635; Refresh</button>
+      <button class="btn btn-ghost btn-sm" id="foExportBtn" onclick="foExportExcel()" title="Download this period's costs (summary, every table, stages, daily spend) as an Excel file">&#11015; Download Excel</button>
       <button class="btn btn-primary btn-sm" onclick="foAskGenie()">Ask Genie about costs</button>
     </div>
   </div>
@@ -3887,6 +3888,7 @@
   <div class="fo-kpis">
     <div class="kpi-card kpi-green"><div class="kpi-label">Migration spend <span class="fo-kpi-tag" id="foKpiCostTag"></span></div><div class="kpi-value" id="foKpiCost">—</div><div class="kpi-sub" id="foKpiCostSub"></div></div>
     <div class="kpi-card kpi-indigo"><div class="kpi-label">DBUs</div><div class="kpi-value" id="foKpiDbus">—</div><div class="kpi-sub" id="foKpiDbusSub"></div></div>
+    <div class="kpi-card kpi-blue"><div class="kpi-label">Total time</div><div class="kpi-value" id="foKpiTime">—</div><div class="kpi-sub" id="foKpiTimeSub"></div></div>
     <div class="kpi-card kpi-blue"><div class="kpi-label">Tables migrated</div><div class="kpi-value" id="foKpiTables">—</div><div class="kpi-sub" id="foKpiTablesSub"></div></div>
     <div class="kpi-card kpi-amber"><div class="kpi-label">Rows migrated</div><div class="kpi-value" id="foKpiRows">—</div><div class="kpi-sub" id="foKpiRowsSub"></div></div>
     <div class="kpi-card kpi-rose"><div class="kpi-label">Columns migrated</div><div class="kpi-value" id="foKpiCols">—</div><div class="kpi-sub" id="foKpiColsSub"></div></div>

@@ -2,6 +2,7 @@
 
   GET  /api/v1/finops/summary?days=30 | start=YYYY-MM-DD&end=YYYY-MM-DD
                               &mode=auto&dbu_price=0.45&dbus_per_hour=4&refresh=1&fresh=<epoch>
+  GET  /api/v1/finops/export.xlsx   same parameters as /summary, Excel download
   POST /api/v1/finops/ask      {question, endpoint?, messages?, days? | start?+end?, fresh?, ...assumptions}
   POST /api/v1/finops/estimate {tables, gb, gb_mode, source, load_type, sql_objects, questions, ...assumptions}
 
@@ -14,10 +15,11 @@ after Refresh, and with every Genie question) makes any entry older than that
 moment a miss, so another worker's stale copy can never answer for a period
 the user just refreshed.
 """
+import io
 import time
 
 import requests
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, send_file
 
 from .auth import login_required
 from log_config import get_logger
@@ -233,6 +235,30 @@ def finops_summary():
     except Exception as e:
         logger.warning("FinOps summary failed: %s", str(e)[:300])
         return _json({"success": False, "error": str(e)[:400]})
+
+
+@finops_bp.route("/finops/export.xlsx", methods=["GET"])
+@login_required
+def finops_export():
+    """Same period/mode/assumptions as /finops/summary, as an Excel workbook."""
+    try:
+        period, mode, a = _params(request.args)
+    except ValueError as e:
+        return _json({"success": False, "error": str(e)}, 400)
+    try:
+        summary = build_summary(period, mode, a, _fresh(request.args))
+        data = fo.summary_to_xlsx(summary)
+    except Exception as e:
+        logger.warning("FinOps export failed: %s", str(e)[:300])
+        return _json({"success": False, "error": str(e)[:400]}, 500)
+    p = summary.get("period") or {}
+    tag = (f"{p.get('start')}_to_{p.get('end')}" if p.get("kind") == "custom"
+           else (f"last_{p.get('days')}_days" if p.get("days") else "all_time"))
+    resp = send_file(io.BytesIO(data), as_attachment=True,
+                     download_name=f"migration_finops_{tag}_{time.strftime('%Y%m%d')}.xlsx",
+                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @finops_bp.route("/finops/estimate", methods=["POST"])

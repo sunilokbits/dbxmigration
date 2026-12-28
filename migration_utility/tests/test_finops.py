@@ -175,3 +175,30 @@ class TestFinopsRoutes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@patch("routes.auth.get_current_user", return_value=USER)
+@patch("routes.finops.get_config", return_value=CFG)
+@patch("routes.finops.get_databricks_token", return_value="tok")
+@patch("routes.finops.UnityCatalogExecutor", FakeUC)
+@patch("routes.finops._migration_pipelines", return_value={})
+class TestFinopsExportRoute(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import app as flask_app
+        cls.client = flask_app.app.test_client()
+
+    def setUp(self):
+        import routes.finops as rf
+        rf._CACHE.clear()
+
+    def test_export_returns_xlsx(self, *_):
+        import io
+        from openpyxl import load_workbook
+        with patch("routes.finops._rows", side_effect=fake_rows(False)):
+            r = self.client.get("/api/v1/finops/export.xlsx?days=30")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("attachment", r.headers.get("Content-Disposition", ""))
+        self.assertIn(".xlsx", r.headers.get("Content-Disposition", ""))
+        wb = load_workbook(io.BytesIO(r.data))
+        self.assertIn("Tables", wb.sheetnames)

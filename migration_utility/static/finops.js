@@ -21,6 +21,10 @@
     var u=a>=1e9?[1e9,'B']:a>=1e6?[1e6,'M']:[1e3,'K'];return num(n/u[0],n/u[0]>=100?0:1)+u[1];}
   function bigCell(v){return v==null?'<span class="fo-dim">—</span>':'<span title="'+esc(num(v,0))+' rows">'+big(v)+'</span>';}
   function hrs(h){h=Number(h)||0;return h<1?Math.round(h*60)+' min':num(h,h<10?1:0)+' h';}
+  /* Run time as 51m 5s / 5h 57m (same format as finops.fmt_duration and the Excel export). */
+  function dur(h){var s=Math.round((Number(h)||0)*3600),H=Math.floor(s/3600),M=Math.floor((s%3600)/60),S=s%60;
+    return H?H+'h '+M+'m':(M?M+'m '+S+'s':S+'s');}
+  function durCell(h){return '<span title="'+esc(num(h,2))+' h">'+dur(h)+'</span>';}
   function iso(d){return d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2);}
   function tag(kind){var t={actual:['Actual','act'],measured:['Measured','meas'],estimate:['Estimate','est'],assumed:['Assumed','est']}[kind]||[kind,'est'];
     return '<span class="fo-tag fo-tag-'+t[1]+'">'+t[0]+'</span>';}
@@ -78,6 +82,16 @@
     return fetch('/api/v1/finops/summary?'+q.toString(),{cache:'no-store'}).then(function(r){return r.json();});
   }
 
+  /* Excel export of the period on screen (same parameters as the summary request). */
+  window.foExportExcel=function(){
+    var p=period();
+    if(!p){banner('err','Pick both a start and an end date for the custom range.');return;}
+    var o=opts(),q=new URLSearchParams(Object.assign({},p,{dbu_price:o.dbu_price,dbus_per_hour:o.dbus_per_hour,
+      ai_in_price:o.ai_in_price,ai_out_price:o.ai_out_price},freshToken?{fresh:freshToken}:{}));
+    var a=document.createElement('a');a.href='/api/v1/finops/export.xlsx?'+q.toString();a.rel='noopener';
+    document.body.appendChild(a);a.click();a.remove();
+  };
+
   window.foLoad=function(refresh){
     var o=opts();
     if($('foDbuPrice')){$('foDbuPrice').value=o.dbu_price;$('foDbusHour').value=o.dbus_per_hour;$('foAiIn').value=o.ai_in_price;$('foAiOut').value=o.ai_out_price;}
@@ -112,7 +126,16 @@
     $('foKpiCost').textContent=money(t.cost);
     $('foKpiCostSub').textContent=(est?'estimate · ':'list price · ')+lbl;
     $('foKpiDbus').textContent=num(t.dbus,1);
-    $('foKpiDbusSub').textContent=(t.runs!=null?(num(t.runs,0)+' runs · '+num(t.compute_hours,1)+' h'):'')+(est?' · est.':'');
+    $('foKpiDbusSub').textContent=(t.runs!=null?(num(t.runs,0)+' runs · '+dur(t.compute_hours)):'')+(est?' · est.':'');
+    var tEl=$('foKpiTime');
+    if(tEl){
+      if(t.compute_hours!=null){
+        tEl.textContent=dur(t.compute_hours);tEl.title=num(t.compute_hours,2)+' h';
+        $('foKpiTimeSub').textContent='run time of '+num(t.runs,0)+' stage runs'+(t.tables?' · avg '+dur(t.compute_hours/t.tables)+' per table':'');
+      }else{
+        tEl.textContent='n/a';$('foKpiTimeSub').textContent='actual-cost mode reports DBUs, not run time';
+      }
+    }
     $('foKpiTables').textContent=num(t.tables,0);
     $('foKpiTablesSub').textContent=money(t.cost_per_table)+' per table'+(est?' (est.)':'');
     var rEl=$('foKpiRows');
@@ -142,17 +165,17 @@
     var rows=list.map(function(x){
       var share=t.cost?Math.round(100*x.cost/t.cost):0;
       return '<tr><td class="fo-name" title="'+esc(x.name)+'">'+esc(x.name)+'</td>'
-        +(x.runs!=null?'<td>'+num(x.runs,0)+(x.failed_runs?' <span class="fo-bad">('+x.failed_runs+' failed)</span>':'')+'</td><td>'+num(x.hours,2)+'</td>':'<td colspan="2">'+num(x.dbus,2)+' DBU</td>')
+        +(x.runs!=null?'<td>'+num(x.runs,0)+(x.failed_runs?' <span class="fo-bad">('+x.failed_runs+' failed)</span>':'')+'</td><td>'+durCell(x.hours)+'</td>':'<td colspan="2">'+num(x.dbus,2)+' DBU</td>')
         +'<td class="fo-r">'+bigCell(x.rows)+'</td><td class="fo-r">'+(x.columns!=null?num(x.columns,0):'<span class="fo-dim">—</span>')+'</td>'
         +'<td><b>'+money(x.cost)+'</b></td><td><div class="fo-bar"><span style="width:'+share+'%"></span></div><span class="fo-pct">'+share+'%</span></td></tr>';
     }).join('');
     // Totals row covers every table in the period, not only the ones listed.
     var foot='<tfoot><tr><td>Total · '+num(t.tables,0)+' tables</td>'
-      +(est?'<td>'+num(t.runs,0)+(t.failed_runs?' <span class="fo-bad">('+t.failed_runs+' failed)</span>':'')+'</td><td>'+num(t.compute_hours,2)+'</td>':'<td colspan="2">'+num(t.dbus,2)+' DBU</td>')
+      +(est?'<td>'+num(t.runs,0)+(t.failed_runs?' <span class="fo-bad">('+t.failed_runs+' failed)</span>':'')+'</td><td>'+durCell(t.compute_hours)+'</td>':'<td colspan="2">'+num(t.dbus,2)+' DBU</td>')
       +'<td class="fo-r">'+bigCell(t.rows)+'</td><td class="fo-r">'+(t.columns!=null?num(t.columns,0):'—')+'</td>'
       +'<td>'+money(t.cost)+'</td><td><span class="fo-pct" style="margin:0;">100%</span></td></tr></tfoot>';
     var vnote=(d.volume||{}).note?'<div class="fo-note">'+esc(d.volume.note)+'</div>':'';
-    $('foTables').innerHTML=rows?'<table class="fo-table"><thead><tr><th>Table</th><th>'+(est?'Runs':'DBUs')+'</th><th>'+(est?'Hours':'')+'</th><th class="fo-r">Rows</th><th class="fo-r">Cols</th><th>Cost '+(est?'(est.)':'(actual)')+'</th><th>Share</th></tr></thead><tbody>'+rows+'</tbody>'+foot+'</table>'+vnote:'<div class="fo-empty">No migration workloads in this period.</div>';
+    $('foTables').innerHTML=rows?'<table class="fo-table"><thead><tr><th>Table</th><th>'+(est?'Runs':'DBUs')+'</th><th>'+(est?'Time':'')+'</th><th class="fo-r">Rows</th><th class="fo-r">Cols</th><th>Cost '+(est?'(est.)':'(actual)')+'</th><th>Share</th></tr></thead><tbody>'+rows+'</tbody>'+foot+'</table>'+vnote:'<div class="fo-empty">No migration workloads in this period.</div>';
     var ts=$('foTablesSub');
     if(ts)ts.textContent=list.length?('top '+list.length+' of '+num(t.tables,0)+' · totals row covers all tables'):'';
     $('foRecs').innerHTML=(d.recommendations||[]).map(function(r){return '<li>'+esc(r)+'</li>';}).join('');

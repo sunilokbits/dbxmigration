@@ -4238,7 +4238,7 @@ def _poll_databricks_run(connector, dbr_run_id, group_id: str):
                 if not nb_result and _attached:
                     nb_result, error_msg, _structured_failure = _attached, _human_err, True
                 tasks = output_info.get("tasks", [])
-                from pipeline_jobs import STAGE_TASK as _STAGE_TASK
+                from pipeline_jobs import STAGE_TASK as _STAGE_TASK, stage_durations as _stage_durations
                 _tt = {t.get("task_key"): t for t in tasks}
                 if any(k in _tt for k in _STAGE_TASK.values()):
                     _table_tasks = _tt  # per-table job: each stage has its own task
@@ -4330,7 +4330,12 @@ def _poll_databricks_run(connector, dbr_run_id, group_id: str):
                         else:
                             run["status"] = local_status
                         run["completed_at"] = ts
-                        run["duration_sec"] = round(
+                        # Per-table job: each stage's own task run time from
+                        # Databricks. Poll time minus start gave EVERY stage
+                        # roughly the whole job's (poll-delayed) duration, so
+                        # FinOps hours were wrong.
+                        _stage_secs = _stage_durations(tasks).get(stage) if _table_tasks is not None else None
+                        run["duration_sec"] = _stage_secs if _stage_secs is not None else round(
                             (datetime.fromisoformat(ts) - datetime.fromisoformat(run["started_at"])).total_seconds(), 1
                         )
                         run["logs"].append(f"[{ts}] {emoji} Databricks run {lifecycle} — {result_state or state_msg}")

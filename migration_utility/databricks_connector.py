@@ -408,7 +408,11 @@ class DatabricksConnector:
                         "result_state": ts.get("result_state", ""),
                         "state_message": ts.get("state_message", ""),
                         "notebook_result": t_nb_result or "",
-                        "error": t_error or ""})
+                        "error": t_error or "",
+                        # Databricks' own task timing (epoch ms) -- the app
+                        # records stage durations from these, not poll time.
+                        "start_time": t.get("start_time") or 0,
+                        "end_time": t.get("end_time") or 0})
                     if t_error or t_trace:
                         task_errors.append(f"[{t.get('task_key','task')}] {t_error}")
                         if t_trace:
@@ -445,7 +449,9 @@ class DatabricksConnector:
                     "result_state": ts.result_state.value if ts and ts.result_state else "",
                     "state_message": ts.state_message or "" if ts else "",
                     "notebook_result": t_nb_result or "",
-                    "error": t_error or ""})
+                    "error": t_error or "",
+                    "start_time": t.start_time or 0,
+                    "end_time": t.end_time or 0})
                 if t_error or t_trace:
                     task_errors.append(f"[{t.task_key or 'task'}] {t_error}")
                     if t_trace:

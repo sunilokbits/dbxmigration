@@ -162,6 +162,30 @@ STAGE_TASK = {
     "bronze_to_silver":  "silver",
 }
 
+# Stage that also carries the post-load tasks' run time (reconciliation,
+# dq_metrics, cleanup), in preference order: the last load stage of the job.
+_FINAL_STAGES = ("dlt_bronze_silver", "bronze_to_silver", "landing_to_bronze", "extract")
+
+
+def stage_durations(tasks) -> dict:
+    """{stage: seconds} for one per-table job run, from Databricks' own task
+    start/end times (epoch ms). Each stage gets its task's run time; tasks
+    that are no stage of their own (reconciliation, dq_metrics, cleanup) are
+    added to the final load stage, so a table's stages add up to the total
+    run time of its tasks. Stages without timing are left out."""
+    secs = {}
+    for t in tasks or []:
+        st, en = t.get("start_time") or 0, t.get("end_time") or 0
+        if st and en and en >= st:
+            secs[t.get("task_key", "")] = (en - st) / 1000.0
+    out = {stage: secs[key] for stage, key in STAGE_TASK.items() if key in secs}
+    extra = sum(v for k, v in secs.items() if k not in STAGE_TASK.values())
+    final = next((s for s in _FINAL_STAGES if s in out), None)
+    if final and extra:
+        out[final] += extra
+    return {k: round(v, 1) for k, v in out.items()}
+
+
 TABLE_JOB_PARAMETERS = ("password_b64", "load_type", "extract_run_id", "bronze_run_id", "silver_run_id")
 
 

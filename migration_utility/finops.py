@@ -298,7 +298,8 @@ def summarize_runs(rows: list[dict], assumptions: dict, period) -> dict:
         "mode": "estimate", **_period_fields(period), "currency": "USD", "assumptions": a,
         "totals": {
             "cost": round(total, 2), "dbus": round(hours * a["dbus_per_hour"], 2), "runs": runs,
-            "compute_hours": round(hours, 2), "tables": len([t for t in tables if t != "(no table)"]),
+            "compute_hours": round(hours, 2), "total_time_sec": int(round(hours * 3600)),
+            "tables": len([t for t in tables if t != "(no table)"]),
             "cost_per_table": round(total / max(1, len(tables)), 2),
             "failed_runs": failed_runs, "failed_cost": round(failed_hours * rate, 2),
             "failed_pct": round(100 * failed_hours / hours, 1) if hours else 0.0,
@@ -307,6 +308,9 @@ def summarize_runs(rows: list[dict], assumptions: dict, period) -> dict:
         },
         "by_category": [dict(x, cost=round(x["cost"], 2), hours=round(x["hours"], 2)) for x in _top(stages, 20)],
         "by_table": [dict(x, cost=round(x["cost"], 2), hours=round(x["hours"], 2)) for x in _top(tables, 10)],
+        # Every table (the page lists the top 10; the Excel export lists all).
+        "by_table_all": [dict(x, cost=round(x["cost"], 2), hours=round(x["hours"], 2))
+                         for x in _top(tables, len(tables))],
         "by_day": [{"date": k, "cost": round(v, 2)} for k, v in sorted(by_day.items())],
         "forecast": _forecast(by_day, period),
     }
@@ -343,6 +347,8 @@ def summarize_billing(rows: list[dict], period, pipeline_names: dict | None = No
                    "stuck_runs": None},
         "by_category": [dict(x, cost=round(x["cost"], 2), dbus=round(x["dbus"], 2)) for x in _top(cats, 20)],
         "by_table": [dict(x, cost=round(x["cost"], 2), dbus=round(x["dbus"], 2)) for x in _top(tables, 10)],
+        "by_table_all": [dict(x, cost=round(x["cost"], 2), dbus=round(x["dbus"], 2))
+                         for x in _top(tables, len(tables))],
         "by_day": [{"date": k, "cost": round(v, 2)} for k, v in sorted(by_day.items())],
         "forecast": _forecast(by_day, period),
     }
@@ -402,7 +408,7 @@ def attach_volume(s: dict, volume_rows: list[dict] | None, column_rows: list[dic
         "column_tables": len(matched),
         "avg_columns": round(total_cols / len(matched), 1) if matched else None,
     })
-    for x in s.get("by_table") or []:
+    for x in (s.get("by_table") or []) + (s.get("by_table_all") or []):
         k = _tkey(x.get("name"))
         x["rows"] = per_rows.get(k)
         c = cols.get(k, (0, 0))[0]
@@ -796,3 +802,105 @@ def estimate_workload(src: dict | None, cal: dict, assumptions: dict | None) -> 
             "roi": roi(inp, bands["expected"]), "scenarios": scen,
             "calibrated_from_history": bool(cal.get("measured")),
             "sources": [{"key": k, "label": v["label"], "factor": v["factor"]} for k, v in SOURCE_PROFILES.items()]}
+
+
+# ── Display / export ──────────────────────────────────────────────────────────
+
+def fmt_duration(seconds) -> str:
+    """3065 -> '51m 5s', 21456 -> '5h 57m', 0 -> '0s' (same format as the page)."""
+    s = int(round(_f(seconds)))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h:
+        return f"{h}h {m}m"
+    if m:
+        return f"{m}m {sec}s"
+    return f"{sec}s"
+
+
+def summary_to_xlsx(s: dict) -> bytes:
+    """Excel workbook of a FinOps summary: Summary, Tables (all), Stages, Daily spend."""
+    import io
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    est = s.get("mode") == "estimate"
+    t = s.get("totals") or {}
+    wb = Workbook()
+    head_font, head_fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="1F4E78")
+
+    def sheet(ws, header, rows, money_cols=()):
+        ws.append(header)
+        for c in ws[1]:
+            c.font, c.fill = head_font, head_fill
+        for r in rows:
+            ws.append(r)
+        for i, h in enumerate(header, 1):
+            width = max([len(str(h))] + [len(str(r[i - 1])) for r in rows if i - 1 < len(r) and r[i - 1] is not None])
+            ws.column_dimensions[get_column_letter(i)].width = min(60, width + 2)
+            if h in money_cols:
+                for cell in ws.iter_cols(min_col=i, max_col=i, min_row=2):
+                    for c in cell:
+                        c.number_format = '"$"#,##0.00'
+        ws.freeze_panes = "A2"
+
+    ws = wb.active
+    ws.title = "Summary"
+    secs = t.get("total_time_sec")
+    ai = s.get("ai") or {}
+    f = s.get("forecast") or {}
+    rows = [
+        ["Period", s.get("period_label") or ""],
+        ["Cost basis", "Estimate (run time x DBU assumptions)" if est else "Actual (system.billing list price)"],
+        ["Source", s.get("source") or ""],
+        ["Generated (UTC)", s.get("generated_at") or ""],
+        ["Migration spend (USD)", t.get("cost")],
+        ["DBUs", t.get("dbus")],
+        ["Total time", fmt_duration(secs) if secs is not None else "n/a"],
+        ["Total time (hours)", t.get("compute_hours")],
+        ["Runs", t.get("runs")],
+        ["Tables migrated", t.get("tables")],
+        ["Cost per table (USD)", t.get("cost_per_table")],
+        ["Rows migrated", t.get("rows")],
+        ["Columns migrated", t.get("columns")],
+        ["Failed runs", t.get("failed_runs")],
+        ["Spent on failed runs (USD)", t.get("failed_cost")],
+        ["Next 30 days forecast (USD)", f.get("next_30d")],
+        ["AI features (USD)", ai.get("cost")],
+    ]
+    if est and s.get("assumptions"):
+        a = s["assumptions"]
+        rows += [["DBU price (USD)", a.get("dbu_price")], ["DBUs per hour", a.get("dbus_per_hour")]]
+    sheet(ws, ["Metric", "Value"], rows)
+
+    tables = s.get("by_table_all") or s.get("by_table") or []
+    total_cost = t.get("cost") or 0
+    if est:
+        hdr = ["Table", "Runs", "Failed runs", "Time", "Hours", "Rows", "Columns", "Cost (USD, est.)", "Share %"]
+        trows = [[x.get("name"), x.get("runs"), x.get("failed_runs"), fmt_duration((x.get("hours") or 0) * 3600),
+                  x.get("hours"), x.get("rows"), x.get("columns"), x.get("cost"),
+                  round(100 * (x.get("cost") or 0) / total_cost, 1) if total_cost else 0] for x in tables]
+        trows.append(["Total", t.get("runs"), t.get("failed_runs"), fmt_duration(secs or 0), t.get("compute_hours"),
+                      t.get("rows"), t.get("columns"), t.get("cost"), 100])
+    else:
+        hdr = ["Table", "DBUs", "Rows", "Columns", "Cost (USD, actual)", "Share %"]
+        trows = [[x.get("name"), x.get("dbus"), x.get("rows"), x.get("columns"), x.get("cost"),
+                  round(100 * (x.get("cost") or 0) / total_cost, 1) if total_cost else 0] for x in tables]
+        trows.append(["Total", t.get("dbus"), t.get("rows"), t.get("columns"), t.get("cost"), 100])
+    sheet(wb.create_sheet("Tables"), hdr, trows, money_cols={"Cost (USD, est.)", "Cost (USD, actual)"})
+
+    cats = s.get("by_category") or []
+    if est:
+        sheet(wb.create_sheet("Stages"), ["Stage", "Runs", "Time", "Hours", "Cost (USD)"],
+              [[x.get("name"), x.get("runs"), fmt_duration((x.get("hours") or 0) * 3600), x.get("hours"), x.get("cost")]
+               for x in cats], money_cols={"Cost (USD)"})
+    else:
+        sheet(wb.create_sheet("Products"), ["Product", "DBUs", "Cost (USD)"],
+              [[x.get("name"), x.get("dbus"), x.get("cost")] for x in cats], money_cols={"Cost (USD)"})
+    sheet(wb.create_sheet("Daily spend"), ["Date", "Cost (USD)"],
+          [[x.get("date"), x.get("cost")] for x in s.get("by_day") or []], money_cols={"Cost (USD)"})
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
