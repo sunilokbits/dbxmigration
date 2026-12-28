@@ -1132,6 +1132,7 @@ async function hlCreateRp(){
 }
 
 async function hlLoadRps(){
+  if(!G('hlRpList'))return; // Restore Points panel removed from Health Check
   try{
     const r=await fetch('/api/v1/healer/restore-points');
     const d=await r.json();
@@ -1270,6 +1271,7 @@ function hlFilterSev(sev, btn){
 }
 
 async function hlRefreshHistory(){
+  if(!G('hlHistory'))return; // Audit Trail panel removed from Health Check
   try{
     const url='/api/v1/healer/history?limit=100'+(HL_SEV_FILTER?'&severity='+HL_SEV_FILTER:'');
     const r=await fetch(url);

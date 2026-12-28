@@ -6,7 +6,7 @@
 <title>SQL → Databricks Migration Studio</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/main.css?v=65">
+<link rel="stylesheet" href="/static/main.css?v=66">
 <link rel="stylesheet" href="/static/supplementary.css?v=50">
 <link rel="stylesheet" href="/static/analytics.css?v=4">
 <style>
@@ -720,22 +720,6 @@
           </button>
           <div id="hlDiagResult" style="margin-top:8px;display:none;"></div>
         </div>
-
-        <!-- Restore Points -->
-        <div class="card" style="flex:1;min-height:0;display:flex;flex-direction:column;">
-          <div class="card-hd">
-            <div class="card-ico" style="color:var(--blue);"><svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 11-2.12-9.36L23 10"/></svg></div>
-            <div class="card-title">Restore Points</div>
-            <span id="hlRpCount" class="sel-count" style="display:none;">0</span>
-          </div>
-          <div style="display:flex;gap:6px;margin-bottom:8px;">
-            <input id="hlRpName" class="form-inp" placeholder="Restore point name…" aria-label="Restore point name" style="flex:1;padding:6px 10px;font-size:12px;">
-            <button class="btn btn-primary btn-xs" onclick="hlCreateRp()">+ Create</button>
-          </div>
-          <div id="hlRpList" style="flex:1;overflow-y:auto;border:1px solid var(--border);border-radius:var(--r);">
-            <div class="empty" style="padding:20px;"><div class="empty-ico">📌</div><div class="empty-t">No Restore Points</div><div class="empty-s">Create one before running pipelines.</div></div>
-          </div>
-        </div>
       </div>
 
       <div class="r-col">
@@ -746,7 +730,7 @@
         <input type="hidden" id="hlSrcDb">
         <input type="hidden" id="hlSrcUser">
         <input type="hidden" id="hlSrcPass">
-        <div class="card" style="flex-shrink:0;">
+        <div class="card" style="flex-shrink:0;" id="hlBotCard">
           <div class="card-hd">
             <div class="card-ico"><svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71"/></svg></div>
             <div class="card-title">Bot Configuration</div>
@@ -768,7 +752,6 @@
             </div>
             <div style="margin-left:auto;display:flex;gap:6px;align-items:center;">
               <label class="jd-toggle" title="Refresh the list every 30 seconds"><input type="checkbox" id="jdAuto" onchange="jdAutoRefresh(this.checked)"> Auto-refresh</label>
-              <button class="btn btn-ghost btn-xs" onclick="jdLoad()">&#8635; Refresh</button>
             </div>
           </div>
           <div class="jd-toolbar">
@@ -802,7 +785,6 @@
               <div class="jd-sub">Which jobs are likely to fail next — statistical anomaly detection on run history (failure trend, duration outliers, slow-down drift, recurring errors, contention) plus an AI reliability agent</div>
             </div>
             <div style="margin-left:auto;display:flex;gap:6px;align-items:center;">
-              <button class="btn btn-ghost btn-xs" onclick="ffLoad(true)">&#8635; Recompute</button>
             </div>
           </div>
           <div class="jd-toolbar">
@@ -859,45 +841,13 @@
         </div>
 
         <!-- Healing Rules -->
-        <div class="card" style="flex-shrink:0;">
+        <div class="card" style="flex-shrink:0;" id="hlRulesCard">
           <div class="card-hd">
             <div class="card-ico" style="color:var(--accent-primary);"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div>
             <div class="card-title">Healing Rules</div>
             <span id="hlRuleCount" class="sel-count" style="display:none;">0 active</span>
           </div>
           <div id="hlRules" style="display:flex;flex-direction:column;gap:4px;max-height:260px;overflow-y:auto;"></div>
-          <button class="btn btn-ghost btn-full" style="margin-top:8px;font-size:11px;" onclick="hlLoadRules()">Refresh Rules</button>
-        </div>
-
-        <!-- Audit Trail -->
-        <div class="card" style="flex:1;min-height:0;display:flex;flex-direction:column;">
-          <div class="card-hd">
-            <div class="card-ico" style="color:var(--t3);"><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg></div>
-            <div class="card-title">Audit Trail</div>
-            <span id="hlEventCount" class="sel-count" style="display:none;">0 events</span>
-            <button class="btn btn-ghost btn-xs" style="margin-left:auto;font-size:10px;" onclick="hlClearHistory()">Clear</button>
-          </div>
-          <div style="display:flex;gap:4px;margin-bottom:8px;">
-            <button class="btn btn-ghost btn-xs hl-sev-btn active" onclick="hlFilterSev(null,this)">All</button>
-            <button class="btn btn-ghost btn-xs hl-sev-btn" onclick="hlFilterSev('info',this)">Info</button>
-            <button class="btn btn-ghost btn-xs hl-sev-btn" onclick="hlFilterSev('warning',this)">Warn</button>
-            <button class="btn btn-ghost btn-xs hl-sev-btn" onclick="hlFilterSev('error',this)">Error</button>
-            <button class="btn btn-ghost btn-xs hl-sev-btn" onclick="hlFilterSev('critical',this)">Critical</button>
-          </div>
-          <div id="hlHistory" style="flex:1;overflow-y:auto;border:1px solid var(--border);border-radius:var(--r);background:var(--surface-2);padding:8px;font-family:var(--font-mono);font-size:11px;">
-            <div style="color:var(--t4);text-align:center;padding:16px;">No events yet — run a health check to start.</div>
-          </div>
-          <div style="margin-top:8px;display:flex;gap:8px;">
-            <button class="btn btn-ghost btn-full btn-xs" onclick="hlRefreshHistory()">
-              <svg viewBox="0 0 24 24" style="width:12px;height:12px;"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 11-2.12-9.36L23 10"/></svg>
-              Refresh
-            </button>
-            <button class="btn btn-ghost btn-full btn-xs" onclick="hlRefreshStats()">
-              <svg viewBox="0 0 24 24" style="width:12px;height:12px;"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
-              Stats
-            </button>
-          </div>
-          <div id="hlStatsBox" style="margin-top:6px;display:none;"></div>
         </div>
       </div>
     </div>
@@ -4904,7 +4854,7 @@
      ════════════════════════════════════════════════════════════════════════════ -->
 <script src="/api/v1/sources/registry.js"></script>
 <script src="/static/sources.js?v=1"></script>
-<script src="/static/main.js?v=12282026a"></script>
+<script src="/static/main.js?v=12282026b"></script>
 <script src="/static/discovery.js?v=36"></script>
 <script src="/static/discovery-deps.js?v=1"></script>
 
@@ -4953,6 +4903,7 @@
 <script src="/static/finops.js?v=7"></script>
 <script src="/static/job-diagnostics.js?v=3"></script>
 <script src="/static/failure-forecast.js?v=1"></script>
+<script src="/static/health-panels.js?v=1"></script>
 <script src="/static/preflight.js?v=1"></script>
 <script src="/static/genie-mcp.js?v=2"></script>
 
