@@ -129,6 +129,34 @@ class TestRoutes(unittest.TestCase):
         d = self.client.post("/api/v1/healer/runs/5/repair", json={}).get_json()
         self.assertEqual(d.get("repair_id"), 77, d)
 
+    def test_ai_diagnosis_uses_gateway_and_hides_status(self, *_):
+        import model_gateway as mg
+        out = {"text": "## Root cause\nempty bronze_catalog", "endpoint": "databricks-claude-opus-5",
+               "note": "Claude Opus 5.5 could not be used", "usage": {}}
+        with patch.object(mg, "chat_models", return_value=[{"name": "databricks-claude-opus-5-5"}]), \
+                patch.object(mg, "invoke", return_value=out) as inv:
+            d = self.client.post("/api/v1/healer/runs/5/ai-diagnosis", json={"question": "why?"}).get_json()
+        self.assertTrue(d["success"], d)
+        self.assertEqual(d["model_display"], "Claude Opus 5")
+        self.assertEqual(inv.call_args[0][0], "databricks-claude-opus-5-5")
+        self.assertIn("why?", inv.call_args[0][1]["messages"][1]["content"])
+        with patch.object(mg, "chat_models", return_value=[]), \
+                patch.object(mg, "invoke", side_effect=mg.ModelError("x -> HTTP 403", 403)):
+            r = self.client.post("/api/v1/healer/runs/5/ai-diagnosis", json={})
+        self.assertEqual(r.status_code, 502)
+
+
+class TestParameters(unittest.TestCase):
+    def test_job_params_resolved_and_secrets_hidden(self):
+        run = {"job_parameters": [{"name": "bronze_catalog", "value": ""}, {"name": "password_b64", "value": "c2Vj"}],
+               "tasks": [{"task_key": "reconciliation", "notebook_task": {"base_parameters": {
+                   "bronze_catalog": "{{job.parameters.bronze_catalog}}", "token": "abc"}}}]}
+        p = jd.run_parameters(run)
+        flat = str(p)
+        self.assertNotIn("c2Vj", flat)
+        self.assertNotIn("abc", flat)
+        self.assertIn("bronze_catalog", flat)
+
 
 if __name__ == "__main__":
     unittest.main()

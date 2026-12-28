@@ -46,7 +46,7 @@
       if(!d.success){$('jdRuns').innerHTML='<div class="jd-empty">'+esc(d.error||'Could not load runs')+'</div>';return;}
       state.runs=d.runs||[];state.summary=d.summary||{};
       renderKpis();renderRuns();
-      if(state.sel&&quiet)window.jdDiagnose(state.sel,true);
+      if(state.sel&&quiet&&!(($('jdAiOut')||{}).innerHTML))window.jdDiagnose(state.sel,true);
     }).catch(function(e){if(my===state.seq)$('jdRuns').innerHTML='<div class="jd-empty">'+esc(e.message||e)+'</div>';});
   };
 
@@ -119,6 +119,23 @@
       h+='<div class="jd-rc ok"><div class="jd-rc-t">&#10003; Run succeeded</div><p>All '+d.tasks.length+' task(s) completed in '+esc(dur(r.duration_ms))+'.</p>'+actionBar(d)+'</div>';
     }else{
       h+='<div class="jd-rc warning"><div class="jd-rc-t">'+esc(LABEL[r.status]||r.status)+'</div><p>'+esc(r.state_message||'No error recorded for this run.')+'</p>'+actionBar(d)+'</div>';
+    }
+
+    // AI analysis
+    if(r.status==='failed'||rc){
+      h+='<div class="jd-ai" id="jdAi"><div class="jd-ai-hd"><div><div class="jd-ai-t">&#10024; AI root-cause analysis</div>'
+        +'<div class="jd-kv">Sends this run\'s errors, stack traces, task parameters (secrets hidden) and history to a Databricks-hosted model.</div></div>'
+        +'<div class="jd-ai-ctl"><select id="jdAiModel" class="form-inp jd-sel" aria-label="Model">'+modelOptions()+'</select>'
+        +'<button class="btn btn-primary btn-xs" id="jdAiBtn" onclick="jdAiAnalyse('+r.run_id+')">Analyse with AI</button></div></div>'
+        +'<div id="jdAiOut"></div></div>';
+    }
+    // parameters
+    var pr=d.parameters||{},pt=pr.tasks||{};
+    if(Object.keys(pt).length){
+      h+='<details class="jd-sec" style="margin-bottom:12px;"><summary class="jd-sec-t" style="cursor:pointer;margin:0;">Task parameters (secrets hidden)</summary><table class="jd-table" style="margin-top:8px;"><thead><tr><th>Task</th><th>Parameter</th><th>Value</th></tr></thead><tbody>'
+        +Object.keys(pt).map(function(tk){return Object.keys(pt[tk]).map(function(k){var v=pt[tk][k];
+          return '<tr><td>'+esc(tk)+'</td><td><code>'+esc(k)+'</code></td><td>'+(v===''?'<span style="color:#b91c1c;font-weight:600;">(empty)</span>':esc(v))+'</td></tr>';}).join('');}).join('')
+        +'</tbody></table></details>';
     }
 
     // timeline
@@ -208,6 +225,62 @@
     var q='Databricks job run '+runId+' failed ('+title.trim()+'). Error: '+((rc&&rc.textContent.replace(/^Copy/,''))||'').slice(0,800)+' — explain the root cause and how to fix it.';
     if(typeof window.genieTogglePanel==='function')window.genieTogglePanel(true);
     setTimeout(function(){var i=$('genieInput');if(!i)return;i.value=q;i.focus();},400);
+  };
+
+  /* ── AI analysis ──────────────────────────────────────────────────── */
+  var models=null,MKEY='jd.aiModel';
+  function modelOptions(){
+    if(!models){loadModels();return '<option value="">Loading models…</option>';}
+    var saved='';try{saved=localStorage.getItem(MKEY)||'';}catch(e){}
+    return models.map(function(m,i){return '<option value="'+esc(m.name)+'"'+((saved?m.name===saved:i===0)?' selected':'')+'>'+esc(m.display_name)+'</option>';}).join('')
+      ||'<option value="">No models available</option>';
+  }
+  function loadModels(){
+    if(loadModels.busy)return;loadModels.busy=true;
+    fetch('/api/v1/healer/ai-models',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+      models=(d&&d.models)||[];var sel=$('jdAiModel');if(sel)sel.innerHTML=modelOptions();
+    }).catch(function(){models=[];}).then(function(){loadModels.busy=false;});
+  }
+  function md(t){
+    var out=[],code=false,buf=[],list=null;
+    var inline=function(x){return esc(x).replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+)\*\*/g,'<b>$1</b>');};
+    var close=function(){if(list){out.push('</'+list+'>');list=null;}};
+    String(t||'').split(/\r?\n/).forEach(function(line){
+      if(/^```/.test(line)){if(code){out.push('<pre class="jd-code">'+esc(buf.join('\n'))+'</pre>');buf=[];code=false;}else{close();code=true;}return;}
+      if(code){buf.push(line);return;}
+      var m;
+      if((m=line.match(/^#{1,4}\s+(.*)/))){close();out.push('<div class="jd-md-h">'+inline(m[1])+'</div>');return;}
+      if((m=line.match(/^\s*[-*]\s+(.*)/))){if(list!=='ul'){close();out.push('<ul>');list='ul';}out.push('<li>'+inline(m[1])+'</li>');return;}
+      if((m=line.match(/^\s*\d+[.)]\s+(.*)/))){if(list!=='ol'){close();out.push('<ol>');list='ol';}out.push('<li>'+inline(m[1])+'</li>');return;}
+      close();if(line.trim())out.push('<p>'+inline(line)+'</p>');
+    });
+    if(code)out.push('<pre class="jd-code">'+esc(buf.join('\n'))+'</pre>');
+    close();return out.join('');
+  }
+  window.jdAiAnalyse=function(runId,question){
+    var sel=$('jdAiModel'),model=sel?sel.value:'';
+    try{if(model)localStorage.setItem(MKEY,model);}catch(e){}
+    var btn=$('jdAiBtn'),box=$('jdAiOut');if(!box)return;
+    if(btn){btn.disabled=true;btn.textContent='Analysing…';}
+    var wait=document.createElement('div');wait.className='jd-kv';wait.style.margin='8px 0';
+    wait.textContent=(question?'Asking: '+question:'Analysing the run')+' with '+((sel&&sel.options[sel.selectedIndex]||{}).text||'the default model')+'…';
+    if(!question)box.innerHTML='';box.appendChild(wait);
+    fetch('/api/v1/healer/runs/'+runId+'/ai-diagnosis',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:model,question:question||''})})
+      .then(function(r){return r.json();}).then(function(d){
+        wait.remove();
+        if(!d.success){var e=document.createElement('div');e.className='jd-err';e.textContent=d.error||'AI analysis failed';box.appendChild(e);return;}
+        var card=document.createElement('div');card.className='jd-ai-ans';
+        card.innerHTML=(question?'<div class="jd-ai-q">'+esc(question)+'</div>':'')+md(d.analysis)
+          +'<div class="jd-kv" style="margin-top:6px;">Model: '+esc(d.model_display||d.model)+(d.usage&&d.usage.total_tokens?' · '+d.usage.total_tokens+' tokens':'')+'</div>'
+          +(d.note?'<div class="jd-kv" style="color:#b45309;">&#8618; '+esc(d.note)+'</div>':'');
+        box.appendChild(card);
+        if(!$('jdAiFollow')){
+          var f=document.createElement('div');f.className='jd-ai-follow';
+          f.innerHTML='<input id="jdAiFollow" class="form-inp" placeholder="Ask a follow-up, e.g. “give me the exact GRANT statement”" onkeydown="if(event.key===\'Enter\'&&this.value.trim()){jdAiAnalyse('+runId+',this.value.trim());this.value=\'\';}"><button class="btn btn-ghost btn-xs" onclick="var i=document.getElementById(\'jdAiFollow\');if(i.value.trim()){jdAiAnalyse('+runId+',i.value.trim());i.value=\'\';}">Ask</button>';
+          box.parentNode.appendChild(f);
+        }
+      }).catch(function(e){wait.textContent=e.message||String(e);})
+      .then(function(){if(btn){btn.disabled=false;btn.textContent='Analyse again';}});
   };
 
   /* load when the Health Check page opens */

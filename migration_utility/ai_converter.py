@@ -433,43 +433,30 @@ def _invoke_chat(payload: dict, model: str, feature: str = "ai_convert"):
     """POST a chat payload to a Databricks serving endpoint; returns (text, raw_response).
     Shared by ai_convert, the Deploy page's AI validation review and FinOps chat;
     ``feature`` labels the call in the AI usage meter (FinOps page)."""
-    from config_cache import get_config, get_serving_endpoint_token
+    from config_cache import get_config
     from security import check_model_endpoint
     model = check_model_endpoint(model)
     host = (get_config().get("databricks_host") or "").strip().rstrip("/")
-    # Serving endpoints declared as app.yml resources get CAN_QUERY
-    # granted to the app's own service principal, not to whatever PAT
-    # happens to be stored in secrets — use that SP token here.
-    token = get_serving_endpoint_token()
-    if host and token:
-        # Databricks Apps always injects DATABRICKS_CLIENT_ID/SECRET, so
-        # WorkspaceClient(token=...) dies with "more than one authorization
-        # method configured: oauth and pat". Call the endpoint with the PAT
-        # directly instead (same approach as databricks_connector).
-        import requests as _rq
-        _r = _rq.post(
-            f"{host}/serving-endpoints/{model}/invocations",
-            headers={"Authorization": f"Bearer {token}",
-                     "Content-Type": "application/json"},
-            json=payload, timeout=300,
-        )
-        if _r.status_code != 200:
-            # raise_for_status() drops the response body, which is where
-            # Databricks actually explains a 403 (e.g. PERMISSION_DENIED
-            # vs FEATURE_DISABLED) — surface it instead of a bare "403
-            # Forbidden" so the real cause (usually a workspace/endpoint
-            # entitlement, not the app) is visible.
-            raise RuntimeError(f"{_r.status_code} {_r.reason} for {model}: {_r.text[:500]}")
-        resp = _r.json()
+    if host:
+        # Shared gateway: SP token then stored token, parameter quirks, and a
+        # fallback model when the chosen one can't be called.
+        import model_gateway
+        try:
+            out = model_gateway.invoke(model, payload, feature=feature, timeout=300)
+        except model_gateway.ModelError as me:
+            raise RuntimeError(str(me)) from None
+        resp = out["resp"]
+        if out.get("note"):
+            resp = dict(resp, _model_note=out["note"], _endpoint=out["endpoint"])
     else:
         w = WorkspaceClient()
         raw = w.api_client.do("POST", f"/serving-endpoints/{model}/invocations", body=payload)
         resp = json.loads(raw.content) if hasattr(raw, "content") else raw
-    try:
-        import ai_usage
-        ai_usage.record(feature, model, resp.get("usage") if isinstance(resp, dict) else None)
-    except Exception:
-        pass
+        try:
+            import ai_usage
+            ai_usage.record(feature, model, resp.get("usage") if isinstance(resp, dict) else None)
+        except Exception:
+            pass
     choices = resp.get("choices", [])
 
     # Handle array content (reasoning models)

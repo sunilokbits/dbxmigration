@@ -407,8 +407,16 @@ DEFAULT_MODEL_ENDPOINTS = {
 
 
 def allowed_model_endpoints() -> set[str]:
+    """app.yml endpoints + ALLOWED_MODEL_ENDPOINTS + READY Databricks pay-per-token chat
+    endpoints of this workspace (``databricks-*``), so newly released models work too.
+    Customer-provisioned endpoints still have to be listed explicitly."""
     extra = {e.strip() for e in os.environ.get("ALLOWED_MODEL_ENDPOINTS", "").split(",") if e.strip()}
-    return DEFAULT_MODEL_ENDPOINTS | extra
+    try:
+        from model_gateway import dynamic_allowed
+        live = dynamic_allowed()
+    except Exception:
+        live = set()
+    return DEFAULT_MODEL_ENDPOINTS | extra | live
 
 
 def check_model_endpoint(name: str | None) -> str:

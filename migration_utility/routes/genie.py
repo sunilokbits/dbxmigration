@@ -1148,24 +1148,13 @@ _DEFAULT_FM_ENDPOINTS = [
 @genie_bp.route("/api/v1/genie/fm/endpoints", methods=["GET"])
 @login_required
 def list_fm_endpoints():
-    """List available Foundation Model serving endpoints."""
+    """Chat models the app can call: declared endpoints + READY Databricks pay-per-token chat
+    endpoints of this workspace, newest Claude first. Never lists a model the chat route rejects."""
     try:
-        r = requests.get(f"{_HOST}/api/2.0/serving-endpoints", headers=_headers(), timeout=10)
-        if r.status_code == 200:
-            data = r.json()
-            endpoints = []
-            for ep in data.get("endpoints", []):
-                name = ep.get("name", "")
-                state = ep.get("state", {}).get("ready", "NOT_READY")
-                if state != "READY":
-                    continue
-                ep_type = "pay-per-token" if "databricks-" in name else "provisioned"
-                served = ep.get("config", {}).get("served_entities", [])
-                model = served[0].get("foundation_model", {}).get("name", name) if served else name
-                endpoints.append({"name": name, "display_name": model.replace("databricks-", "").replace("-", " ").title(), "type": ep_type, "state": "Ready"})
-            if endpoints:
-                endpoints.sort(key=lambda x: (0 if x["type"] == "pay-per-token" else 1, x["name"]))
-                return jsonify({"endpoints": endpoints})
+        import model_gateway
+        eps = model_gateway.chat_models()
+        if eps:
+            return jsonify({"endpoints": eps})
     except Exception:
         pass
     return jsonify({"endpoints": _DEFAULT_FM_ENDPOINTS})

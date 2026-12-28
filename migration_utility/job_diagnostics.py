@@ -243,6 +243,39 @@ def _first_line(text: str, n: int = 400) -> str:
     return (text or "")[:n]
 
 
+_SECRET_RX = re.compile(r"(?i)(pass|pwd|secret|token|credential|key_b64|_b64$)")
+
+
+def _redact(name: str, value) -> str:
+    v = "" if value is None else str(value)
+    if _SECRET_RX.search(name or ""):
+        return "•••• (hidden)" if v else ""
+    return v[:300]
+
+
+def run_parameters(run: dict) -> dict:
+    """Job parameters and each task's resolved notebook parameters (secrets hidden)."""
+    jp = {}
+    for p in run.get("job_parameters") or []:
+        name = p.get("name", "")
+        val = p.get("value", p.get("default", ""))
+        jp[name] = val
+    tasks = {}
+    for t in run.get("tasks") or []:
+        bp = (t.get("notebook_task") or {}).get("base_parameters") or {}
+        if not bp:
+            continue
+        res = {}
+        for k, v in bp.items():
+            sv = str(v)
+            m = re.fullmatch(r"\{\{\s*job\.parameters\.([\w.-]+)\s*\}\}", sv.strip())
+            if m:
+                sv = str(jp.get(m.group(1), ""))
+            res[k] = _redact(k, sv)
+        tasks[t.get("task_key")] = res
+    return {"job": {k: _redact(k, v) for k, v in jp.items()}, "tasks": tasks}
+
+
 def build_diagnosis(run: dict, task_outputs: dict, history: list[dict], pipeline_errors: dict | None = None,
                     host: str = "") -> dict:
     """``run``: jobs/runs/get (with tasks). ``task_outputs``: task run_id -> runs/get-output.
@@ -329,8 +362,19 @@ def build_diagnosis(run: dict, task_outputs: dict, history: list[dict], pipeline
             actions.append({"id": a, "label": _ACTION_LABELS.get(a, a)})
     actions.append({"id": "open_run", "label": "Open in Databricks", "url": base["url"]})
 
+    params = run_parameters(run)
+    hints = []
+    for tk, ps in params["tasks"].items():
+        empty = [k for k in ("bronze_catalog", "target_schema", "silver_catalog") if k in ps and not ps[k]]
+        if empty and any(t["task_key"] == tk and t["status"] == "failed" for t in tasks):
+            hints.append(f"Task '{tk}' ran with empty {', '.join(empty)} — it fell back to the metadata "
+                         f"catalog. Re-run the table from the app (it rebuilds the job with the Layer Mapping) "
+                         f"or set the Layer Mapping in Settings.")
+    if root and hints:
+        root = dict(root, steps=hints + list(root.get("steps") or []))
     return {"run": base, "tasks": tasks, "root_cause": root, "pattern": pattern, "actions": actions,
-            "failed_tasks": len(failed), "cascaded_tasks": len(failed) - len(roots)}
+            "failed_tasks": len(failed), "cascaded_tasks": len(failed) - len(roots), "parameters": params,
+            "hints": hints}
 
 
 _ACTION_LABELS = {
@@ -427,3 +471,55 @@ class Client:
             except Exception:
                 history = []
         return build_diagnosis(run, outs, history, perrs, self.host)
+
+
+# ── AI root-cause analysis prompt ──────────────────────────────────────────
+AI_SYSTEM = (
+    "You are a senior Databricks platform engineer and SRE diagnosing a failed job run of a SQL Server/"
+    "Azure SQL → Databricks migration app (Migration Studio). Each table has a job: extract (JDBC to a UC "
+    "Volume landing folder) → bronze_silver (Lakeflow SDP pipeline: Auto Loader streaming Bronze table + "
+    "Silver materialized view) or bronze → silver notebooks → dq_metrics, reconciliation (source vs Bronze "
+    "counts/checksums), cleanup. Answer ONLY from the evidence given; say what is uncertain. Be concise and "
+    "specific: name the exact table/catalog/schema/parameter/setting involved.\n"
+    "Reply in Markdown with exactly these sections:\n"
+    "### Root cause\n(1–3 sentences)\n### Evidence\n(bullets quoting the decisive error lines/parameters)\n"
+    "### Fix now\n(numbered, concrete steps; include exact SQL/GRANT/config values where relevant; say "
+    "whether 'Repair run' is enough)\n### Prevent it\n(1–3 bullets)\n### Confidence\n(High/Medium/Low + why)"
+)
+
+
+def ai_context(d: dict, app_ctx: dict | None = None) -> str:
+    """Compact, secret-free evidence for the model (≈ under 6k tokens)."""
+    r, rc, p = d.get("run") or {}, d.get("root_cause") or {}, d.get("pattern") or {}
+    lines = [f"Run: {r.get('run_name')} (run_id {r.get('run_id')}, job_id {r.get('job_id')}) status={r.get('status')} "
+             f"result={r.get('result_state')} duration_ms={r.get('duration_ms')} trigger={r.get('trigger')}",
+             f"Run state message: {r.get('state_message') or '-'}"]
+    if rc:
+        lines.append(f"Rule-based classification: {rc.get('category')} / {rc.get('title')} (severity {rc.get('severity')})")
+    lines.append("Tasks (key, status, duration_ms, depends_on):")
+    for t in d.get("tasks") or []:
+        lines.append(f"- {t['task_key']}: {t['status']} {t.get('duration_ms')}ms deps={t.get('depends_on')} "
+                     f"kind={t.get('kind')} {t.get('notebook') or ''}")
+    for t in d.get("tasks") or []:
+        if t["status"] != "failed":
+            continue
+        lines.append(f"\n## Failed task {t['task_key']}")
+        if t.get("error_full"):
+            lines.append("Error:\n" + t["error_full"][:2500])
+        for m in (t.get("pipeline_errors") or [])[:5]:
+            lines.append("Pipeline error event: " + m[:800])
+        if t.get("error_trace"):
+            lines.append("Stack trace (head):\n" + t["error_trace"][:2500])
+    params = d.get("parameters") or {}
+    if params.get("tasks"):
+        lines.append("\nTask parameters (secrets hidden):")
+        for k, v in params["tasks"].items():
+            lines.append(f"- {k}: {v}")
+    if p:
+        lines.append(f"\nJob history: {p.get('verdict') or '-'}; failure rate {p.get('failure_rate')}% over "
+                     f"{p.get('runs')} runs; failed {p.get('failed_before_in_row')} times in a row before this run.")
+    for h in d.get("hints") or []:
+        lines.append("Hint: " + h)
+    if app_ctx:
+        lines.append("\nApp configuration: " + "; ".join(f"{k}={v}" for k, v in app_ctx.items() if v))
+    return "\n".join(lines)[:24000]

@@ -323,3 +323,59 @@ def healer_run_cancel(run_id):
         return jsonify({"success": True})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)[:300]}), 500
+
+
+def _app_ctx() -> dict:
+    try:
+        cfg = get_config() or {}
+        lm = (cfg.get("existing_setting") or {}).get("medallion_layer_mapping") or {}
+        fmt = lambda l: ".".join(x for x in ((lm.get(l) or {}).get("catalog"), (lm.get(l) or {}).get("schema")) if x)
+        return {"metadata": ".".join(x for x in (cfg.get("metadata_catalog"), cfg.get("metadata_schema")) if x),
+                "landing": fmt("landing"), "bronze": fmt("bronze"), "silver": fmt("silver"),
+                "source_type": (cfg.get("source") or {}).get("source_type", "")}
+    except Exception:
+        return {}
+
+
+@healer_bp.route("/healer/ai-models", methods=["GET"])
+@login_required
+def healer_ai_models():
+    try:
+        import model_gateway
+        return jsonify({"success": True, "models": model_gateway.chat_models()})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)[:200], "models": []})
+
+
+@healer_bp.route("/healer/runs/<int:run_id>/ai-diagnosis", methods=["POST"])
+@login_required
+def healer_run_ai_diagnosis(run_id):
+    """Model-written root-cause analysis from the run's real evidence (errors, traces, params, history)."""
+    import model_gateway
+    d = request.get_json(silent=True) or {}
+    try:
+        diag = _jd_client().diagnose(run_id)
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)[:300]}), 500
+    models = model_gateway.chat_models()
+    model = (d.get("model") or "").strip() or (models[0]["name"] if models else "databricks-claude-opus-5")
+    question = (d.get("question") or "").strip()[:1000]
+    user = jd.ai_context(diag, _app_ctx())
+    if question:
+        user += "\n\nFollow-up question from the engineer: " + question
+    payload = {"messages": [{"role": "system", "content": jd.AI_SYSTEM}, {"role": "user", "content": user}],
+               "max_tokens": 1800, "temperature": 0.1}
+    try:
+        out = model_gateway.invoke(model, payload, feature="job_diagnosis", timeout=120)
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)[:300]}), 400
+    except model_gateway.ModelError as e:
+        return jsonify({"success": False, "error": str(e)[:400]}), (429 if e.status == 429 else 502)
+    try:
+        healer._log_event("DIAGNOSIS", healer.Severity.INFO, f"AI analysis for run {run_id} ({out['endpoint']})",
+                          details={"run_id": run_id, "model": out["endpoint"]})
+    except Exception:
+        pass
+    return jsonify({"success": True, "analysis": out["text"], "model": out["endpoint"],
+                    "model_display": model_gateway.display_name(out["endpoint"]), "note": out.get("note", ""),
+                    "usage": out.get("usage", {})})

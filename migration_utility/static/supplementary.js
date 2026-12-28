@@ -542,6 +542,7 @@ window.genieSendMessage=function(){
           tokenHtml+='</div>';
         }
         if(d.optimization_applied)tokenHtml+='<div style="font-size:8px;color:#AF1C86;margin-top:2px;">\u2699\ufe0f '+d.optimization_applied+'</div>';
+        if(d.model_note){var _mn=document.createElement('div');_mn.textContent=d.model_note;tokenHtml+='<div style="font-size:9px;color:#B45309;margin-top:3px;">\u21aa '+_mn.innerHTML+'</div>';}
         _renderBotText(botId,d.text,tokenHtml);
         _setDone(turn);
       }).catch(function(e){if(_guardTurn(turn))_failTurn(turn,'FM request failed: '+_errorMessage(e));});
