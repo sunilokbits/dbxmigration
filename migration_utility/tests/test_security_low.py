@@ -176,38 +176,55 @@ class TestMisc(unittest.TestCase):
         self.assertIn("&gt;", line)
 
     def test_audit_failures_requeued_then_logged(self):
+        # Writer threads left over from earlier route tests may requeue / log
+        # their own events concurrently, so only look at this test's event.
         import audit
         audit._BUFFER.clear()
-        ev = {"event_id": "1", "user_email": "u", "user_name": "", "action": "a", "resource_type": "",
+        ev = {"event_id": "requeue-test-1", "user_email": "u", "user_name": "", "action": "a", "resource_type": "",
               "resource_id": "", "details_json": "{}", "ip_address": "", "response_status": 0}
+
+        def mine():
+            with audit._BUFFER_LOCK:
+                return [e for e in audit._BUFFER if e.get("event_id") == ev["event_id"]]
+
+        def take_mine():
+            with audit._BUFFER_LOCK:
+                got = [e for e in audit._BUFFER if e.get("event_id") == ev["event_id"]]
+                audit._BUFFER[:] = [e for e in audit._BUFFER if e.get("event_id") != ev["event_id"]]
+            return got
+
         with patch("audit._fqn", return_value="c.s.audit_log"), \
              patch("audit.execute_write", side_effect=RuntimeError("down")):
             audit._write_events([dict(ev)])
-            self.assertEqual(len(audit._BUFFER), 1)
-            self.assertEqual(audit._BUFFER[0]["_attempts"], 1)
+            self.assertEqual(len(mine()), 1)
+            self.assertEqual(mine()[0]["_attempts"], 1)
             with self.assertLogs("audit", level="ERROR") as logs:
                 for _ in range(2):
-                    batch = list(audit._BUFFER)
-                    audit._BUFFER.clear()
-                    audit._write_events(batch)
-        self.assertEqual(audit._BUFFER, [])
-        line = next(l for l in logs.output if "AUDIT_FALLBACK" in l)
-        self.assertEqual(json.loads(line.split("AUDIT_FALLBACK ", 1)[1])["event_id"], "1")
+                    audit._write_events(take_mine())
+        self.assertEqual(mine(), [])
+        fallback = [json.loads(l.split("AUDIT_FALLBACK ", 1)[1])["event_id"] for l in logs.output if "AUDIT_FALLBACK" in l]
+        self.assertIn(ev["event_id"], fallback)
 
     def test_audit_partial_batch_only_requeues_unwritten(self):
         import audit
         audit._BUFFER.clear()
-        evs = [{"event_id": str(i)} for i in range(3)]
+        import threading
+        evs = [{"event_id": f"partial-{i}"} for i in range(3)]
         calls = {"n": 0}
+        me = threading.get_ident()
 
         def flaky(sql, params):
+            if threading.get_ident() != me:     # leftover writer threads from other tests
+                raise RuntimeError("not this test")
             calls["n"] += 1
             if calls["n"] == 2:
                 raise RuntimeError("blip")
 
         with patch("audit._fqn", return_value="c.s.audit_log"), patch("audit.execute_write", side_effect=flaky):
             audit._write_events(evs)
-        self.assertEqual([e["event_id"] for e in audit._BUFFER], ["1", "2"])
+        with audit._BUFFER_LOCK:
+            ids = [e["event_id"] for e in audit._BUFFER if str(e.get("event_id", "")).startswith("partial-")]
+        self.assertEqual(ids, ["partial-1", "partial-2"])
         audit._BUFFER.clear()
 
 
