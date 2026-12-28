@@ -24,6 +24,7 @@
   /* Run time as 51m 5s / 5h 57m (same format as finops.fmt_duration and the Excel export). */
   function dur(h){var s=Math.round((Number(h)||0)*3600),H=Math.floor(s/3600),M=Math.floor((s%3600)/60),S=s%60;
     return H?H+'h '+M+'m':(M?M+'m '+S+'s':S+'s');}
+  function gb(v){v=Number(v)||0;return v>=1024?num(v/1024,2)+' TB':v>=10?num(v,1)+' GB':v>=1?num(v,2)+' GB':num(v*1024,0)+' MB';}
   function durCell(h){return '<span title="'+esc(num(h,2))+' h">'+dur(h)+'</span>';}
   function iso(d){return d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2);}
   function tag(kind){var t={actual:['Actual','act'],measured:['Measured','meas'],estimate:['Estimate','est'],assumed:['Assumed','est']}[kind]||[kind,'est'];
@@ -129,12 +130,26 @@
     $('foKpiDbusSub').textContent=(t.runs!=null?(num(t.runs,0)+' runs · '+dur(t.compute_hours)):'')+(est?' · est.':'');
     var tEl=$('foKpiTime');
     if(tEl){
-      if(t.compute_hours!=null){
-        tEl.textContent=dur(t.compute_hours);tEl.title=num(t.compute_hours,2)+' h';
-        $('foKpiTimeSub').textContent='run time of '+num(t.runs,0)+' stage runs'+(t.tables?' · avg '+dur(t.compute_hours/t.tables)+' per table':'');
+      var wall=t.batch_time_sec, cmp=t.compute_hours;
+      if(wall){
+        tEl.textContent=dur(wall/3600);tEl.title='elapsed wall-clock time; tables run as parallel jobs';
+        var par=t.peak_parallel>1?'up to '+num(t.peak_parallel,0)+' tables in parallel':'';
+        var bat=t.batches>1?num(t.batches,0)+' batches':'';
+        $('foKpiTimeSub').textContent=[par,bat,(cmp!=null?dur(cmp)+' total job time across '+num(t.runs,0)+' stage runs':'')].filter(Boolean).join(' · ');
+      }else if(cmp!=null){
+        tEl.textContent=dur(cmp);tEl.title=num(cmp,2)+' h';
+        $('foKpiTimeSub').textContent='total job time of '+num(t.runs,0)+' stage runs (no run windows recorded)';
       }else{
-        tEl.textContent='n/a';$('foKpiTimeSub').textContent='actual-cost mode reports DBUs, not run time';
+        tEl.textContent='n/a';$('foKpiTimeSub').textContent='no run history in this period';
       }
+    }
+    var zEl=$('foKpiSize');
+    if(zEl){
+      zEl.textContent=t.data_gb!=null?gb(t.data_gb):'—';
+      zEl.title=((d.volume||{}).size_source||'')+((d.volume||{}).size_note?' · '+d.volume.size_note:'');
+      $('foKpiSizeSub').textContent=t.data_gb!=null
+        ?'Silver Delta (compressed) · '+num(t.size_tables,0)+' tables'+(t.size_tables?' · avg '+gb(t.data_gb/t.size_tables):'')+(t.gb_per_hour?' · '+num(t.gb_per_hour,1)+' GB/h':'')
+        :((d.volume||{}).size_note||'Silver table sizes unavailable');
     }
     $('foKpiTables').textContent=num(t.tables,0);
     $('foKpiTablesSub').textContent=money(t.cost_per_table)+' per table'+(est?' (est.)':'');
@@ -166,16 +181,16 @@
       var share=t.cost?Math.round(100*x.cost/t.cost):0;
       return '<tr><td class="fo-name" title="'+esc(x.name)+'">'+esc(x.name)+'</td>'
         +(x.runs!=null?'<td>'+num(x.runs,0)+(x.failed_runs?' <span class="fo-bad">('+x.failed_runs+' failed)</span>':'')+'</td><td>'+durCell(x.hours)+'</td>':'<td colspan="2">'+num(x.dbus,2)+' DBU</td>')
-        +'<td class="fo-r">'+bigCell(x.rows)+'</td><td class="fo-r">'+(x.columns!=null?num(x.columns,0):'<span class="fo-dim">—</span>')+'</td>'
+        +'<td class="fo-r">'+(x.gb!=null?gb(x.gb):'<span class="fo-dim">—</span>')+'</td><td class="fo-r">'+bigCell(x.rows)+'</td><td class="fo-r">'+(x.columns!=null?num(x.columns,0):'<span class="fo-dim">—</span>')+'</td>'
         +'<td><b>'+money(x.cost)+'</b></td><td><div class="fo-bar"><span style="width:'+share+'%"></span></div><span class="fo-pct">'+share+'%</span></td></tr>';
     }).join('');
     // Totals row covers every table in the period, not only the ones listed.
     var foot='<tfoot><tr><td>Total · '+num(t.tables,0)+' tables</td>'
       +(est?'<td>'+num(t.runs,0)+(t.failed_runs?' <span class="fo-bad">('+t.failed_runs+' failed)</span>':'')+'</td><td>'+durCell(t.compute_hours)+'</td>':'<td colspan="2">'+num(t.dbus,2)+' DBU</td>')
-      +'<td class="fo-r">'+bigCell(t.rows)+'</td><td class="fo-r">'+(t.columns!=null?num(t.columns,0):'—')+'</td>'
+      +'<td class="fo-r">'+(t.data_gb!=null?gb(t.data_gb):'—')+'</td><td class="fo-r">'+bigCell(t.rows)+'</td><td class="fo-r">'+(t.columns!=null?num(t.columns,0):'—')+'</td>'
       +'<td>'+money(t.cost)+'</td><td><span class="fo-pct" style="margin:0;">100%</span></td></tr></tfoot>';
     var vnote=(d.volume||{}).note?'<div class="fo-note">'+esc(d.volume.note)+'</div>':'';
-    $('foTables').innerHTML=rows?'<table class="fo-table"><thead><tr><th>Table</th><th>'+(est?'Runs':'DBUs')+'</th><th>'+(est?'Time':'')+'</th><th class="fo-r">Rows</th><th class="fo-r">Cols</th><th>Cost '+(est?'(est.)':'(actual)')+'</th><th>Share</th></tr></thead><tbody>'+rows+'</tbody>'+foot+'</table>'+vnote:'<div class="fo-empty">No migration workloads in this period.</div>';
+    $('foTables').innerHTML=rows?'<table class="fo-table"><thead><tr><th>Table</th><th>'+(est?'Runs':'DBUs')+'</th><th>'+(est?'Time':'')+'</th><th class="fo-r">Size</th><th class="fo-r">Rows</th><th class="fo-r">Cols</th><th>Cost '+(est?'(est.)':'(actual)')+'</th><th>Share</th></tr></thead><tbody>'+rows+'</tbody>'+foot+'</table>'+vnote:'<div class="fo-empty">No migration workloads in this period.</div>';
     var ts=$('foTablesSub');
     if(ts)ts.textContent=list.length?('top '+list.length+' of '+num(t.tables,0)+' · totals row covers all tables'):'';
     $('foRecs').innerHTML=(d.recommendations||[]).map(function(r){return '<li>'+esc(r)+'</li>';}).join('');

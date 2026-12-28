@@ -17,6 +17,7 @@ by ``routes/finops.py``.
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import re
 
 JOB_PREFIX = "Migration Studio"
@@ -904,3 +905,129 @@ def summary_to_xlsx(s: dict) -> bytes:
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Batch (wall-clock) time and data size
+# ---------------------------------------------------------------------------
+def run_windows_sql(catalog: str, schema: str, period) -> str:
+    """Start/end (epoch seconds) of every stage run in the period, for wall-clock time."""
+    _check_ident(catalog, schema)
+    cond = _ts_filter("started_at", period)
+    return (f"SELECT full_table, CAST(unix_timestamp(started_at) AS BIGINT) AS s, "
+            f"CAST(unix_timestamp(completed_at) AS BIGINT) AS e, duration_sec AS secs "
+            f"FROM `{catalog}`.`{schema}`.`wf_run_history` WHERE started_at IS NOT NULL"
+            + (f" AND {cond}" if cond else "") + " LIMIT 100000")
+
+
+def batch_windows(rows: list[dict] | None) -> dict:
+    """Merge overlapping run windows: tables run in parallel, so elapsed time is
+    the union of the windows, not their sum. Returns elapsed seconds, number of
+    batches (separate windows), peak concurrency and tables per batch."""
+    iv = []
+    for r in rows or []:
+        s = _i(r.get("s"))
+        if not s:
+            continue
+        e = _i(r.get("e"))
+        if e < s:
+            e = 0
+        if not e:
+            e = s + _i(r.get("secs"))
+        if e <= s:
+            continue
+        iv.append((s, e, r.get("full_table") or ""))
+    if not iv:
+        return {"elapsed_sec": None, "batches": 0, "peak_parallel": 0, "windows": []}
+    iv.sort()
+    windows = []
+    for s, e, t in iv:
+        if windows and s <= windows[-1]["end"]:
+            w = windows[-1]
+            w["end"] = max(w["end"], e)
+        else:
+            w = {"start": s, "end": e, "tables": set()}
+            windows.append(w)
+        if t:
+            w["tables"].add(t)
+    # peak concurrency: tables running at the same instant (sweep over table spans)
+    spans: dict = {}
+    for s, e, t in iv:
+        a, b = spans.get(t or id((s, e)), (s, e))
+        spans[t or id((s, e))] = (min(a, s), max(b, e))
+    ev = sorted([(a, 1) for a, _ in spans.values()] + [(b, -1) for _, b in spans.values()],
+                key=lambda x: (x[0], x[1]))
+    cur = peak = 0
+    for _, d in ev:
+        cur += d
+        peak = max(peak, cur)
+    out = [{"start": w["start"], "end": w["end"], "elapsed_sec": w["end"] - w["start"],
+            "tables": len(w["tables"])} for w in windows]
+    return {"elapsed_sec": sum(w["elapsed_sec"] for w in out), "batches": len(out),
+            "peak_parallel": peak, "windows": out}
+
+
+def attach_batch(s: dict, rows: list[dict] | None) -> dict:
+    b = batch_windows(rows)
+    t = s["totals"]
+    t["batch_time_sec"] = b["elapsed_sec"]
+    t["batches"] = b["batches"]
+    t["peak_parallel"] = b["peak_parallel"]
+    s["batch_windows"] = b["windows"][-20:]
+    gb = t.get("data_gb")
+    if gb and b["elapsed_sec"]:
+        t["gb_per_hour"] = round(gb / (b["elapsed_sec"] / 3600.0), 1)
+    return s
+
+
+def target_jobs_sql(catalog: str, schema: str) -> str:
+    """One row per migrated table with its target_config (to locate the Silver table)."""
+    _check_ident(catalog, schema)
+    return (f"SELECT full_table, MAX(table_name) AS table_name, MAX(target_config) AS target_config "
+            f"FROM `{catalog}`.`{schema}`.`wf_job_metadata` "
+            f"WHERE target_config IS NOT NULL AND target_config <> '' GROUP BY 1")
+
+
+def silver_candidates(table_name: str, target_config, default_mapping: dict | None = None) -> list[str]:
+    """Silver table names to try (first that exists wins), as the pipelines publish them."""
+    try:
+        tc = json.loads(target_config) if isinstance(target_config, str) else (target_config or {})
+    except ValueError:
+        tc = {}
+    lm = tc.get("layer_mapping") or default_mapping or {}
+    g = lambda layer, k: ((lm.get(layer) or {}).get(k) or "")
+    b_cat = tc.get("bronze_catalog") or g("bronze", "catalog")
+    s_cat = tc.get("silver_catalog") or g("silver", "catalog")
+    sch = tc.get("target_schema") or g("bronze", "schema") or g("landing", "schema")
+    s_sch = g("silver", "schema") or sch
+    t = (table_name or "").strip()
+    if not t or not sch or not (b_cat or s_cat):
+        return []
+    tl = t.lower()
+    out = []
+    if s_cat and s_cat != b_cat:
+        out += [f"{s_cat}.{s_sch}.{tl}", f"{s_cat}.{sch}.{tl}", f"{s_cat}.{sch}.silver_{t}"]
+    if b_cat:
+        out += [f"{b_cat}.{sch}.silver_{tl}", f"{b_cat}.{sch}.silver_{t}"]
+    seen, res = set(), []
+    for x in out:
+        if x not in seen and re.fullmatch(r"[\w-]+\.[\w-]+\.[\w-]+", x):
+            seen.add(x)
+            res.append(x)
+    return res
+
+
+def attach_size(s: dict, sizes: dict, note: str = "") -> dict:
+    """``sizes``: full_table -> bytes (Silver Delta size)."""
+    t = s["totals"]
+    tot = sum(v for v in sizes.values() if v)
+    t["data_gb"] = round(tot / 1024 ** 3, 2) if sizes else None
+    t["size_tables"] = len([v for v in sizes.values() if v])
+    low = {_tkey(k): v for k, v in sizes.items()}
+    for x in (s.get("by_table") or []) + (s.get("by_table_all") or []):
+        v = low.get(_tkey(x.get("name")))
+        x["gb"] = round(v / 1024 ** 3, 2) if v else None
+    s.setdefault("volume", {})["size_source"] = "Silver Delta table size (DESCRIBE DETAIL sizeInBytes, compressed)"
+    if note:
+        s["volume"]["size_note"] = note
+    return s

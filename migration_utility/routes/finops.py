@@ -16,6 +16,7 @@ moment a miss, so another worker's stale copy can never answer for a period
 the user just refreshed.
 """
 import io
+import re
 import time
 
 import requests
@@ -104,6 +105,68 @@ def _ai_summary(uc, wh, cat, sch, period, assumptions) -> dict:
         return fo.summarize_ai(mem["rows"], assumptions, "app memory (since restart)", note)
 
 
+def _q3(fqn: str) -> str:
+    return ".".join(f"`{x}`" for x in fqn.split("."))
+
+
+def _table_bytes(uc, wh, fqn: str):
+    """Delta size of one table; DESCRIBE DETAIL, else DESCRIBE EXTENDED statistics (MVs)."""
+    try:
+        r = _rows(uc, f"DESCRIBE DETAIL {_q3(fqn)}", wh)
+        if r and r[0].get("sizeInBytes") not in (None, ""):
+            return int(float(r[0]["sizeInBytes"]))
+    except Exception:
+        pass
+    try:
+        for r in _rows(uc, f"DESCRIBE TABLE EXTENDED {_q3(fqn)}", wh) or []:
+            if str(r.get("col_name") or "").strip().lower() == "statistics":
+                m = re.search(r"(\d+)\s*bytes", str(r.get("data_type") or ""))
+                if m:
+                    return int(m.group(1))
+    except Exception:
+        pass
+    return None
+
+
+def _sizes(uc, wh, cat, sch, summary) -> None:
+    """Silver Delta size per migrated table (best effort, parallel)."""
+    from concurrent.futures import ThreadPoolExecutor
+    try:
+        jobs = _rows(uc, fo.target_jobs_sql(cat, sch), wh) or []
+    except Exception as e:
+        fo.attach_size(summary, {}, "" if _missing(e) else f"sizes unavailable ({str(e)[:120]})")
+        return
+    try:
+        default_lm = (get_config().get("existing_setting") or {}).get("medallion_layer_mapping") or {}
+    except Exception:
+        default_lm = {}
+    listed = {fo._tkey(x.get("name")) for x in (summary.get("by_table_all") or summary.get("by_table") or [])}
+    todo = [j for j in jobs if not listed or fo._tkey(j.get("full_table")) in listed][:200]
+
+    def one(j):
+        for fqn in fo.silver_candidates(j.get("table_name") or str(j.get("full_table") or "").split(".")[-1],
+                                        j.get("target_config"), default_lm):
+            b = _table_bytes(uc, wh, fqn)
+            if b is not None:
+                return j.get("full_table"), b
+        return j.get("full_table"), None
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        sizes = {k: v for k, v in ex.map(one, todo) if k}
+    missing = [k for k, v in sizes.items() if not v]
+    fo.attach_size(summary, {k: v for k, v in sizes.items() if v},
+                   f"no Silver table found for {len(missing)} table(s)" if missing else "")
+
+
+def _batch(uc, wh, cat, sch, period, summary) -> None:
+    """Wall-clock batch time from run windows (tables run in parallel)."""
+    try:
+        rows = _rows(uc, fo.run_windows_sql(cat, sch, period), wh)
+    except Exception:
+        rows = []
+    fo.attach_batch(summary, rows)
+
+
 def _volume(uc, wh, cat, sch, period, summary) -> None:
     """Rows migrated (run history) and columns (saved source discovery); best effort."""
     vol, cols, notes = [], [], []
@@ -154,6 +217,8 @@ def build_summary(period, mode: str, assumptions: dict, fresh_after: float = 0.0
                 raise
         summary = fo.summarize_runs(rows, assumptions, period)
     _volume(uc, wh, cat, sch, period, summary)
+    _sizes(uc, wh, cat, sch, summary)
+    _batch(uc, wh, cat, sch, period, summary)
     summary["ai"] = _ai_summary(uc, wh, cat, sch, period, assumptions)
     summary["billing_access"] = billing
     summary["source"] = f"{cat}.{sch}.wf_run_history" if summary["mode"] == "estimate" else "system.billing.usage"

@@ -101,3 +101,43 @@ class TestSummaryAndExport(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBatchTimeAndSize(unittest.TestCase):
+    def test_parallel_runs_count_once(self):
+        # 3 tables in parallel 0-30 min, 0-60 min, 10-40 min; second batch 120-130 min
+        m = 60
+        rows = [{"full_table": "a", "s": 1000, "e": 1000 + 30 * m}, {"full_table": "b", "s": 1000, "e": 1000 + 60 * m},
+                {"full_table": "c", "s": 1000 + 10 * m, "e": None, "secs": 30 * m},
+                {"full_table": "d", "s": 1000 + 120 * m, "e": 1000 + 130 * m}]
+        b = fo.batch_windows(rows)
+        self.assertEqual(b["elapsed_sec"], 70 * m)
+        self.assertEqual(b["batches"], 2)
+        self.assertEqual(b["peak_parallel"], 3)
+        self.assertEqual([w["tables"] for w in b["windows"]], [3, 1])
+
+    def test_sequential_stages_of_one_table(self):
+        rows = [{"full_table": "a", "s": 0 + 10, "e": 100}, {"full_table": "a", "s": 100, "e": 160}]
+        b = fo.batch_windows(rows)
+        self.assertEqual((b["elapsed_sec"], b["batches"], b["peak_parallel"]), (150, 1, 1))
+
+    def test_empty(self):
+        self.assertIsNone(fo.batch_windows([])["elapsed_sec"])
+
+    def test_attach_size_and_throughput(self):
+        s = fo.summarize_runs([{"d": "2026-12-28", "stage": "extract", "full_table": "banking.Account",
+                                "status": "success", "runs": "1", "secs": "3600"}], {}, 30)
+        fo.attach_size(s, {"banking.Account": 5 * 1024 ** 3})
+        fo.attach_batch(s, [{"full_table": "banking.Account", "s": 1000, "e": 2800}])
+        t = s["totals"]
+        self.assertEqual((t["data_gb"], t["batch_time_sec"], t["gb_per_hour"]), (5.0, 1800, 10.0))
+        self.assertEqual(s["by_table_all"][0]["gb"], 5.0)
+
+    def test_silver_candidates(self):
+        tc = {"layer_mapping": {"bronze": {"catalog": "dbx_bronze", "schema": "azuresql"},
+                                "silver": {"catalog": "dbx_silver", "schema": "azuresql"}}}
+        self.assertEqual(fo.silver_candidates("Account", tc)[0], "dbx_silver.azuresql.account")
+        same = {"bronze_catalog": "c", "target_schema": "s"}
+        self.assertEqual(fo.silver_candidates("Account", same)[0], "c.s.silver_account")
+        self.assertEqual(fo.silver_candidates("Account", "{}"), [])
+        self.assertEqual(fo.silver_candidates("x;drop", same), [])
