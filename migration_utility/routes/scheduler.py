@@ -67,54 +67,142 @@ def _save_schedules(data):
     _save_schedules_local(data)
 
 
-def _compute_next_run(sch_type, cron_expr, interval_value, interval_unit, once_at, last_run=None):
+SCHEDULE_TIMEZONES = {"Asia/Kolkata": "IST", "UTC": "UTC"}
+DEFAULT_TIMEZONE = "Asia/Kolkata"
+
+
+def _clean_tz(tz) -> str:
+    """Only the two supported zones; anything else (or nothing, for older schedules) is UTC."""
+    return tz if tz in SCHEDULE_TIMEZONES else "UTC"
+
+
+def _zone(tz):
+    if _clean_tz(tz) == "UTC":
+        return timezone.utc
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo("Asia/Kolkata")
+    except Exception:
+        return timezone(timedelta(hours=5, minutes=30), "IST")
+
+
+def _localize_once(once_at: str, tz) -> str:
+    """Wall-clock "YYYY-MM-DDTHH:MM" typed in ``tz`` -> ISO with that zone's offset.
+    Values that already carry an offset are kept as they are."""
+    v = str(once_at or "").strip()
+    if not v:
+        return ""
+    try:
+        dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError:
+        return v
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_zone(tz))
+    return dt.isoformat()
+
+
+def _cron_field(spec: str, lo: int, hi: int) -> set:
+    vals = set()
+    for part in spec.split(","):
+        part = part.strip()
+        step = 1
+        if "/" in part:
+            part, st = part.split("/", 1)
+            step = int(st)
+            if step < 1:
+                raise ValueError("bad step")
+        if part in ("*", ""):
+            a, b = lo, hi
+        elif "-" in part:
+            a, b = (int(x) for x in part.split("-", 1))
+        else:
+            a = int(part)
+            b = hi if step > 1 else a
+        if a < lo or b > hi or a > b:
+            raise ValueError("out of range")
+        vals.update(range(a, b + 1, step))
+    return vals
+
+
+def cron_next(expr: str, after: datetime, tz=None) -> datetime | None:
+    """Next time (UTC) after ``after`` matching a 5-field cron evaluated in ``tz``.
+    Supports *, lists, ranges and steps; day-of-week 0-7 (0/7 = Sunday)."""
+    parts = (expr or "").split()
+    if len(parts) != 5:
+        return None
+    try:
+        mins = _cron_field(parts[0], 0, 59)
+        hrs = _cron_field(parts[1], 0, 23)
+        doms = _cron_field(parts[2], 1, 31)
+        mons = _cron_field(parts[3], 1, 12)
+        dows = {d % 7 for d in _cron_field(parts[4], 0, 7)}
+    except (ValueError, TypeError):
+        return None
+    dom_any, dow_any = parts[2] == "*", parts[4] == "*"
+    z = _zone(tz)
+    t = after.astimezone(z).replace(second=0, microsecond=0) + timedelta(minutes=1)
+    for _ in range(366 * 2):
+        day_ok = t.month in mons and (
+            (t.day in doms and (t.isoweekday() % 7) in dows) if (dom_any and dow_any) else
+            (t.day in doms if dow_any else ((t.isoweekday() % 7) in dows if dom_any else
+                                             (t.day in doms or (t.isoweekday() % 7) in dows))))
+        if day_ok:
+            for h in sorted(hrs):
+                if h < t.hour:
+                    continue
+                for m in sorted(mins):
+                    if h == t.hour and m < t.minute:
+                        continue
+                    cand = t.replace(hour=h, minute=m)
+                    return cand.astimezone(timezone.utc)
+        t = (t + timedelta(days=1)).replace(hour=0, minute=0)
+    return None
+
+
+def _compute_next_run(sch_type, cron_expr, interval_value, interval_unit, once_at, last_run=None, tz=None):
     now = datetime.now(timezone.utc)
     if sch_type == "once" and once_at:
-        return once_at
+        v = _localize_once(once_at, tz)
+        try:
+            return datetime.fromisoformat(v).astimezone(timezone.utc).isoformat()
+        except ValueError:
+            return once_at
     if sch_type == "interval" and interval_value:
         val = int(interval_value)
+        step = {"minutes": timedelta(minutes=val), "days": timedelta(days=val)}.get(interval_unit, timedelta(hours=val))
         base = now
         if last_run:
             try:
                 base = datetime.fromisoformat(str(last_run).replace("Z", "+00:00"))
+                if base.tzinfo is None:
+                    base = base.replace(tzinfo=timezone.utc)
             except (ValueError, TypeError):
                 base = now
-            if interval_unit == "minutes":
-                nxt = base + timedelta(minutes=val)
-            elif interval_unit == "days":
-                nxt = base + timedelta(days=val)
-            else:
-                nxt = base + timedelta(hours=val)
-            if nxt <= now:
-                if interval_unit == "minutes":
-                    nxt = now + timedelta(minutes=val)
-                elif interval_unit == "days":
-                    nxt = now + timedelta(days=val)
-                else:
-                    nxt = now + timedelta(hours=val)
-        else:
-            if interval_unit == "minutes":
-                nxt = now + timedelta(minutes=val)
-            elif interval_unit == "days":
-                nxt = now + timedelta(days=val)
-            else:
-                nxt = now + timedelta(hours=val)
+        nxt = base + step
+        if nxt <= now:
+            nxt = now + step
         return nxt.isoformat()
     if sch_type == "cron" and cron_expr:
-        parts = cron_expr.split()
-        if len(parts) >= 2:
-            try:
-                minute = int(parts[0]) if parts[0] != "*" else now.minute
-                hour = int(parts[1]) if parts[1] != "*" else now.hour
-                nxt = now.replace(minute=minute, second=0, microsecond=0)
-                if parts[1] != "*":
-                    nxt = nxt.replace(hour=hour)
-                if nxt <= now:
-                    nxt += timedelta(days=1)
-                return nxt.isoformat()
-            except (ValueError, IndexError):
-                pass
+        nxt = cron_next(cron_expr, now, tz)
+        if nxt:
+            return nxt.isoformat()
     return now.isoformat()
+
+
+def _next_for(s: dict, last_run=None) -> str:
+    return _compute_next_run(s.get("type", "cron"), s.get("cron", ""), s.get("interval_value"),
+                             s.get("interval_unit", "hours"), s.get("once_at", ""),
+                             last_run=last_run, tz=s.get("timezone"))
+
+
+def _describe(s: dict) -> str:
+    label = SCHEDULE_TIMEZONES.get(_clean_tz(s.get("timezone")), "UTC")
+    t = s.get("type", "cron")
+    if t == "cron":
+        return f"Cron: {s.get('cron', '')} ({label})"
+    if t == "interval":
+        return f"Every {s.get('interval_value')} {s.get('interval_unit')}"
+    return f"Once at {str(s.get('once_at', ''))[:16].replace('T', ' ')} {label}"
 
 
 @scheduler_bp.route("/scheduler/schedules", methods=["GET"])
@@ -257,11 +345,14 @@ def sch_create_schedule():
     cron_expr = (d.get("cron") or "").strip()
     interval_value = d.get("interval_value")
     interval_unit = d.get("interval_unit", "hours")
-    once_at = (d.get("once_at") or "").strip()
+    tz = _clean_tz(d.get("timezone") or DEFAULT_TIMEZONE)
+    once_at = _localize_once((d.get("once_at") or "").strip(), tz)
     if not table_name:
         return jsonify({"success": False, "error": "Table selection is required"}), 400
     if sch_type == "cron" and not cron_expr:
         return jsonify({"success": False, "error": "Cron expression is required"}), 400
+    if sch_type == "cron" and cron_next(cron_expr, datetime.now(timezone.utc)) is None:
+        return jsonify({"success": False, "error": "Invalid cron expression (use 5 fields: minute hour day month weekday)"}), 400
     if sch_type == "interval" and not interval_value:
         return jsonify({"success": False, "error": "Interval value is required"}), 400
     if sch_type == "once" and not once_at:
@@ -280,12 +371,8 @@ def sch_create_schedule():
                 job_names.append(job["job_name"])
     schedule_id = _uuid.uuid4().hex[:10]
     now = datetime.now(timezone.utc).isoformat()
-    if sch_type == "cron":
-        schedule_desc = f"Cron: {cron_expr}"
-    elif sch_type == "interval":
-        schedule_desc = f"Every {interval_value} {interval_unit}"
-    else:
-        schedule_desc = f"Once at {once_at}"
+    schedule_desc = _describe({"type": sch_type, "cron": cron_expr, "interval_value": interval_value,
+                               "interval_unit": interval_unit, "once_at": once_at, "timezone": tz})
     entry = {
         "schedule_id": schedule_id, "table_name": table_name,
         "table_schema": table_schema, "group_id": group_id,
@@ -296,7 +383,8 @@ def sch_create_schedule():
         "once_at": once_at if sch_type == "once" else "",
         "schedule_desc": schedule_desc, "status": "active",
         "created_at": now, "last_run": None,
-        "next_run": _compute_next_run(sch_type, cron_expr, interval_value, interval_unit, once_at),
+        "timezone": tz,
+        "next_run": _compute_next_run(sch_type, cron_expr, interval_value, interval_unit, once_at, tz=tz),
     }
     data = _load_schedules()
     for existing in data["schedules"]:
@@ -333,11 +421,7 @@ def sch_update_schedule(schedule_id):
                         except (ValueError, TypeError):
                             pass
                     if needs_recalc:
-                        s["next_run"] = _compute_next_run(
-                            s.get("type", "cron"), s.get("cron", ""),
-                            s.get("interval_value"), s.get("interval_unit", "hours"),
-                            s.get("once_at", ""),
-                        )
+                        s["next_run"] = _next_for(s)
             else:
                 if "status" in d:
                     s["status"] = d["status"]
@@ -349,21 +433,15 @@ def sch_update_schedule(schedule_id):
                     s["interval_value"] = int(d["interval_value"]) if d["interval_value"] else None
                 if "interval_unit" in d:
                     s["interval_unit"] = d["interval_unit"]
+                if "timezone" in d:
+                    s["timezone"] = _clean_tz(d["timezone"])
                 if "once_at" in d:
-                    s["once_at"] = d["once_at"]
-                sch_type = s.get("type", "cron")
-                if sch_type == "cron":
-                    s["schedule_desc"] = f"Cron: {s.get('cron', '')}"
-                elif sch_type == "interval":
-                    s["schedule_desc"] = f"Every {s.get('interval_value', '')} {s.get('interval_unit', 'hours')}"
-                else:
-                    s["schedule_desc"] = f"Once at {s.get('once_at', '')}"
+                    s["once_at"] = _localize_once(d["once_at"], s.get("timezone"))
+                if s.get("type") == "cron" and cron_next(s.get("cron", ""), datetime.now(timezone.utc)) is None:
+                    return jsonify({"success": False, "error": "Invalid cron expression (use 5 fields: minute hour day month weekday)"}), 400
+                s["schedule_desc"] = _describe(s)
                 s["last_run"] = None
-                s["next_run"] = _compute_next_run(
-                    s.get("type", "cron"), s.get("cron", ""),
-                    s.get("interval_value"), s.get("interval_unit", "hours"),
-                    s.get("once_at", ""),
-                )
+                s["next_run"] = _next_for(s)
             _save_schedules(data)
             wfm.scheduler_upsert_config(s)
             return jsonify({"success": True, "schedule": s})
@@ -433,11 +511,7 @@ def sch_run_now(schedule_id):
     now = datetime.now(timezone.utc).isoformat()
     schedule["last_run"] = now
     if schedule.get("type") in ("cron", "interval"):
-        schedule["next_run"] = _compute_next_run(
-            schedule["type"], schedule.get("cron", ""),
-            schedule.get("interval_value"), schedule.get("interval_unit", "hours"),
-            schedule.get("once_at", ""), last_run=now,
-        )
+        schedule["next_run"] = _next_for(schedule, last_run=now)
     jobs_str = " → ".join(job_names) if job_names else table_name
     detail_msg = ""
     if result.get("success"):
@@ -477,6 +551,16 @@ def _scheduler_tick():
         _scheduler_tick_inner()
     finally:
         _tick_active.release()
+
+
+def _age_sec(h: dict, now) -> float:
+    try:
+        t = datetime.fromisoformat(str(h.get("timestamp", "")).replace("Z", "+00:00"))
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
+        return (now - t).total_seconds()
+    except (ValueError, TypeError):
+        return 0.0
 
 
 def _scheduler_tick_inner():
@@ -538,11 +622,29 @@ def _scheduler_tick_inner():
                         _dbr_connector = DatabricksConnector(_h, _t)
                 if _dbr_connector:
                     st = _dbr_connector.get_run_status(int(dbr_run_id))
-                    if st.get("success"):
+                    if not st.get("success"):
+                        # Run (or its job) no longer exists, or can't be read: don't leave the
+                        # entry "Running" forever -- resolve it once it is clearly stale.
+                        msg = str(st.get("message") or "")
+                        gone = any(x in msg for x in ("does not exist", "RESOURCE_DOES_NOT_EXIST", "not found",
+                                                       "404", "INVALID_PARAMETER_VALUE"))
+                        if gone or _age_sec(h, now) > 6 * 3600:
+                            h["result"] = "unknown"
+                            h["details"] = (h.get("details", "") + " | Status unavailable — "
+                                            + ("run no longer exists in Databricks" if gone else
+                                               "could not read the run status for 6h+")).strip(" | ")
+                            changed = True
+                            try:
+                                wfm.scheduler_update_history_result(
+                                    h.get("schedule_id", ""), h.get("timestamp", ""), "unknown")
+                            except Exception:
+                                pass
+                    else:
                         lc = st.get("life_cycle", "")
                         rs = st.get("result_state", "")
                         if lc in ("TERMINATED", "SKIPPED", "INTERNAL_ERROR"):
-                            h["result"] = "success" if rs == "SUCCESS" else "failed"
+                            h["result"] = ("success" if rs == "SUCCESS" else
+                                           "canceled" if rs in ("CANCELED", "CANCELLED") else "failed")
                             changed = True
                             logger.info("📋 History updated (Databricks API): %s → %s", h.get("table_name"), h["result"])
                             # Persist to DB and clear stale in-memory status
@@ -612,11 +714,7 @@ def _scheduler_tick_inner():
         if already_running:
             logger.info("⏭️ Scheduler: skipping %s — recent running entry found", table_name)
             # Advance next_run so we don't keep re-checking on every tick
-            sch["next_run"] = _compute_next_run(
-                sch.get("type", "cron"), sch.get("cron", ""),
-                sch.get("interval_value"), sch.get("interval_unit", "hours"),
-                sch.get("once_at", ""), last_run=now.isoformat(),
-            )
+            sch["next_run"] = _next_for(sch, last_run=now.isoformat())
             changed = True
             continue
 
@@ -660,11 +758,7 @@ def _scheduler_tick_inner():
         if sch_type == "once":
             sch["status"] = "completed"
         else:
-            sch["next_run"] = _compute_next_run(
-                sch_type, sch.get("cron", ""),
-                sch.get("interval_value"), sch.get("interval_unit", "hours"),
-                sch.get("once_at", ""), last_run=run_ts,
-            )
+            sch["next_run"] = _next_for(sch, last_run=run_ts)
         _save_schedules_local(data)
 
         if not group_id:
@@ -680,11 +774,7 @@ def _scheduler_tick_inner():
             except Exception:
                 pass
             sch["last_run"] = run_ts
-            sch["next_run"] = _compute_next_run(
-                sch.get("type", "cron"), sch.get("cron", ""),
-                sch.get("interval_value"), sch.get("interval_unit", "hours"),
-                sch.get("once_at", ""), last_run=run_ts,
-            )
+            sch["next_run"] = _next_for(sch, last_run=run_ts)
             changed = True
             continue
 

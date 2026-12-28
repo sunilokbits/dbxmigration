@@ -1778,10 +1778,32 @@ def _job_name(stage: str, table_name: str, target_config: dict = None, source_ta
 # ─────────────────────────────────────────────────────────────────────────────
 #  SCHEDULER — DATABRICKS CRUD
 # ─────────────────────────────────────────────────────────────────────────────
+_SCH_TZ_COLUMN = None      # None = not checked yet; True/False = timezone column present
+
+
+def _ensure_scheduler_tz_column() -> bool:
+    """Add wf_scheduler_config.timezone once (older deployments lack it)."""
+    global _SCH_TZ_COLUMN
+    if _SCH_TZ_COLUMN is None:
+        try:
+            r = _exec_sql(f"ALTER TABLE {_fqn(TBL_SCH_CONFIG)} ADD COLUMNS (timezone STRING)")
+            st = r.get("status", {})
+            err = str(st.get("error") or r.get("error") or "")
+            _SCH_TZ_COLUMN = st.get("state") == "SUCCEEDED" or "FIELD_ALREADY_EXISTS" in err \
+                or "already exists" in err.lower()
+        except Exception as exc:
+            _SCH_TZ_COLUMN = "FIELD_ALREADY_EXISTS" in str(exc) or "already exists" in str(exc).lower()
+    return bool(_SCH_TZ_COLUMN)
+
+
 def scheduler_upsert_config(entry: dict):
     """Insert or update a schedule in wf_scheduler_config."""
     if not _ensure_metadata_ready():
         return
+    tz_on = _ensure_scheduler_tz_column()
+    tz_set = f",\n        timezone       = {_esc(entry.get('timezone'))}" if tz_on else ""
+    tz_col = ", timezone" if tz_on else ""
+    tz_val = f", {_esc(entry.get('timezone'))}" if tz_on else ""
     sid = entry.get("schedule_id", "")
     job_names_str = json.dumps(entry.get("job_names", []))
     sql = f"""
@@ -1797,11 +1819,11 @@ def scheduler_upsert_config(entry: dict):
         schedule_desc  = {_esc(entry.get('schedule_desc'))},
         status         = {_esc(entry.get('status'))},
         last_run       = {_esc(entry.get('last_run'))},
-        next_run       = {_esc(entry.get('next_run'))}
+        next_run       = {_esc(entry.get('next_run'))}{tz_set}
     WHEN NOT MATCHED THEN INSERT (
         schedule_id, table_name, table_schema, group_id, job_names,
         type, cron, interval_value, interval_unit, once_at,
-        schedule_desc, status, created_at, last_run, next_run
+        schedule_desc, status, created_at, last_run, next_run{tz_col}
     ) VALUES (
         {_esc(sid)}, {_esc(entry.get('table_name'))},
         {_esc(entry.get('table_schema'))}, {_esc(entry.get('group_id'))},
@@ -1811,7 +1833,7 @@ def scheduler_upsert_config(entry: dict):
         {_esc(entry.get('once_at'))},
         {_esc(entry.get('schedule_desc'))}, {_esc(entry.get('status'))},
         {_esc(entry.get('created_at'))}, {_esc(entry.get('last_run'))},
-        {_esc(entry.get('next_run'))}
+        {_esc(entry.get('next_run'))}{tz_val}
     )
     """
     _exec_sql_checked(sql, f"scheduler config upsert {sid}")

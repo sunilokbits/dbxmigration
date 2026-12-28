@@ -1093,6 +1093,13 @@ function auditExportJSON(){
    JOB SCHEDULER
    ══════════════════════════════════════════════════════════════════ */
 let schAllSchedules=[], schAllHistory=[];
+/* Show schedule times in the schedule's own zone (IST or UTC; older schedules are UTC). */
+function schFmt(ts,tz){
+  if(!ts)return '';
+  const z=(tz==='Asia/Kolkata')?'Asia/Kolkata':'UTC';
+  try{return new Date(ts).toLocaleString('en-GB',{timeZone:z,day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',hour12:true})+' '+(z==='UTC'?'UTC':'IST');}
+  catch(e){return new Date(ts).toLocaleString();}
+}
 
 function schToggleTypeFields(){
   const t=G('schType').value;
@@ -1180,7 +1187,8 @@ function schEditSchedule(scheduleId){
     G('schIntervalValue').value=s.interval_value||1;
     G('schIntervalUnit').value=s.interval_unit||'hours';
   }
-  if(s.type==='once') G('schOnceAt').value=s.once_at||'';
+  if(s.type==='once') G('schOnceAt').value=(s.once_at||'').slice(0,16);
+  if(G('schTimezone')) G('schTimezone').value=(s.timezone==='Asia/Kolkata'||s.timezone==='UTC')?s.timezone:'UTC';
 
   // Switch button to Update mode
   G('schSubmitLabel').textContent='Update Schedule';
@@ -1204,6 +1212,7 @@ function schCancelEdit(){
   G('schIntervalValue').value=1;
   G('schIntervalUnit').value='hours';
   G('schOnceAt').value='';
+  if(G('schTimezone')) G('schTimezone').value='Asia/Kolkata';
   G('schSubmitLabel').textContent='Create Schedule';
   G('schSubmitBtn').style.background='';
   G('schCancelEditBtn').style.display='none';
@@ -1223,6 +1232,7 @@ async function schCreateSchedule(){
     table_schema:tableSchema,
     group_id:groupId,
     type:schType,
+    timezone:(G('schTimezone')&&G('schTimezone').value)||'Asia/Kolkata',
   };
   // Pass job_names so backend doesn't rely on in-memory state
   try{
@@ -1287,8 +1297,7 @@ function schUpdateKPIs(){
   const activeSch=schAllSchedules.filter(s=>s.status==='active'&&s.next_run);
   if(activeSch.length){
     activeSch.sort((a,b)=>new Date(a.next_run)-new Date(b.next_run));
-    const nxt=new Date(activeSch[0].next_run);
-    G('schNextRun').textContent=nxt.toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
+    G('schNextRun').textContent=schFmt(activeSch[0].next_run,activeSch[0].timezone);
   }else{
     G('schNextRun').textContent='—';
   }
@@ -1317,8 +1326,8 @@ function schRenderTable(){
       <td style="padding:8px 10px;text-align:center;">${typeBadge}</td>
       <td style="padding:8px 10px;color:var(--t2);font-size:11px;font-family:monospace;">${escHtml(s.schedule_desc)}</td>
       <td style="padding:8px 10px;text-align:center;">${statusBadge}</td>
-      <td style="padding:8px 10px;color:var(--t3);font-size:11px;">${s.next_run?new Date(s.next_run).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'—'}</td>
-      <td style="padding:8px 10px;color:var(--t3);font-size:11px;">${s.last_run?new Date(s.last_run).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'Never'}</td>
+      <td style="padding:8px 10px;color:var(--t3);font-size:11px;">${s.next_run&&s.status==='active'?schFmt(s.next_run,s.timezone):'—'}</td>
+      <td style="padding:8px 10px;color:var(--t3);font-size:11px;">${s.last_run?schFmt(s.last_run,s.timezone):'Never'}</td>
       <td style="padding:8px 10px;text-align:center;">
         <div style="display:flex;gap:4px;justify-content:center;">
           <button class="btn btn-ghost btn-xs" onclick="schEditSchedule('${s.schedule_id}')" title="Edit schedule" style="padding:3px 6px;">
@@ -1351,6 +1360,8 @@ function schRenderHistory(){
       running:'<span style="padding:2px 8px;border-radius:99px;font-size:10px;font-weight:700;background:#DBEAFE;color:#1D4ED8;">Running</span>',
       started:'<span style="padding:2px 8px;border-radius:99px;font-size:10px;font-weight:700;background:#DBEAFE;color:#1D4ED8;">Running</span>',
       failed:'<span style="padding:2px 8px;border-radius:99px;font-size:10px;font-weight:700;background:var(--red-light);color:var(--red-fg);">Failed</span>',
+      canceled:'<span style="padding:2px 8px;border-radius:99px;font-size:10px;font-weight:700;background:var(--surface-3);color:var(--t2);">Canceled</span>',
+      unknown:'<span style="padding:2px 8px;border-radius:99px;font-size:10px;font-weight:700;background:#FEF3C7;color:#92400E;" title="The Databricks run could not be found or read">Unknown</span>',
     };
     const resBadge=_resBadges[h.result]||_resBadges.failed;
     return `<tr style="border-bottom:1px solid var(--border);">

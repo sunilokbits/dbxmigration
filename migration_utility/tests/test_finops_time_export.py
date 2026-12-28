@@ -82,9 +82,9 @@ class TestSummaryAndExport(unittest.TestCase):
         wb = load_workbook(io.BytesIO(fo.summary_to_xlsx(self.s)))
         self.assertEqual(wb.sheetnames, ["Summary", "Tables", "Stages", "Daily spend"])
         summary = {r[0]: r[1] for r in wb["Summary"].iter_rows(min_row=2, values_only=True)}
-        self.assertEqual(summary["Total time"], "1h 3m")
+        self.assertEqual(summary["Total job time (sum of all stage runs)"], "1h 3m")
         tables = list(wb["Tables"].iter_rows(values_only=True))
-        self.assertEqual(tables[0][:5], ("Table", "Runs", "Failed runs", "Time", "Hours"))
+        self.assertEqual(tables[0][:6], ("Table", "Runs", "Failed runs", "Job time", "Hours", "Size (GB)"))
         self.assertEqual(len(tables), 1 + 13 + 1)          # header, every table, total
         self.assertEqual(tables[1][0], "banking.CardAuthorization")
         self.assertEqual(tables[1][3], "51m 0s")
@@ -141,3 +141,46 @@ class TestBatchTimeAndSize(unittest.TestCase):
         self.assertEqual(fo.silver_candidates("Account", same)[0], "c.s.silver_account")
         self.assertEqual(fo.silver_candidates("Account", "{}"), [])
         self.assertEqual(fo.silver_candidates("x;drop", same), [])
+
+
+class TestBatchesAndExcel(unittest.TestCase):
+    ROWS = [{"full_table": "a", "s": 1766900000, "e": 1766901800}, {"full_table": "b", "s": 1766900100, "e": 1766902000},
+            {"full_table": "a", "s": 1766930000, "e": 1766931000}]
+
+    def test_names_per_day_in_timezone(self):
+        w = fo.name_batches(fo.batch_windows(self.ROWS)["windows"], "Asia/Kolkata")
+        self.assertEqual(len(w), 2)
+        self.assertTrue(w[0]["name"].endswith("· Batch 1 (11:03–11:36)"), w[0]["name"])
+        self.assertIn("Batch 2", w[1]["name"])
+        self.assertEqual(w[0]["id"], "1766900000-1766902000")
+        self.assertEqual((w[0]["tables"], w[0]["peak_parallel"], w[0]["runs"]), (2, 2, 2))
+
+    def test_gap_tolerance_joins_waves(self):
+        rows = [{"full_table": "a", "s": 1766900000, "e": 1766900600},
+                {"full_table": "b", "s": 1766900600 + 600, "e": 1766901800}]     # 10 min gap
+        self.assertEqual(fo.batch_windows(rows)["batches"], 1)
+
+    def test_batch_filter_period(self):
+        p = fo.parse_period({"days": 30, "batches": "1766900000-1766902000,1766930000-1766931000", "tz": "Asia/Kolkata"})
+        self.assertEqual(p["windows"], [(1766900000, 1766902000), (1766930000, 1766931000)])
+        self.assertIn("BETWEEN 1766930000 AND 1766931000", fo._ts_filter("started_at", p))
+        self.assertNotEqual(fo.period_key(p), fo.period_key(fo.parse_period({"days": 30})))
+        self.assertNotIn("windows", fo.without_windows(p))
+        with self.assertRaises(ValueError):
+            fo.parse_period({"batches": "1;drop"})
+
+    def test_excel_has_batch_time_size_and_batches(self):
+        from openpyxl import load_workbook
+        s = fo.summarize_runs([{"d": "2026-12-28", "stage": "extract", "full_table": "a", "status": "success",
+                                "runs": "3", "secs": "5400"}], {}, 30)
+        fo.attach_size(s, {"a": 3 * 1024 ** 3})
+        fo.attach_batch(s, self.ROWS, "Asia/Kolkata")
+        wb = load_workbook(io.BytesIO(fo.summary_to_xlsx(s)))
+        self.assertIn("Batches", wb.sheetnames)
+        summ = {r[0]: r[1] for r in wb["Summary"].iter_rows(min_row=2, values_only=True)}
+        self.assertEqual(summ["Batch time (wall-clock, parallel jobs)"], "50m 0s")
+        self.assertEqual(summ["Data size (GB)"], 3.0)
+        self.assertEqual(summ["Peak tables in parallel"], 2)
+        b = list(wb["Batches"].iter_rows(values_only=True))
+        self.assertEqual(b[0][1], "Start (Asia/Kolkata)")
+        self.assertEqual(len(b), 3)

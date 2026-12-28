@@ -109,27 +109,62 @@ def _q3(fqn: str) -> str:
     return ".".join(f"`{x}`" for x in fqn.split("."))
 
 
-def _table_bytes(uc, wh, fqn: str):
-    """Delta size of one table; DESCRIBE DETAIL, else DESCRIBE EXTENDED statistics (MVs)."""
+def _table_bytes(uc, wh, fqn: str, errs: list | None = None):
+    """Delta size of one table: DESCRIBE DETAIL, else DESCRIBE EXTENDED statistics
+    (materialized views / streaming tables), else None."""
     try:
         r = _rows(uc, f"DESCRIBE DETAIL {_q3(fqn)}", wh)
         if r and r[0].get("sizeInBytes") not in (None, ""):
             return int(float(r[0]["sizeInBytes"]))
-    except Exception:
-        pass
+    except Exception as e:
+        if errs is not None:
+            errs.append(f"{fqn}: {str(e)[:160]}")
     try:
         for r in _rows(uc, f"DESCRIBE TABLE EXTENDED {_q3(fqn)}", wh) or []:
-            if str(r.get("col_name") or "").strip().lower() == "statistics":
-                m = re.search(r"(\d+)\s*bytes", str(r.get("data_type") or ""))
+            name = str(r.get("col_name") or "").strip().lower()
+            if name in ("statistics", "size in bytes", "sizeinbytes"):
+                m = re.search(r"(\d+)\s*bytes", str(r.get("data_type") or "")) or \
+                    re.fullmatch(r"\s*(\d+)\s*", str(r.get("data_type") or ""))
                 if m:
                     return int(m.group(1))
-    except Exception:
-        pass
+    except Exception as e:
+        if errs is not None:
+            errs.append(f"{fqn} (extended): {str(e)[:160]}")
     return None
 
 
+def _locate_tables(uc, wh, names: list[str]) -> dict:
+    """lower(table) -> [(fqn, layer)] found in Unity Catalog, Silver first."""
+    if not names:
+        return {}
+    want = sorted({n.lower() for n in names if re.fullmatch(r"[\w-]+", n or "")})
+    if not want:
+        return {}
+    inlist = ", ".join(f"'{n}'" for n in want + [f"silver_{n}" for n in want] + [f"bronze_{n}" for n in want])
+    rows = _rows(uc, "SELECT table_catalog, table_schema, table_name, table_type "
+                     "FROM system.information_schema.tables "
+                     f"WHERE lower(table_name) IN ({inlist}) "
+                     "AND table_catalog NOT IN ('system', '__databricks_internal') "
+                     "AND table_schema <> 'information_schema'", wh) or []
+    out: dict = {}
+    for r in rows:
+        tn = str(r.get("table_name") or "").lower()
+        base = tn[7:] if tn.startswith(("silver_", "bronze_")) else tn
+        cat_, sch_ = str(r.get("table_catalog") or ""), str(r.get("table_schema") or "")
+        ttype = str(r.get("table_type") or "").upper()
+        silverish = tn.startswith("silver_") or "silver" in cat_.lower() or "silver" in sch_.lower() \
+            or ttype == "MATERIALIZED_VIEW"
+        bronzeish = tn.startswith("bronze_") or "bronze" in cat_.lower() or ttype == "STREAMING_TABLE"
+        layer = "silver" if silverish and not tn.startswith("bronze_") else ("bronze" if bronzeish else "other")
+        out.setdefault(base, []).append((f"{cat_}.{sch_}.{r.get('table_name')}", layer))
+    rank = {"silver": 0, "other": 1, "bronze": 2}
+    for k in out:
+        out[k].sort(key=lambda x: rank[x[1]])
+    return out
+
+
 def _sizes(uc, wh, cat, sch, summary) -> None:
-    """Silver Delta size per migrated table (best effort, parallel)."""
+    """Migrated data size per table (Silver Delta size, Bronze as fallback); best effort, parallel."""
     from concurrent.futures import ThreadPoolExecutor
     try:
         jobs = _rows(uc, fo.target_jobs_sql(cat, sch), wh) or []
@@ -142,20 +177,39 @@ def _sizes(uc, wh, cat, sch, summary) -> None:
         default_lm = {}
     listed = {fo._tkey(x.get("name")) for x in (summary.get("by_table_all") or summary.get("by_table") or [])}
     todo = [j for j in jobs if not listed or fo._tkey(j.get("full_table")) in listed][:200]
+    short = lambda j: (j.get("table_name") or str(j.get("full_table") or "").split(".")[-1]).strip()
+    errs: list = []
+    try:
+        found = _locate_tables(uc, wh, [short(j) for j in todo])
+    except Exception as e:
+        found = {}
+        errs.append(f"information_schema: {str(e)[:160]}")
 
     def one(j):
-        for fqn in fo.silver_candidates(j.get("table_name") or str(j.get("full_table") or "").split(".")[-1],
-                                        j.get("target_config"), default_lm):
-            b = _table_bytes(uc, wh, fqn)
-            if b is not None:
-                return j.get("full_table"), b
-        return j.get("full_table"), None
+        t = short(j)
+        cands = [(f, "silver") for f in fo.silver_candidates(t, j.get("target_config"), default_lm)]
+        cands += [c for c in found.get(t.lower(), []) if c[0] not in {x for x, _ in cands}]
+        cands.sort(key=lambda c: {"silver": 0, "other": 1, "bronze": 2}[c[1]])
+        for fqn, layer in cands:
+            b = _table_bytes(uc, wh, fqn, errs)
+            if b:
+                return j.get("full_table"), b, layer
+        return j.get("full_table"), None, None
 
     with ThreadPoolExecutor(max_workers=8) as ex:
-        sizes = {k: v for k, v in ex.map(one, todo) if k}
-    missing = [k for k, v in sizes.items() if not v]
-    fo.attach_size(summary, {k: v for k, v in sizes.items() if v},
-                   f"no Silver table found for {len(missing)} table(s)" if missing else "")
+        res = [r for r in ex.map(one, todo) if r[0]]
+    sizes = {k: v for k, v, _ in res if v}
+    layers = {l for _, v, l in res if v}
+    missing = len(res) - len(sizes)
+    note = []
+    if missing:
+        note.append(f"size unavailable for {missing} of {len(res)} table(s)")
+        if errs:
+            note.append("first error: " + errs[0])
+    fo.attach_size(summary, sizes, "; ".join(note), layer="Silver" if layers == {"silver"} or not layers
+                   else ("Bronze" if layers == {"bronze"} else "Silver/Bronze"))
+    if missing:
+        logger.info("FinOps sizes: %s", "; ".join(note)[:400])
 
 
 def _batch(uc, wh, cat, sch, period, summary) -> None:
@@ -164,7 +218,7 @@ def _batch(uc, wh, cat, sch, period, summary) -> None:
         rows = _rows(uc, fo.run_windows_sql(cat, sch, period), wh)
     except Exception:
         rows = []
-    fo.attach_batch(summary, rows)
+    fo.attach_batch(summary, rows, period.get("tz"))
 
 
 def _volume(uc, wh, cat, sch, period, summary) -> None:
@@ -273,9 +327,11 @@ def _fresh(src) -> float:
 
 
 def _params(src: dict):
-    return (fo.parse_period(src),
-            (src.get("mode") or "auto").lower(),
-            fo.clean_assumptions(src))
+    period = fo.parse_period(src)
+    mode = (src.get("mode") or "auto").lower()
+    if period.get("windows"):
+        mode = "estimate"           # billing is per day; batch-level cost comes from run history
+    return period, mode, fo.clean_assumptions(src)
 
 
 def _json(payload, status=200):
@@ -319,11 +375,46 @@ def finops_export():
     p = summary.get("period") or {}
     tag = (f"{p.get('start')}_to_{p.get('end')}" if p.get("kind") == "custom"
            else (f"last_{p.get('days')}_days" if p.get("days") else "all_time"))
+    if p.get("windows"):
+        tag += f"_{len(p['windows'])}_batch" + ("es" if len(p["windows"]) > 1 else "")
     resp = send_file(io.BytesIO(data), as_attachment=True,
                      download_name=f"migration_finops_{tag}_{time.strftime('%Y%m%d')}.xlsx",
                      mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+@finops_bp.route("/finops/batches", methods=["GET"])
+@login_required
+def finops_batches():
+    """Every batch (group of parallel table jobs) in the date period, newest first."""
+    try:
+        period = fo.without_windows(fo.parse_period(request.args))
+    except ValueError as e:
+        return _json({"success": False, "error": str(e)}, 400)
+    try:
+        host, token, cat, sch = _ctx()
+        key = ("batches", host, fo.period_key(period))
+        hit = _cached(key, _fresh(request.args))
+        if hit:
+            return _json({"success": True, "batches": hit})
+        uc = UnityCatalogExecutor(host, token, cat, sch)
+        wh = _warehouse(uc)
+        if not wh:
+            raise RuntimeError("No SQL warehouse available.")
+        try:
+            rows = _rows(uc, fo.run_windows_sql(cat, sch, period), wh)
+        except Exception as e:
+            if not _missing(e):
+                raise
+            rows = []
+        wins = fo.name_batches(fo.batch_windows(rows)["windows"], period.get("tz"))
+        wins = sorted(wins, key=lambda w: w["start"], reverse=True)
+        _CACHE[key] = (time.time(), wins)
+        return _json({"success": True, "batches": wins})
+    except Exception as e:
+        logger.warning("FinOps batches failed: %s", str(e)[:300])
+        return _json({"success": False, "error": str(e)[:400]})
 
 
 @finops_bp.route("/finops/estimate", methods=["POST"])

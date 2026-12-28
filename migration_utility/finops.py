@@ -105,6 +105,32 @@ def parse_period(src: dict | None) -> dict:
     fallback is how a page ends up showing a different period than selected).
     """
     src = src or {}
+    win = parse_windows(src.get("batches"))
+    p = _parse_dates(src)
+    if win:
+        p = dict(p, windows=win, label=p["label"] + f" · {len(win)} batch" + ("es" if len(win) > 1 else ""))
+    tz = str(src.get("tz") or "").strip()
+    if tz and re.fullmatch(r"[A-Za-z0-9_+\-/]{1,64}", tz):
+        p = dict(p, tz=tz)
+    return p
+
+
+def parse_windows(raw) -> list:
+    """``batches`` = "start-end,start-end" (epoch seconds) -> [(s, e)]; invalid parts raise."""
+    raw = str(raw or "").strip()
+    if not raw or raw.lower() == "all":
+        return []
+    out = []
+    for part in raw.split(",")[:100]:
+        m = re.fullmatch(r"\s*(\d{9,11})-(\d{9,11})\s*", part)
+        if not m:
+            raise ValueError("Invalid batch filter.")
+        a, b = int(m.group(1)), int(m.group(2))
+        out.append((min(a, b), max(a, b)))
+    return sorted(set(out))
+
+
+def _parse_dates(src: dict) -> dict:
     s, e = str(src.get("start") or "").strip(), str(src.get("end") or "").strip()
     if s or e:
         if not (_DATE.match(s) and _DATE.match(e)):
@@ -130,7 +156,7 @@ def _as_period(p) -> dict:
 
 def period_key(p) -> tuple:
     p = _as_period(p)
-    return (p["kind"], p["days"], p["start"], p["end"])
+    return (p["kind"], p["days"], p["start"], p["end"], tuple(p.get("windows") or ()), p.get("tz") or "")
 
 
 def span_days(p, active_dates=None, today: _dt.date | None = None) -> int:
@@ -153,6 +179,21 @@ def span_days(p, active_dates=None, today: _dt.date | None = None) -> int:
 def _ts_filter(col: str, p) -> str:
     """SQL predicate on a TIMESTAMP column for the period ('' = no filter). Inputs are validated."""
     p = _as_period(p)
+    base = _date_filter(col, p)
+    win = p.get("windows") or []
+    if not win:
+        return base
+    ors = " OR ".join(f"unix_timestamp({col}) BETWEEN {int(a)} AND {int(b)}" for a, b in win)
+    return f"({base}) AND ({ors})" if base else f"({ors})"
+
+
+def without_windows(p) -> dict:
+    p = dict(_as_period(p))
+    p.pop("windows", None)
+    return p
+
+
+def _date_filter(col: str, p) -> str:
     if p["kind"] == "custom":
         return f"to_date({col}) BETWEEN DATE'{p['start']}' AND DATE'{p['end']}'"
     if p["days"]:
@@ -858,9 +899,17 @@ def summary_to_xlsx(s: dict) -> bytes:
         ["Generated (UTC)", s.get("generated_at") or ""],
         ["Migration spend (USD)", t.get("cost")],
         ["DBUs", t.get("dbus")],
-        ["Total time", fmt_duration(secs) if secs is not None else "n/a"],
-        ["Total time (hours)", t.get("compute_hours")],
-        ["Runs", t.get("runs")],
+        ["Batch time (wall-clock, parallel jobs)",
+         fmt_duration(t["batch_time_sec"]) if t.get("batch_time_sec") else "n/a"],
+        ["Batches", t.get("batches")],
+        ["Peak tables in parallel", t.get("peak_parallel")],
+        ["Total job time (sum of all stage runs)", fmt_duration(secs) if secs is not None else "n/a"],
+        ["Total job time (hours)", t.get("compute_hours")],
+        ["Stage runs", t.get("runs")],
+        ["Data size (GB)", t.get("data_gb")],
+        ["Data size basis", ((s.get("volume") or {}).get("size_source") or "")
+         + (f" · {s['volume']['size_note']}" if (s.get("volume") or {}).get("size_note") else "")],
+        ["Throughput (GB/hour of batch time)", t.get("gb_per_hour")],
         ["Tables migrated", t.get("tables")],
         ["Cost per table (USD)", t.get("cost_per_table")],
         ["Rows migrated", t.get("rows")],
@@ -878,17 +927,18 @@ def summary_to_xlsx(s: dict) -> bytes:
     tables = s.get("by_table_all") or s.get("by_table") or []
     total_cost = t.get("cost") or 0
     if est:
-        hdr = ["Table", "Runs", "Failed runs", "Time", "Hours", "Rows", "Columns", "Cost (USD, est.)", "Share %"]
+        hdr = ["Table", "Runs", "Failed runs", "Job time", "Hours", "Size (GB)", "Rows", "Columns",
+               "Cost (USD, est.)", "Share %"]
         trows = [[x.get("name"), x.get("runs"), x.get("failed_runs"), fmt_duration((x.get("hours") or 0) * 3600),
-                  x.get("hours"), x.get("rows"), x.get("columns"), x.get("cost"),
+                  x.get("hours"), x.get("gb"), x.get("rows"), x.get("columns"), x.get("cost"),
                   round(100 * (x.get("cost") or 0) / total_cost, 1) if total_cost else 0] for x in tables]
         trows.append(["Total", t.get("runs"), t.get("failed_runs"), fmt_duration(secs or 0), t.get("compute_hours"),
-                      t.get("rows"), t.get("columns"), t.get("cost"), 100])
+                      t.get("data_gb"), t.get("rows"), t.get("columns"), t.get("cost"), 100])
     else:
-        hdr = ["Table", "DBUs", "Rows", "Columns", "Cost (USD, actual)", "Share %"]
-        trows = [[x.get("name"), x.get("dbus"), x.get("rows"), x.get("columns"), x.get("cost"),
+        hdr = ["Table", "DBUs", "Size (GB)", "Rows", "Columns", "Cost (USD, actual)", "Share %"]
+        trows = [[x.get("name"), x.get("dbus"), x.get("gb"), x.get("rows"), x.get("columns"), x.get("cost"),
                   round(100 * (x.get("cost") or 0) / total_cost, 1) if total_cost else 0] for x in tables]
-        trows.append(["Total", t.get("dbus"), t.get("rows"), t.get("columns"), t.get("cost"), 100])
+        trows.append(["Total", t.get("dbus"), t.get("data_gb"), t.get("rows"), t.get("columns"), t.get("cost"), 100])
     sheet(wb.create_sheet("Tables"), hdr, trows, money_cols={"Cost (USD, est.)", "Cost (USD, actual)"})
 
     cats = s.get("by_category") or []
@@ -903,6 +953,15 @@ def summary_to_xlsx(s: dict) -> bytes:
           [[x.get("date"), x.get("cost")] for x in s.get("by_day") or []], money_cols={"Cost (USD)"})
 
     buf = io.BytesIO()
+    wins = s.get("batch_windows") or []
+    if wins:
+        tzl = wins[0].get("tz") or "UTC"
+        sheet(wb.create_sheet("Batches"),
+              ["Batch", f"Start ({tzl})", f"End ({tzl})", "Batch time", "Tables", "Peak parallel",
+               "Stage runs", "Total job time"],
+              [[w.get("name"), w.get("start_local"), w.get("end_local"), fmt_duration(w.get("elapsed_sec") or 0),
+                w.get("tables"), w.get("peak_parallel"), w.get("runs"), fmt_duration(w.get("job_time_sec") or 0)]
+               for w in sorted(wins, key=lambda x: x["start"])])
     wb.save(buf)
     return buf.getvalue()
 
@@ -920,7 +979,37 @@ def run_windows_sql(catalog: str, schema: str, period) -> str:
             + (f" AND {cond}" if cond else "") + " LIMIT 100000")
 
 
-def batch_windows(rows: list[dict] | None) -> dict:
+BATCH_GAP_SEC = 15 * 60       # runs starting within 15 min of the previous batch's end join it
+
+
+def _tzinfo(tz: str | None):
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(tz) if tz else _dt.timezone.utc
+    except Exception:
+        return _dt.timezone.utc
+
+
+def name_batches(windows: list[dict], tz: str | None = None) -> list[dict]:
+    """Give each window an id ("start-end") and a per-day name in the viewer's timezone,
+    e.g. "28 Dec 2026 · Batch 2 (14:05–14:43)"."""
+    zi = _tzinfo(tz)
+    per_day: dict = {}
+    for w in sorted(windows, key=lambda x: x["start"]):
+        a = _dt.datetime.fromtimestamp(w["start"], zi)
+        b = _dt.datetime.fromtimestamp(w["end"], zi)
+        day = a.strftime("%d %b %Y")
+        per_day[day] = per_day.get(day, 0) + 1
+        w["id"] = f"{w['start']}-{w['end']}"
+        w["date"] = a.date().isoformat()
+        w["start_local"] = a.strftime("%Y-%m-%d %H:%M")
+        w["end_local"] = b.strftime("%Y-%m-%d %H:%M")
+        w["name"] = f"{day} · Batch {per_day[day]} ({a.strftime('%H:%M')}–{b.strftime('%H:%M')})"
+        w["tz"] = tz or "UTC"
+    return windows
+
+
+def batch_windows(rows: list[dict] | None, gap_sec: int = BATCH_GAP_SEC) -> dict:
     """Merge overlapping run windows: tables run in parallel, so elapsed time is
     the union of the windows, not their sum. Returns elapsed seconds, number of
     batches (separate windows), peak concurrency and tables per batch."""
@@ -942,7 +1031,7 @@ def batch_windows(rows: list[dict] | None) -> dict:
     iv.sort()
     windows = []
     for s, e, t in iv:
-        if windows and s <= windows[-1]["end"]:
+        if windows and s <= windows[-1]["end"] + gap_sec:
             w = windows[-1]
             w["end"] = max(w["end"], e)
         else:
@@ -950,30 +1039,42 @@ def batch_windows(rows: list[dict] | None) -> dict:
             windows.append(w)
         if t:
             w["tables"].add(t)
-    # peak concurrency: tables running at the same instant (sweep over table spans)
-    spans: dict = {}
-    for s, e, t in iv:
-        a, b = spans.get(t or id((s, e)), (s, e))
-        spans[t or id((s, e))] = (min(a, s), max(b, e))
-    ev = sorted([(a, 1) for a, _ in spans.values()] + [(b, -1) for _, b in spans.values()],
-                key=lambda x: (x[0], x[1]))
-    cur = peak = 0
-    for _, d in ev:
-        cur += d
-        peak = max(peak, cur)
-    out = [{"start": w["start"], "end": w["end"], "elapsed_sec": w["end"] - w["start"],
-            "tables": len(w["tables"])} for w in windows]
+    peak = max(_peak(iv, w) for w in windows)
+    out = []
+    for w in windows:
+        busy = [(a, b) for a, b, _ in iv if w["start"] <= a <= w["end"]]
+        out.append({"start": w["start"], "end": w["end"], "elapsed_sec": w["end"] - w["start"],
+                    "tables": len(w["tables"]), "runs": len(busy),
+                    "job_time_sec": sum(b - a for a, b in busy), "peak_parallel": _peak(iv, w)})
     return {"elapsed_sec": sum(w["elapsed_sec"] for w in out), "batches": len(out),
             "peak_parallel": peak, "windows": out}
 
 
-def attach_batch(s: dict, rows: list[dict] | None) -> dict:
+def _peak(iv, w) -> int:
+    """Most tables running at the same instant inside window ``w`` (sweep over per-table spans)."""
+    spans: dict = {}
+    for s, e, t in iv:
+        if not (w["start"] <= s <= w["end"]):
+            continue
+        k = t or (s, e)
+        a, b = spans.get(k, (s, e))
+        spans[k] = (min(a, s), max(b, e))
+    ev = sorted([(a, 1) for a, _ in spans.values()] + [(b, -1) for _, b in spans.values()])
+    cur = peak = 0
+    for _, d in ev:
+        cur += d
+        peak = max(peak, cur)
+    return peak
+
+
+def attach_batch(s: dict, rows: list[dict] | None, tz: str | None = None) -> dict:
     b = batch_windows(rows)
+    name_batches(b["windows"], tz)
     t = s["totals"]
     t["batch_time_sec"] = b["elapsed_sec"]
     t["batches"] = b["batches"]
     t["peak_parallel"] = b["peak_parallel"]
-    s["batch_windows"] = b["windows"][-20:]
+    s["batch_windows"] = b["windows"][-100:]
     gb = t.get("data_gb")
     if gb and b["elapsed_sec"]:
         t["gb_per_hour"] = round(gb / (b["elapsed_sec"] / 3600.0), 1)
@@ -1017,7 +1118,7 @@ def silver_candidates(table_name: str, target_config, default_mapping: dict | No
     return res
 
 
-def attach_size(s: dict, sizes: dict, note: str = "") -> dict:
+def attach_size(s: dict, sizes: dict, note: str = "", layer: str = "Silver") -> dict:
     """``sizes``: full_table -> bytes (Silver Delta size)."""
     t = s["totals"]
     tot = sum(v for v in sizes.values() if v)
@@ -1027,7 +1128,8 @@ def attach_size(s: dict, sizes: dict, note: str = "") -> dict:
     for x in (s.get("by_table") or []) + (s.get("by_table_all") or []):
         v = low.get(_tkey(x.get("name")))
         x["gb"] = round(v / 1024 ** 3, 2) if v else None
-    s.setdefault("volume", {})["size_source"] = "Silver Delta table size (DESCRIBE DETAIL sizeInBytes, compressed)"
+    t["size_layer"] = layer
+    s.setdefault("volume", {})["size_source"] = f"{layer} Delta table size (compressed)"
     if note:
         s["volume"]["size_note"] = note
     return s

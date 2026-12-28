@@ -32,7 +32,7 @@
 
   /* ── period ───────────────────────────────────────────────────────────── */
   /* {days} for presets, {start,end} for a custom range; null if the custom range is incomplete/invalid. */
-  function period(){
+  function datePeriod(){
     var s=$('foDays');
     if(!s)return {days:0};
     if(s.value!=='custom')return {days:Number(s.value)||0};
@@ -40,10 +40,83 @@
     if(!f||!t)return null;
     return f<=t?{start:f,end:t}:{start:t,end:f};
   }
+  var TZ=(function(){try{return Intl.DateTimeFormat().resolvedOptions().timeZone||'';}catch(e){return '';}})();
+  function period(){
+    var p=datePeriod();
+    if(!p)return null;
+    p=Object.assign({},p);
+    if(TZ)p.tz=TZ;
+    if(batchSel.length)p.batches=batchSel.join(',');
+    return p;
+  }
+
+  /* ── batches: groups of table jobs that ran in parallel ──────────────── */
+  var batchList=[],batchSel=[],batchPending=[];
+  function batchBtn(){
+    var b=$('foBatchBtn');if(!b)return;
+    var txt='All';
+    if(batchSel.length===1){var w=batchList.filter(function(x){return x.id===batchSel[0];})[0];txt=w?w.name:'1 batch';}
+    else if(batchSel.length>1)txt=batchSel.length+' batches';
+    b.innerHTML='Batches: <b>'+esc(txt)+'</b> &#9662;';
+  }
+  function batchMenu(){
+    var m=$('foBatchMenu');if(!m)return;
+    if(!batchList.length){m.innerHTML='<div class="fo-batch-empty">No batches recorded in this period.</div>';return;}
+    var days={},order=[];
+    batchList.forEach(function(w){if(!days[w.date]){days[w.date]=[];order.push(w.date);}days[w.date].push(w);});
+    var h='<label class="fo-batch-opt"><input type="checkbox" id="foBatchAll" '+(batchPending.length?'':'checked')+' onchange="foBatchAll(this.checked)"><span><b>All batches</b><div class="fo-batch-meta">'+batchList.length+' batch'+(batchList.length>1?'es':'')+' in the selected period</div></span></label>';
+    order.forEach(function(d){
+      h+='<div class="fo-batch-day"><span>'+esc(days[d][0].name.split(' · ')[0])+'</span><a onclick="foBatchDay(\''+d+'\')">whole day</a></div>';
+      days[d].forEach(function(w){
+        h+='<label class="fo-batch-opt"><input type="checkbox" value="'+esc(w.id)+'" '+(batchPending.indexOf(w.id)>=0?'checked':'')+' onchange="foBatchPick(this)"><span>'
+          +esc(w.name.split(' · ').slice(1).join(' · '))
+          +'<div class="fo-batch-meta">'+num(w.tables,0)+' tables · up to '+num(w.peak_parallel,0)+' in parallel · batch time '+dur(w.elapsed_sec/3600)+' · job time '+dur(w.job_time_sec/3600)+'</div></span></label>';
+      });
+    });
+    h+='<div class="fo-batch-foot"><button type="button" class="btn btn-ghost btn-sm" onclick="foBatchAll(true)">Clear</button><button type="button" class="btn btn-primary btn-sm" onclick="foBatchApply()">Apply</button></div>';
+    m.innerHTML=h;
+  }
+  window.foToggleBatches=function(ev){
+    if(ev)ev.stopPropagation();
+    var m=$('foBatchMenu');if(!m)return;
+    if(m.classList.contains('open')){m.classList.remove('open');return;}
+    batchPending=batchSel.slice();batchMenu();m.classList.add('open');
+  };
+  document.addEventListener('click',function(e){var w=$('foBatchWrap'),m=$('foBatchMenu');if(m&&w&&!w.contains(e.target))m.classList.remove('open');});
+  window.foBatchPick=function(cb){
+    var i=batchPending.indexOf(cb.value);
+    if(cb.checked&&i<0)batchPending.push(cb.value);
+    if(!cb.checked&&i>=0)batchPending.splice(i,1);
+    var a=$('foBatchAll');if(a)a.checked=!batchPending.length;
+  };
+  window.foBatchAll=function(on){if(on){batchPending=[];batchMenu();}};
+  window.foBatchDay=function(d){
+    batchList.forEach(function(w){if(w.date===d&&batchPending.indexOf(w.id)<0)batchPending.push(w.id);});
+    batchMenu();
+  };
+  window.foBatchApply=function(){
+    batchSel=batchPending.slice();
+    var m=$('foBatchMenu');if(m)m.classList.remove('open');
+    batchBtn();window.foLoad();
+  };
+  function loadBatches(){
+    var p=datePeriod();if(!p)return;
+    var q=new URLSearchParams(Object.assign({},p,TZ?{tz:TZ}:{},freshToken?{fresh:freshToken}:{}));
+    fetch('/api/v1/finops/batches?'+q.toString(),{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+      batchList=(d&&d.success&&d.batches)||[];
+      var ids=batchList.map(function(w){return w.id;});
+      var keep=batchSel.filter(function(x){return ids.indexOf(x)>=0;});
+      var changed=keep.length!==batchSel.length;
+      batchSel=keep;batchBtn();
+      if(changed)window.foLoad();
+    }).catch(function(){batchList=[];batchBtn();});
+  }
   function periodLabel(p){
     if(!p)return 'an incomplete custom range';
-    if(p.start)return p.start+' to '+p.end;
-    return p.days?'the last '+p.days+' days':'all time (migration to date)';
+    var b='';
+    if(p.batches){var n=p.batches.split(',').length,w=n===1?batchList.filter(function(x){return x.id===p.batches;})[0]:null;b=w?' — '+w.name:' — '+n+' batches';}
+    if(p.start)return p.start+' to '+p.end+b;
+    return (p.days?'the last '+p.days+' days':'all time (migration to date)')+b;
   }
   function saveRange(){
     try{localStorage.setItem(RKEY,JSON.stringify({v:$('foDays').value,f:$('foFrom').value,t:$('foTo').value}));}catch(e){}
@@ -65,8 +138,8 @@
       $('foFrom').value=iso(f);$('foTo').value=iso(t);
     }
   }
-  window.foRangeChanged=function(){showCustom();saveRange();window.foLoad();};
-  window.foCustomChanged=function(){saveRange();if(period())window.foLoad();};
+  window.foRangeChanged=function(){showCustom();saveRange();batchSel=[];batchBtn();loadBatches();window.foLoad();};
+  window.foCustomChanged=function(){saveRange();if(datePeriod()){batchSel=[];batchBtn();loadBatches();window.foLoad();}};
 
   /* Same intent as finops.COST_RX (server re-checks). */
   var COST_RX=/\b(cost|costs|costing|spend|spent|spending|price|pricing|priced|bill|billed|billing|invoice|dbus?|budget|finops|expensive|cheap(?:er|est)?|savings?|chargeback|showback|burn rate)\b|\$\s?\d/i;
@@ -105,6 +178,7 @@
       if(my!==seq)return;                     // a newer period/refresh was requested meanwhile
       if(!d.success){banner('err',esc(d.error||'Could not load cost data.'));return;}
       if(refresh&&d.cached_at)freshToken=d.cached_at;
+      if(refresh||!batchList.length)loadBatches();
       last=d;render(d);
       if(refresh)window.foEstimate(true);
     }).catch(function(e){if(my===seq)banner('err','Could not load cost data: '+esc(e.message||e));});
@@ -148,8 +222,8 @@
       zEl.textContent=t.data_gb!=null?gb(t.data_gb):'—';
       zEl.title=((d.volume||{}).size_source||'')+((d.volume||{}).size_note?' · '+d.volume.size_note:'');
       $('foKpiSizeSub').textContent=t.data_gb!=null
-        ?'Silver Delta (compressed) · '+num(t.size_tables,0)+' tables'+(t.size_tables?' · avg '+gb(t.data_gb/t.size_tables):'')+(t.gb_per_hour?' · '+num(t.gb_per_hour,1)+' GB/h':'')
-        :((d.volume||{}).size_note||'Silver table sizes unavailable');
+        ?(t.size_layer||'Silver')+' Delta (compressed) · '+num(t.size_tables,0)+' tables'+(t.size_tables?' · avg '+gb(t.data_gb/t.size_tables):'')+(t.gb_per_hour?' · '+num(t.gb_per_hour,1)+' GB/h':'')
+        :((d.volume||{}).size_note||'table sizes unavailable');
     }
     $('foKpiTables').textContent=num(t.tables,0);
     $('foKpiTablesSub').textContent=money(t.cost_per_table)+' per table'+(est?' (est.)':'');
