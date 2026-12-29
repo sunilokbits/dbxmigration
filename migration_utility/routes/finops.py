@@ -525,15 +525,26 @@ def _migration_fallback_rows(notes: list) -> tuple[list, dict | None]:
 
 
 def _migration_start(fresh_after: float = 0.0):
-    """First day a migration job ran (all-time Migration Costs), or None."""
+    """First day a migration job ran (MIN(started_at) in wf_run_history), or None. One cheap query, cached."""
     import datetime as _dt
+    host, token, cat, sch = _ctx()
+    key = ("migration_start", host, cat, sch)
+    hit = _cached(key, fresh_after)
+    if hit:
+        return hit.get("d")
+    d = None
     try:
-        s = build_summary(fo.parse_period({"days": 0}), "auto", fo.clean_assumptions({}), fresh_after)
-        dates = sorted(str(x.get("date"))[:10] for x in s.get("by_day", []) if x.get("date"))
-        return _dt.date.fromisoformat(dates[0]) if dates else None
+        fo._check_ident(cat, sch)
+        uc = UnityCatalogExecutor(host, token, cat, sch)
+        wh = _warehouse(uc)
+        if wh:
+            r = _rows(uc, f"SELECT CAST(MIN(to_date(started_at)) AS STRING) AS d FROM `{cat}`.`{sch}`.`wf_run_history`", wh)
+            v = (r[0].get("d") if r else None) or ""
+            d = _dt.date.fromisoformat(str(v)[:10]) if v else None
     except Exception as e:
         logger.debug("Cost agents: migration start unavailable: %s", str(e)[:150])
-        return None
+    _CACHE[key] = (time.time(), {"d": d})
+    return d
 
 
 def _opt_window(period: dict | None, today, fresh_after: float = 0.0):
