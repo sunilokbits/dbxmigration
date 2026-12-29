@@ -478,6 +478,38 @@ def _clusters(host, token) -> list:
         return []
 
 
+_LIT = re.compile(r"'(?:[^']|'')*'|\b\d+(?:\.\d+)?\b")
+
+
+def _warehouse_wakers(host, token, warehouse_ids, hours: int = 24) -> dict:
+    """{warehouse_id: "N of M queries: <pattern> (user); …"} from the last day's query history (best effort).
+    Literals are masked so no data values are shown."""
+    out = {}
+    since = int((time.time() - hours * 3600) * 1000)
+    for wid in list(warehouse_ids)[:3]:
+        try:
+            r = requests.get(f"{host}/api/2.0/sql/history/queries", headers={"Authorization": f"Bearer {token}"},
+                             params={"filter_by.warehouse_ids": wid, "max_results": 500,
+                                     "filter_by.query_start_time_range.start_time_ms": since}, timeout=20)
+            if r.status_code != 200:
+                continue
+            qs = r.json().get("res", []) or []
+            if not qs:
+                continue
+            groups = {}
+            for q in qs:
+                pat = _LIT.sub("?", " ".join(str(q.get("query_text") or "").split()))[:90]
+                who = q.get("executed_as_user_name") or q.get("user_name") or "?"
+                k = (pat, who)
+                groups[k] = groups.get(k, 0) + 1
+            top = sorted(groups.items(), key=lambda kv: -kv[1])[:2]
+            out[wid] = f"{len(qs)} queries in the last {hours} h; top: " + "; ".join(
+                f"{n}× “{pat}” ({who})" for (pat, who), n in top)
+        except Exception as e:
+            logger.debug("Cost agents: query history for %s failed: %s", wid, str(e)[:120])
+    return out
+
+
 def _migration_fallback_rows(notes: list) -> tuple[list, dict | None]:
     """Without system.billing, feed the agents the migration estimate so they still work (clearly labelled)."""
     try:
@@ -506,7 +538,7 @@ def build_optimisation(fresh_after: float = 0.0, dbu_price: float | None = None)
     wh = next((w["id"] for w in wh_list if w.get("state") == "RUNNING"), None) or (wh_list[0]["id"] if wh_list else None)
     if not wh:
         raise RuntimeError("No SQL warehouse available.")
-    notes, source, migration, rows = [], "", None, None
+    notes, source, migration, rows, used = [], "", None, None, None
     ws = fo.workspace_id_from_host(host)
     errors = []
     for table, priced in ca.BILLING_SOURCES:
@@ -518,6 +550,7 @@ def build_optimisation(fresh_after: float = 0.0, dbu_price: float | None = None)
                     raise
                 rows = _rows(uc, ca.billing_sql(ws, minimal=True, table=table, priced=priced, dbu_price=dbu_price), wh)
             source = f"{table} (" + ("list price" if priced else f"DBUs × ${dbu_price:g}/DBU estimate") + ")"
+            used = (table, priced)
             break
         except Exception as e:
             errors.append(f"{table}{'' if priced else ' (unpriced)'}: {str(e)[:140]}")
@@ -560,8 +593,18 @@ def build_optimisation(fresh_after: float = 0.0, dbu_price: float | None = None)
             migration = build_summary(fo.parse_period({"days": 30}), "auto", fo.clean_assumptions({}), fresh_after)
         except Exception:
             migration = None
+    activity, wakers = None, {}
+    if used:
+        try:
+            activity = _rows(uc, ca.activity_sql(ws, used[0], used[1], dbu_price), wh)
+            busy = [a.get("rid") for a in activity if a.get("rtype") == "warehouse" and int(a.get("days") or 0)
+                    and int(a.get("hours") or 0) / int(a["days"]) >= ca.ALWAYS_ON_HOURS]
+            wakers = _warehouse_wakers(host, token, busy)
+        except Exception as e:
+            logger.debug("Cost agents: activity unavailable: %s", str(e)[:150])
     now = time.time()
-    out = ca.run_all(rows, _clusters(host, token), wh_list, util, _dt.date.today(), int(now * 1000), migration)
+    out = ca.run_all(rows, _clusters(host, token), wh_list, util, _dt.date.today(), int(now * 1000), migration,
+                     activity, wakers)
     out.update({"source": source, "notes": notes, "rows": len(rows), "grant_sql": fo.GRANT_SQL + (
         "\n-- Cluster CPU / memory use (oversized-cluster detection)"
         "\nGRANT USE SCHEMA ON SCHEMA system.compute TO `<principal>`;"

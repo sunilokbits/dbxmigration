@@ -83,6 +83,35 @@ WHERE {_ws_filter(workspace_id)}u.usage_date >= date_sub(current_date(), {days})
 GROUP BY 1, 2, 3, 4, 5, 7""" + ("" if priced else "\nHAVING SUM(CASE WHEN u.usage_unit = 'DBU' THEN u.usage_quantity ELSE 0 END) > 0")
 
 
+def activity_sql(workspace_id: str, table: str = "system.billing.usage", priced: bool = True,
+                 dbu_price: float = 0.45, days: int = 7) -> str:
+    """Hours per day each warehouse / serving endpoint / app was billing, over the last ``days`` complete days."""
+    if not _TABLE.match(table):
+        raise ValueError("invalid billing table")
+    price = max(0.01, min(float(dbu_price), 100.0))
+    cost = ("SUM(u.usage_quantity * COALESCE(p.pricing.effective_list.default, p.pricing.default))" if priced
+            else f"SUM(CASE WHEN u.usage_unit = 'DBU' THEN u.usage_quantity ELSE 0 END) * {price}")
+    join = ("""
+LEFT JOIN system.billing.list_prices p
+  ON p.sku_name = u.sku_name AND p.usage_unit = u.usage_unit
+ AND u.usage_start_time >= p.price_start_time
+ AND (p.price_end_time IS NULL OR u.usage_start_time < p.price_end_time)""" if priced else "")
+    d = max(3, min(int(days), 14))
+    return f"""SELECT CASE WHEN u.usage_metadata.warehouse_id IS NOT NULL THEN 'warehouse'
+            WHEN u.usage_metadata.endpoint_name IS NOT NULL THEN 'serving'
+            ELSE 'app' END AS rtype,
+       COALESCE(u.usage_metadata.warehouse_id, u.usage_metadata.endpoint_name, u.usage_metadata.app_name) AS rid,
+       MAX(u.billing_origin_product) AS product,
+       COUNT(DISTINCT date_trunc('HOUR', u.usage_start_time)) AS hours,
+       COUNT(DISTINCT u.usage_date) AS days,
+       {cost} AS cost
+FROM {table} u{join}
+WHERE {_ws_filter(workspace_id)}u.usage_date BETWEEN date_sub(current_date(), {d}) AND date_sub(current_date(), 1)
+  AND u.usage_unit = 'DBU'
+  AND COALESCE(u.usage_metadata.warehouse_id, u.usage_metadata.endpoint_name, u.usage_metadata.app_name) IS NOT NULL
+GROUP BY 1, 2"""
+
+
 def unpriced_units_sql(workspace_id: str, table: str, days: int = 30) -> str:
     """Non-DBU usage (GB of networking, etc.) that cannot be costed without list prices."""
     if not _TABLE.match(table):
@@ -237,11 +266,16 @@ def cost_monitor(rows: list[dict], today: _dt.date) -> dict:
 
 # ── 2. Resource Optimizer ───────────────────────────────────────────────────
 def _monthly(cost_30d, pct):
-    return _r(cost_30d * pct) if cost_30d else None
+    return _r(cost_30d * pct) if cost_30d and pct else None
+
+
+ALWAYS_ON_HOURS = 20          # billing in ≥ 20 of 24 hours a day counts as always on
+BUSINESS_HOURS = 12           # savings assume the resource is really needed ~12 h/day
 
 
 def resource_optimizer(clusters: list[dict], warehouses: list[dict], rows: list[dict], util: dict,
-                       today: _dt.date, now_ms: int) -> dict:
+                       today: _dt.date, now_ms: int, activity: list[dict] | None = None,
+                       wakers: dict | None = None, window_days: int = 7) -> dict:
     last30 = _window(rows, today - _dt.timedelta(days=30), today)
     by_cluster = _group([r for r in last30 if r.get("cluster_id")], lambda r: r["cluster_id"])
     by_wh = _group([r for r in last30 if r.get("wtype") == "warehouse"], lambda r: r.get("wid"))
@@ -305,6 +339,37 @@ def resource_optimizer(clusters: list[dict], warehouses: list[dict], rows: list[
             add("SQL warehouse", name, "low", f"Scales to {w['max_num_clusters']} clusters for light usage",
                 "Lower max clusters to 1–2 unless you see queueing.", cost, 0.05)
 
+    wh_names = {w.get("id"): (w.get("name") or w.get("id")) for w in warehouses or []}
+    always_on = 0
+    for a in activity or []:
+        days = int(a.get("days") or 0)
+        hpd = (int(a.get("hours") or 0) / days) if days else 0
+        if days < max(3, window_days - 2) or hpd < ALWAYS_ON_HOURS:
+            continue
+        always_on += 1
+        cost30 = _f(a.get("cost")) * 30 / max(1, window_days)
+        rid, kind = a.get("rid"), a.get("rtype")
+        ev = f"billed in {hpd:.1f} of 24 hours a day, {days} of the last {window_days} days"
+        if kind == "warehouse":
+            w = (wakers or {}).get(rid)
+            if w:
+                ev += " · kept awake by: " + w
+            add("SQL warehouse", wh_names.get(rid, rid), "high", f"Always on — running {hpd:.0f} h/day",
+                "Something queries it around the clock, so auto-stop never kicks in. Find the source (see evidence: "
+                "scheduled refreshes, dashboards, alerts, app polling), move it to a schedule or a smaller warehouse, "
+                "and keep auto-stop at 5–10 min.", cost30, max(0.0, 1 - BUSINESS_HOURS / max(hpd, 1)), ev)
+        elif kind == "serving":
+            vs = "VECTOR" in str(a.get("product") or "").upper()
+            add("Vector Search endpoint" if vs else "Serving endpoint", rid, "medium",
+                f"Always on — {hpd:.0f} h/day" + (" (Vector Search endpoints do not auto-stop)" if vs else ""),
+                ("Delete the endpoint when the index is not needed (it bills while it exists), or share one endpoint "
+                 "across indexes." if vs else "Enable scale-to-zero so it stops billing when idle."),
+                cost30, 0.0 if vs else 0.5, ev)
+        else:
+            add("Databricks App", rid, "low", f"Running {hpd:.0f} h/day",
+                "Apps bill while running — stop it outside working hours if nobody uses it then.",
+                cost30, max(0.0, 1 - BUSINESS_HOURS / max(hpd, 1)), ev)
+
     sev_rank = {"high": 0, "medium": 1, "low": 2}
     findings.sort(key=lambda f: (-(f["savings_month"] or 0), sev_rank[f["severity"]]))
     # several fixes on one resource overlap: combine as 1 - Π(1 - p) so savings never exceed its cost
@@ -318,9 +383,9 @@ def resource_optimizer(clusters: list[dict], warehouses: list[dict], rows: list[
     return {"id": "optimizer", "status": "alert" if hi else "warn" if findings else "ok",
             "headline": (f"{len(findings)} optimisation(s) across clusters and warehouses — "
                          f"≈ ${total:,.2f}/month savings" if findings else "No idle or oversized compute found"),
-            "findings": findings[:40], "savings_month": _r(total),
+            "findings": findings[:40], "savings_month": _r(total), "always_on": always_on,
             "scanned": {"clusters": len(clusters or []), "warehouses": len(warehouses or []),
-                        "utilisation": bool(util)}}
+                        "utilisation": bool(util), "activity": activity is not None}}
 
 
 # ── 3. Forecast Agent ───────────────────────────────────────────────────────
@@ -561,9 +626,10 @@ def fallback_report(agents: dict, meta: dict) -> str:
 
 # ── orchestration ───────────────────────────────────────────────────────────
 def run_all(rows: list[dict], clusters: list[dict], warehouses: list[dict], util: dict, today: _dt.date,
-            now_ms: int, migration: dict | None = None) -> dict:
+            now_ms: int, migration: dict | None = None, activity: list[dict] | None = None,
+            wakers: dict | None = None) -> dict:
     mon = cost_monitor(rows, today)
-    opt = resource_optimizer(clusters, warehouses, rows, util, today, now_ms)
+    opt = resource_optimizer(clusters, warehouses, rows, util, today, now_ms, activity, wakers)
     fc = forecast_agent(rows, today)
     rca = rca_agent(rows, today)
     rec = recommendation_agent(mon, opt, fc, rca, migration)

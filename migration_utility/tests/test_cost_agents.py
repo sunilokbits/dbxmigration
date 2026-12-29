@@ -203,3 +203,45 @@ class TestBillingFallback(unittest.TestCase):
         with patch("routes.auth.get_current_user", return_value=USER):
             r = flask_app.app.test_client().post("/api/v1/no-such-endpoint", json={})
         self.assertEqual(r.status_code, 404)
+
+
+class TestAlwaysOn(unittest.TestCase):
+    def test_always_on_warehouse_endpoint_and_app(self):
+        act = [{"rtype": "warehouse", "rid": "w1", "product": "SQL", "hours": 168, "days": 7, "cost": 910.0},
+               {"rtype": "serving", "rid": "vs_ep", "product": "VECTOR_SEARCH", "hours": 168, "days": 7, "cost": 301.0},
+               {"rtype": "app", "rid": "myapp", "product": "APPS", "hours": 160, "days": 7, "cost": 112.0},
+               {"rtype": "warehouse", "rid": "w2", "product": "SQL", "hours": 30, "days": 7, "cost": 50.0}]
+        whs = [{"id": "w1", "name": "Starter", "auto_stop_mins": 10}, {"id": "w2", "name": "BI", "auto_stop_mins": 10}]
+        o = ca.resource_optimizer([], whs, [], {}, TODAY, 0, act, {"w1": "480 queries; top: 470× “SELECT ? FROM t” (app)"})
+        by = {f["resource"]: f for f in o["findings"]}
+        w = by["Starter"]
+        self.assertIn("Always on", w["issue"])
+        self.assertIn("kept awake by", w["evidence"])
+        self.assertAlmostEqual(w["savings_month"], 910 * 30 / 7 * 0.5, delta=1)   # needed ~12 of 24 h
+        self.assertEqual(w["severity"], "high")
+        self.assertIn("Vector Search", by["vs_ep"]["resource_type"])
+        self.assertIsNone(by["vs_ep"]["savings_month"])                          # can only be deleted, no % guess
+        self.assertIn("myapp", by)
+        self.assertNotIn("BI", by)                                               # 4 h/day is fine
+        self.assertEqual(o["always_on"], 3)
+        self.assertEqual(o["status"], "alert")
+
+    def test_activity_sql(self):
+        q = ca.activity_sql("1", "system.billing_by_principal.usage", False, 0.45)
+        self.assertIn("date_trunc('HOUR', u.usage_start_time)", q)
+        self.assertIn("usage_unit = 'DBU'", q)
+        self.assertNotIn("list_prices", q)
+
+    def test_waker_patterns_mask_literals(self):
+        import routes.finops as rf
+
+        class R:
+            status_code = 200
+            def json(self):
+                return {"res": [{"query_text": "SELECT * FROM cfg WHERE id = 42 AND pw = 'secret'", "user_name": "app"}] * 5}
+
+        with patch.object(rf.requests, "get", return_value=R()):
+            w = rf._warehouse_wakers("https://h", "t", ["w1"])
+        self.assertIn("5×", w["w1"])
+        self.assertNotIn("secret", w["w1"])
+        self.assertNotIn("42", w["w1"])
