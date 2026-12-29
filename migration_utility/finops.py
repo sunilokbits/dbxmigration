@@ -1139,6 +1139,28 @@ def silver_candidates(table_name: str, target_config, default_mapping: dict | No
     return res
 
 
+def target_scope(target_config, default_mapping: dict | None = None) -> tuple[set, set]:
+    """(catalogs, schemas) a job writes its Bronze/Silver tables to, lower-case; empty when unknown.
+    Used so a same-named table elsewhere in the metastore isn't taken for the migrated one."""
+    try:
+        tc = json.loads(target_config) if isinstance(target_config, str) else (target_config or {})
+    except ValueError:
+        tc = {}
+    lm = tc.get("layer_mapping") or default_mapping or {}
+    g = lambda layer, k: ((lm.get(layer) or {}).get(k) or "")
+    cats = {tc.get("bronze_catalog"), tc.get("silver_catalog"), g("bronze", "catalog"), g("silver", "catalog")}
+    schs = {tc.get("target_schema"), g("bronze", "schema"), g("silver", "schema"), g("landing", "schema")}
+    return ({str(c).lower() for c in cats if c}, {str(x).lower() for x in schs if x})
+
+
+def in_scope(fqn: str, scope: tuple[set, set]) -> bool:
+    cats, schs = scope
+    if not cats and not schs:
+        return True                                   # no target info: name match is all we have
+    parts = fqn.lower().split(".")
+    return len(parts) == 3 and (not cats or parts[0] in cats) and (not schs or parts[1] in schs)
+
+
 def attach_size(s: dict, sizes: dict, note: str = "", layer: str = "Silver", layers: dict | None = None) -> dict:
     """``sizes``: full_table -> bytes (Delta size). ``layers``: full_table -> "silver" | "bronze" | "other"."""
     t = s["totals"]

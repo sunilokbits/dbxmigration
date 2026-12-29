@@ -188,7 +188,9 @@ def _sizes(uc, wh, cat, sch, summary) -> None:
     def one(j):
         t = short(j)
         cands = [(f, "silver") for f in fo.silver_candidates(t, j.get("target_config"), default_lm)]
-        cands += [c for c in found.get(t.lower(), []) if c[0] not in {x for x, _ in cands}]
+        scope = fo.target_scope(j.get("target_config"), default_lm)
+        # Same-named tables elsewhere (e.g. an unrelated silver_data.it.shipments) are not this job's output.
+        cands += [c for c in found.get(t.lower(), []) if c[0] not in {x for x, _ in cands} and fo.in_scope(c[0], scope)]
         cands.sort(key=lambda c: {"silver": 0, "other": 1, "bronze": 2}[c[1]])
         for fqn, layer in cands:
             b = _table_bytes(uc, wh, fqn, errs)

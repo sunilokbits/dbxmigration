@@ -39,3 +39,13 @@ class TestRunDedupe(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSizeScope(unittest.TestCase):
+    def test_same_name_in_other_catalog_is_ignored(self):
+        tc = '{"bronze_catalog": "dbx_bronze", "silver_catalog": "dbx_silver", "target_schema": "snowflake"}'
+        sc = fo.target_scope(tc)
+        self.assertTrue(fo.in_scope("dbx_bronze.snowflake.shipments", sc))
+        self.assertTrue(fo.in_scope("dbx_silver.snowflake.shipments", sc))
+        self.assertFalse(fo.in_scope("silver_data.it.shipments", sc))
+        self.assertTrue(fo.in_scope("any.where.t", fo.target_scope(None)))
