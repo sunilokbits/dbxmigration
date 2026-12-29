@@ -3913,13 +3913,13 @@
         <span style="font-size:11px;color:var(--t4);">to</span>
         <input id="foTo" type="date" class="form-input" aria-label="To date" onchange="foCustomChanged()">
       </span>
-      <div class="fo-batch" id="foBatchWrap">
+      <div class="fo-batch" id="foBatchWrap" data-mig-only>
         <button type="button" class="fo-batch-btn" id="foBatchBtn" onclick="foToggleBatches(event)" aria-haspopup="true" title="Filter to one or more batches (groups of table jobs that ran in parallel)">Batches: <b>All</b> &#9662;</button>
         <div class="fo-batch-menu" id="foBatchMenu" role="menu"></div>
       </div>
-      <button class="btn btn-ghost btn-sm" onclick="foLoad(true)" title="Reload cost data for the selected period">&#8635; Refresh</button>
-      <button class="btn btn-ghost btn-sm" id="foExportBtn" onclick="foExportExcel()" title="Download this period's costs (summary, batches, every table, stages, daily spend) as an Excel file">&#11015; Download Excel</button>
-      <button class="btn btn-primary btn-sm" onclick="foAskGenie()">Ask Genie about costs</button>
+      <button class="btn btn-ghost btn-sm" onclick="foRefreshActive()" title="Reload cost data for the selected period">&#8635; Refresh</button>
+      <button class="btn btn-ghost btn-sm" id="foExportBtn" data-mig-only onclick="foExportExcel()" title="Download this period's costs (summary, batches, every table, stages, daily spend) as an Excel file">&#11015; Download Excel</button>
+      <button class="btn btn-primary btn-sm" data-mig-only onclick="foAskGenie()">Ask Genie about costs</button>
     </div>
   </div>
 
@@ -4055,6 +4055,7 @@
     <div class="co-kpis" id="coKpis"></div>
     <div class="co-roster" id="coRoster"></div>
     <div class="co-grid">
+      <div class="card fo-card co-sec co-wide" id="coSecSpend"><div class="co-sec-h"><span class="co-ic">$</span><div><div class="fo-h" style="margin:0;">Where the money went</div><div class="co-sub">Workspace spend in the selected period — by product, workload and SKU, with daily cost</div></div></div><div id="coSpend" class="co-body"><div class="fo-empty">Waiting for agents…</div></div></div>
       <div class="card fo-card co-sec" id="coSecMonitor"><div class="co-sec-h"><span class="co-ic">1</span><div><div class="fo-h" style="margin:0;">Cost Monitor</div><div class="co-sub">Detects spending anomalies — daily cost vs its trailing 14-day baseline, workload spikes and new spenders</div></div></div><div id="coMonitor" class="co-body"><div class="fo-empty">Waiting for agents…</div></div></div>
       <div class="card fo-card co-sec" id="coSecForecast"><div class="co-sec-h"><span class="co-ic">3</span><div><div class="fo-h" style="margin:0;">Forecast Agent</div><div class="co-sub">Predicts month-end and next-month DBU spend from trend and weekday seasonality</div></div></div><div id="coForecast" class="co-body"><div class="fo-empty">Waiting for agents…</div></div></div>
       <div class="card fo-card co-sec co-wide" id="coSecOptimizer"><div class="co-sec-h"><span class="co-ic">2</span><div><div class="fo-h" style="margin:0;">Resource Optimizer</div><div class="co-sub">Finds idle, oversized and never-terminating clusters and SQL warehouses, with estimated monthly savings</div></div></div><div id="coOptimizer" class="co-body"><div class="fo-empty">Waiting for agents…</div></div></div>
@@ -4949,7 +4950,7 @@
 <script src="/static/supplementary.js?v=47"></script>
 <script src="/static/validate.js?v=7"></script>
 <script src="/static/finops.js?v=7"></script>
-<script src="/static/cost-optimisation.js?v=4"></script>
+<script src="/static/cost-optimisation.js?v=5"></script>
 <script src="/static/job-diagnostics.js?v=4"></script>
 <script src="/static/failure-forecast.js?v=1"></script>
 <script src="/static/health-panels.js?v=1"></script>

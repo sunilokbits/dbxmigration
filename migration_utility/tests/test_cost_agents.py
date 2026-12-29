@@ -245,3 +245,45 @@ class TestAlwaysOn(unittest.TestCase):
         self.assertIn("5×", w["w1"])
         self.assertNotIn("secret", w["w1"])
         self.assertNotIn("42", w["w1"])
+
+
+class TestPeriod(unittest.TestCase):
+    def test_period_summary_breakdown(self):
+        rows = rows_for(days=20, extra_last_week=10.0)
+        p = ca.period_summary(rows, TODAY - dt.timedelta(days=6), TODAY, TODAY, "last 7 days")
+        self.assertEqual(p["days"], 7)
+        self.assertEqual(len(p["daily"]), 7)
+        want = sum(r["cost"] for r in rows if r["d"] >= (TODAY - dt.timedelta(days=6)).isoformat())
+        self.assertAlmostEqual(p["cost"], round(want, 2), places=2)
+        self.assertEqual({x["name"] for x in p["by_product"]}, {"JOBS", "SQL"})
+        self.assertAlmostEqual(sum(x["share"] for x in p["by_product"]), 100, delta=0.2)
+        self.assertTrue(p["includes_today"])
+        o = ca.run_all(rows, [], [], {}, TODAY, 0, period=(TODAY - dt.timedelta(days=6), TODAY, "last 7 days"))
+        self.assertEqual(o["totals"]["period_cost"], p["cost"])
+        self.assertEqual(o["period"]["label"], "last 7 days")
+
+    def test_window_resolution(self):
+        import routes.finops as rf
+        s, e, lab, hist = rf._opt_window({"kind": "preset", "days": 90}, TODAY)
+        self.assertEqual((s, e, lab, hist), (TODAY - dt.timedelta(days=89), TODAY, "last 90 days", 90))
+        s, e, lab, hist = rf._opt_window({"kind": "custom", "days": 0, "start": "2026-12-01", "end": "2027-02-01"}, TODAY)
+        self.assertEqual((s.isoformat(), e, hist), ("2026-12-01", TODAY, 60))
+        with patch.object(rf, "_migration_start", return_value=dt.date(2026, 11, 3)):
+            s, e, lab, hist = rf._opt_window({"kind": "preset", "days": 0}, TODAY)
+        self.assertEqual((s, lab), (dt.date(2026, 11, 3), "all time (migration to date)"))
+        with patch.object(rf, "_migration_start", return_value=None):
+            s, _, lab, hist = rf._opt_window({"kind": "preset", "days": 0}, TODAY)
+        self.assertEqual(hist, ca.MAX_HISTORY_DAYS)
+        self.assertIn("billing history", lab)
+
+    @patch("routes.auth.get_current_user", return_value=USER)
+    def test_route_passes_period(self, *_):
+        import app as flask_app
+        c = flask_app.app.test_client()
+        with patch("routes.finops.build_optimisation", return_value={"agents": {}}) as b:
+            c.get("/api/v1/finops/optimisation?days=7&dbu_price=0.5")
+            self.assertEqual(b.call_args[0][2]["days"], 7)
+            c.get("/api/v1/finops/optimisation?start=2026-12-01&end=2026-12-10")
+            self.assertEqual(b.call_args[0][2]["start"], "2026-12-01")
+            r = c.get("/api/v1/finops/optimisation?start=2026-12-01")
+            self.assertEqual(r.status_code, 400)

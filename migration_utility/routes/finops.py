@@ -524,12 +524,47 @@ def _migration_fallback_rows(notes: list) -> tuple[list, dict | None]:
     return rows, s
 
 
-def build_optimisation(fresh_after: float = 0.0, dbu_price: float | None = None) -> dict:
+def _migration_start(fresh_after: float = 0.0):
+    """First day a migration job ran (all-time Migration Costs), or None."""
+    import datetime as _dt
+    try:
+        s = build_summary(fo.parse_period({"days": 0}), "auto", fo.clean_assumptions({}), fresh_after)
+        dates = sorted(str(x.get("date"))[:10] for x in s.get("by_day", []) if x.get("date"))
+        return _dt.date.fromisoformat(dates[0]) if dates else None
+    except Exception as e:
+        logger.debug("Cost agents: migration start unavailable: %s", str(e)[:150])
+        return None
+
+
+def _opt_window(period: dict | None, today, fresh_after: float = 0.0):
+    """(start, end, label, history_days) for the selected FinOps period."""
+    import datetime as _dt
+    import cost_agents as ca
+    p = period or {"kind": "preset", "days": 30}
+    if p.get("kind") == "custom":
+        start, end = _dt.date.fromisoformat(p["start"]), _dt.date.fromisoformat(p["end"])
+        lab = f"{start.isoformat()} to {end.isoformat()}"
+    elif p.get("days"):
+        start, end, lab = today - _dt.timedelta(days=int(p["days"]) - 1), today, f"last {int(p['days'])} days"
+    else:
+        start, end = _migration_start(fresh_after), today
+        lab = "all time (migration to date)"
+        if start is None:
+            start, lab = today - _dt.timedelta(days=ca.MAX_HISTORY_DAYS - 1), "all time (available billing history)"
+    oldest = today - _dt.timedelta(days=ca.MAX_HISTORY_DAYS - 1)
+    start = max(start, oldest)
+    end = max(start, min(end, today))
+    return start, end, lab, max(ca.WINDOW_DAYS, (today - start).days + 1)
+
+
+def build_optimisation(fresh_after: float = 0.0, dbu_price: float | None = None, period: dict | None = None) -> dict:
     import datetime as _dt
     import cost_agents as ca
     host, token, cat, sch = _ctx()
     dbu_price = float(dbu_price or fo.DEFAULT_ASSUMPTIONS["dbu_price"])
-    key = ("optimisation", host, round(dbu_price, 4))
+    today = _dt.date.today()
+    p_start, p_end, p_label, hist = _opt_window(period, today, fresh_after)
+    key = ("optimisation", host, round(dbu_price, 4), p_start.isoformat(), p_end.isoformat(), p_label)
     hit = _cached(key, fresh_after)
     if hit:
         return hit
@@ -544,11 +579,11 @@ def build_optimisation(fresh_after: float = 0.0, dbu_price: float | None = None)
     for table, priced in ca.BILLING_SOURCES:
         try:
             try:
-                rows = _rows(uc, ca.billing_sql(ws, table=table, priced=priced, dbu_price=dbu_price), wh)
+                rows = _rows(uc, ca.billing_sql(ws, days=hist, table=table, priced=priced, dbu_price=dbu_price), wh)
             except Exception as e:
                 if "UNRESOLVED" not in str(e).upper() and "FIELD" not in str(e).upper():
                     raise
-                rows = _rows(uc, ca.billing_sql(ws, minimal=True, table=table, priced=priced, dbu_price=dbu_price), wh)
+                rows = _rows(uc, ca.billing_sql(ws, days=hist, minimal=True, table=table, priced=priced, dbu_price=dbu_price), wh)
             source = f"{table} (" + ("list price" if priced else f"DBUs × ${dbu_price:g}/DBU estimate") + ")"
             used = (table, priced)
             break
@@ -603,8 +638,8 @@ def build_optimisation(fresh_after: float = 0.0, dbu_price: float | None = None)
         except Exception as e:
             logger.debug("Cost agents: activity unavailable: %s", str(e)[:150])
     now = time.time()
-    out = ca.run_all(rows, _clusters(host, token), wh_list, util, _dt.date.today(), int(now * 1000), migration,
-                     activity, wakers)
+    out = ca.run_all(rows, _clusters(host, token), wh_list, util, today, int(now * 1000), migration,
+                     activity, wakers, (p_start, p_end, p_label))
     out.update({"source": source, "notes": notes, "rows": len(rows), "grant_sql": fo.GRANT_SQL + (
         "\n-- Cluster CPU / memory use (oversized-cluster detection)"
         "\nGRANT USE SCHEMA ON SCHEMA system.compute TO `<principal>`;"
@@ -628,9 +663,13 @@ def _dbu_price(src):
 @finops_bp.route("/finops/optimisation", methods=["GET"])
 @login_required
 def finops_optimisation():
-    """Run the six read-only cost agents. ?fresh=<epoch> forces a recompute."""
+    """Run the six read-only cost agents. ?days= | start=&end= picks the spend period; ?fresh=<epoch> recomputes."""
     try:
-        return _json({"success": True, **build_optimisation(_fresh(request.args), _dbu_price(request.args))})
+        period = fo.without_windows(fo.parse_period(request.args))
+    except ValueError as e:
+        return _json({"success": False, "error": str(e)}, 400)
+    try:
+        return _json({"success": True, **build_optimisation(_fresh(request.args), _dbu_price(request.args), period)})
     except Exception as e:
         logger.warning("Cost optimisation failed: %s", str(e)[:300])
         return _json({"success": False, "error": str(e)[:300]}, 500)
@@ -644,10 +683,12 @@ def finops_optimisation_report():
     import model_gateway
     d = request.get_json(silent=True) or {}
     try:
-        o = build_optimisation(_fresh(d), _dbu_price(d))
+        o = build_optimisation(_fresh(d), _dbu_price(d), fo.without_windows(fo.parse_period(d)))
     except Exception as e:
         return _json({"success": False, "error": str(e)[:300]}, 500)
-    meta = {"source": o["source"], "generated_at": o["generated_at"], "notes": o["notes"], "totals": o["totals"]}
+    per = o.get("period") or {}
+    meta = {"source": o["source"], "generated_at": o["generated_at"], "notes": o["notes"], "totals": o["totals"],
+            "period": {k: per.get(k) for k in ("label", "start", "end", "cost", "dbus", "by_product", "by_workload")}}
     q = str(d.get("question") or "").strip()[:800]
     models = model_gateway.chat_models()
     model = (d.get("model") or "").strip() or (models[0]["name"] if models else "databricks-claude-opus-5")

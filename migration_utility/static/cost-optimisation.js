@@ -31,11 +31,12 @@
     try{localStorage.setItem(TKEY,t);}catch(e){}
     $('foPaneMig').style.display=t==='mig'?'':'none';
     $('foPaneOpt').style.display=t==='opt'?'':'none';
-    if($('foMigTools'))$('foMigTools').style.display=t==='mig'?'flex':'none';
+    if($('foMigTools'))[].forEach.call($('foMigTools').querySelectorAll('[data-mig-only]'),function(el){el.style.display=t==='mig'?'':'none';});
     $('foTabMig').classList.toggle('on',t==='mig');$('foTabOpt').classList.toggle('on',t==='opt');
     $('foTabMig').setAttribute('aria-selected',t==='mig');$('foTabOpt').setAttribute('aria-selected',t==='opt');
     if($('foCrumb'))$('foCrumb').textContent=t==='opt'?'Cost Optimisation':'Migration Costs';
-    if(t==='opt'&&!state.data&&!state.loading)window.coLoad();
+    hookRange('foRangeChanged');hookRange('foCustomChanged');
+    if(t==='opt'&&!state.loading&&(!state.data||state.perKey!==JSON.stringify(period())))window.coLoad();
   };
 
   /* ── load ─────────────────────────────────────────────────────────── */
@@ -44,14 +45,29 @@
     if(refresh)state.fresh=Date.now()/1000;
     $('coKpis').innerHTML='<div class="fo-empty" style="grid-column:1/-1;">Six agents are analysing your workspace…</div>';
     $('coRoster').innerHTML=AGENTS.map(function(a){return tile(a,{status:'run',headline:'Working…'});}).join('');
-    var q='?dbu_price='+price()+(state.fresh?'&fresh='+state.fresh:'');
+    var per=period();
+    if(!per){state.loading=false;banner('warn','Pick both dates for the custom range.');return;}
+    var q='?'+new URLSearchParams(Object.assign({dbu_price:price()},per,state.fresh?{fresh:state.fresh}:{})).toString();
     fetch('/api/v1/finops/optimisation'+q,{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
       if(!d.success){$('coKpis').innerHTML='';banner('err',esc(d.error||'The agents could not run.'));$('coRoster').innerHTML='';return;}
-      state.data=d;render();
+      state.data=d;state.perKey=JSON.stringify(per);render();
     }).catch(function(e){banner('err',esc(e.message||e));}).then(function(){state.loading=false;});
     loadModels();
   };
 
+  /* Period: the same dropdown as Migration Costs (shared selection). */
+  function period(){
+    var v=$('foDays')?$('foDays').value:'30';
+    if(v==='custom'){var f=$('foFrom').value,t=$('foTo').value;return f&&t?{start:f,end:t}:null;}
+    return {days:v};
+  }
+  function curTab(){try{return localStorage.getItem(TKEY)==='opt'?'opt':'mig';}catch(e){return 'mig';}}
+  window.foRefreshActive=function(){if(curTab()==='opt')window.coLoad(true);else window.foLoad(true);};
+  function hookRange(name){
+    var orig=window[name];if(typeof orig!=='function'||orig.__co)return;
+    var w=function(){var r=orig.apply(this,arguments);if(curTab()==='opt'&&period()){state.data=null;window.coLoad();}return r;};
+    w.__co=true;window[name]=w;
+  }
   function banner(kind,html){var b=$('coBanner');if(!html){b.style.display='none';return;}b.className='fo-banner '+(kind||'');b.innerHTML=html;b.style.display='';}
 
   function render(){
@@ -62,7 +78,8 @@
     var k=function(l,v,s,cls){return '<div class="kpi-card '+cls+'"><div class="kpi-label">'+l+'</div><div class="kpi-value">'+v+'</div><div class="kpi-sub">'+(s||'')+'</div></div>';};
     var f=a.forecast||{};
     $('coKpis').innerHTML=
-      k('Last 30 days spend',money(t.cost_30d),(t.dbus_30d!=null?Number(t.dbus_30d).toLocaleString()+' DBUs':''),'kpi-green')
+      k('Spend · '+esc(cap((d.period||{}).label||'last 30 days')),money(t.period_cost!=null?t.period_cost:t.cost_30d),
+        d.period?esc(d.period.start+' → '+d.period.end)+' · '+Number(d.period.dbus||0).toLocaleString()+' DBUs'+(d.period.includes_today?' · today so far':''):'','kpi-green')
       +k('Month-end forecast',money(f.month_end_cost),f.low!=null?'80%: '+money(f.low)+' – '+money(f.high):'','kpi-purple')
       +k('Week over week',pct(t.wow_pct),a.rca.delta!=null?money(a.rca.delta)+' vs prior 7 days':'',t.wow_pct>10?'kpi-red':'kpi-blue')
       +k('Anomalies (14 days)',t.anomalies||0,a.monitor.typical_daily!=null?'typical day '+money(a.monitor.typical_daily):'',t.anomalies?'kpi-red':'kpi-teal')
@@ -72,7 +89,7 @@
       var ag=x.id==='report'?{status:state.report?'ok':'info',headline:state.report?'Report ready':'Generates the executive report on demand'}:a[x.id];
       return tile(x,ag);
     }).join('');
-    renderMonitor(a.monitor);renderForecast(a.forecast);renderOptimizer(a.optimizer);renderRca(a.rca);renderRecs(a.recommend);
+    renderSpend(d.period);renderMonitor(a.monitor);renderForecast(a.forecast);renderOptimizer(a.optimizer);renderRca(a.rca);renderRecs(a.recommend);
   }
   function tile(x,ag){
     return '<button class="co-agent '+st(ag&&ag.status)+'" onclick="coGo(\''+x.sec+'\')" title="Go to '+esc(x.name)+'">'
@@ -165,6 +182,25 @@
     $('coRca').innerHTML=h;
   }
 
+  function cap(x){x=String(x||'');return x.charAt(0).toUpperCase()+x.slice(1);}
+  window.coSpendDim=function(x){state.spendDim=x;renderSpend(state.data&&state.data.period);};
+  function renderSpend(p){
+    if(!p){$('coSpend').innerHTML=empty('No spend data.');return;}
+    var dim=state.spendDim||'Product',key={Product:'by_product',Workload:'by_workload',SKU:'by_sku'}[dim];
+    var h='<div class="co-head is-info">'+dot('info')+money(p.cost)+' over '+p.days+' day'+(p.days===1?'':'s')+' ('+esc(p.start)+' → '+esc(p.end)+') · ~'+money(p.per_day)+'/day · '+Number(p.dbus||0).toLocaleString()+' DBUs</div>';
+    var ds=p.daily||[],mx=Math.max.apply(null,ds.map(function(x){return x.cost||0;}).concat([0.01])),W=Math.max(ds.length,1);
+    h+='<div class="co-rca"><div><div class="co-mini-h">Daily cost</div><svg viewBox="0 0 '+(W*10)+' 120" preserveAspectRatio="none" style="width:100%;height:140px;">'
+      +ds.map(function(x,i){var bh=Math.max(0.5,110*(x.cost||0)/mx);return '<rect x="'+(i*10+1)+'" y="'+(115-bh)+'" width="8" height="'+bh+'" fill="var(--purple,#8b5cf6)" opacity=".75"><title>'+esc(x.date)+': '+money(x.cost)+'</title></rect>';}).join('')
+      +'</svg><div class="co-dim" style="display:flex;justify-content:space-between;"><span>'+esc(p.start)+'</span><span>max '+money(mx)+'</span><span>'+esc(p.end)+'</span></div></div><div>';
+    h+='<div class="co-seg">'+['Product','Workload','SKU'].map(function(x){return '<button class="'+(dim===x?'on':'')+'" onclick="coSpendDim(\''+x+'\')">'+x+'</button>';}).join('')+'</div>';
+    var rows=p[key]||[];
+    h+=rows.length?'<table class="co-t"><thead><tr><th>'+dim+'</th><th class="co-num">DBUs</th><th class="co-num">Cost</th><th>Share</th></tr></thead><tbody>'
+      +rows.map(function(x){return '<tr><td>'+esc(x.name)+'</td><td class="co-num co-dim">'+Number(x.dbus||0).toLocaleString()+'</td><td class="co-num">'+money(x.cost)+'</td><td style="width:110px;"><div class="co-share"><span class="up" style="width:'+Math.min(100,x.share||0)+'%"></span></div><span class="co-dim">'+(x.share!=null?x.share+'%':'')+'</span></td></tr>';}).join('')
+      +'</tbody></table>':empty('No spend in this period.');
+    h+='</div></div>';
+    $('coSpend').innerHTML=h;
+  }
+
   /* ── 5. Recommendations ──────────────────────────────────────────── */
   function renderRecs(r){
     var recs=r.recommendations||[];
@@ -195,7 +231,7 @@
     try{if(model)localStorage.setItem(MKEY,model);}catch(e){}
     if(btn){btn.disabled=true;btn.textContent='Reporting Agent writing…';}
     var box=$('coReport');if(!question)box.innerHTML='<div class="fo-empty">Reading the five agents’ findings and writing the report…</div>';
-    fetch('/api/v1/finops/optimisation/report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:model,question:question,fresh:state.fresh||0,dbu_price:price()})})
+    fetch('/api/v1/finops/optimisation/report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({model:model,question:question,fresh:state.fresh||0,dbu_price:price()},period()||{}))})
       .then(function(r){return r.json();}).then(function(d){
         if(!d.success){box.innerHTML='<div class="fo-empty">'+esc(d.error||'Could not write the report')+'</div>';return;}
         state.report=d.report;

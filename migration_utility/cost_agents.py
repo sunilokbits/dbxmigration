@@ -25,6 +25,7 @@ from collections import defaultdict
 from statistics import median
 
 WINDOW_DAYS = 60
+MAX_HISTORY_DAYS = 400      # system.billing keeps ~365 days
 
 
 # ── SQL ─────────────────────────────────────────────────────────────────────
@@ -50,7 +51,7 @@ def billing_sql(workspace_id: str, days: int = WINDOW_DAYS, minimal: bool = Fals
     ``priced``: cost from system.billing.list_prices; otherwise DBUs × ``dbu_price`` (an estimate)."""
     if not _TABLE.match(table):
         raise ValueError("invalid billing table")
-    days = max(14, min(int(days), 180))
+    days = max(14, min(int(days), MAX_HISTORY_DAYS))
     price = max(0.01, min(float(dbu_price), 100.0))
     name = "CAST(NULL AS STRING)" if minimal else "MAX(COALESCE(u.usage_metadata.job_name, u.usage_metadata.endpoint_name))"
     ep = "" if minimal else "WHEN u.usage_metadata.endpoint_name IS NOT NULL THEN 'serving' "
@@ -209,6 +210,35 @@ def _group(rows, fn) -> dict:
         g[k]["cost"] += _f(r.get("cost"))
         g[k]["dbus"] += _f(r.get("dbus"))
     return g
+
+
+def period_summary(rows: list[dict], start: _dt.date, end: _dt.date, today: _dt.date, label_: str = "") -> dict:
+    """Spend in the selected period, and where it went (product / workload / SKU / day)."""
+    end = min(end, today)
+    cur = _window(rows, start, end)
+    cost, dbus = _sum(cur), _sum(cur, "dbus")
+    days = max(1, (end - start).days + 1)
+    names = {(r.get("wtype"), r.get("wid")): label(r) for r in rows}
+
+    def top(fn, namer=lambda k: k, n=12):
+        g = _group(cur, fn)
+        out = [{"name": namer(k), "cost": _r(v["cost"]), "dbus": _r(v["dbus"], 1),
+                "share": _r(100 * v["cost"] / cost, 1) if cost else None} for k, v in g.items() if v["cost"] >= 0.005]
+        return sorted(out, key=lambda x: -x["cost"])[:n]
+
+    by_day = defaultdict(float)
+    for r in cur:
+        by_day[str(r["d"])[:10]] += _f(r.get("cost"))
+    series, d = [], start
+    while d <= end:
+        series.append({"date": d.isoformat(), "cost": _r(by_day.get(d.isoformat(), 0.0))})
+        d += _dt.timedelta(days=1)
+    return {"label": label_ or f"{start.isoformat()} to {end.isoformat()}", "start": start.isoformat(),
+            "end": end.isoformat(), "days": days, "cost": _r(cost), "dbus": _r(dbus, 1),
+            "per_day": _r(cost / days), "includes_today": end >= today,
+            "by_product": top(lambda r: r.get("product") or "OTHER"),
+            "by_workload": top(lambda r: (r.get("wtype"), r.get("wid")), lambda k: names.get(k, str(k))),
+            "by_sku": top(lambda r: r.get("sku") or ""), "daily": series}
 
 
 # ── 1. Cost Monitor ─────────────────────────────────────────────────────────
@@ -627,14 +657,18 @@ def fallback_report(agents: dict, meta: dict) -> str:
 # ── orchestration ───────────────────────────────────────────────────────────
 def run_all(rows: list[dict], clusters: list[dict], warehouses: list[dict], util: dict, today: _dt.date,
             now_ms: int, migration: dict | None = None, activity: list[dict] | None = None,
-            wakers: dict | None = None) -> dict:
+            wakers: dict | None = None, period: tuple | None = None) -> dict:
     mon = cost_monitor(rows, today)
     opt = resource_optimizer(clusters, warehouses, rows, util, today, now_ms, activity, wakers)
     fc = forecast_agent(rows, today)
     rca = rca_agent(rows, today)
     rec = recommendation_agent(mon, opt, fc, rca, migration)
-    last30 = _window(rows, today - _dt.timedelta(days=30), today)
+    last30 = _window(rows, today - _dt.timedelta(days=29), today)
+    ps, pe, pl = period or (today - _dt.timedelta(days=29), today, "last 30 days")
+    per = period_summary(rows, ps, pe, today, pl)
     return {"agents": {"monitor": mon, "optimizer": opt, "forecast": fc, "rca": rca, "recommend": rec},
+            "period": per,
             "totals": {"cost_30d": _r(_sum(last30)), "dbus_30d": _r(_sum(last30, "dbus"), 1),
                        "savings_month": rec["savings_month"], "anomalies": len(mon["anomalies"]),
-                       "month_end": fc.get("month_end_cost"), "wow_pct": rca.get("pct")}}
+                       "month_end": fc.get("month_end_cost"), "wow_pct": rca.get("pct"),
+                       "period_cost": per["cost"], "period_dbus": per["dbus"]}}
