@@ -6,7 +6,7 @@
 <title>SQL → Databricks Migration Studio</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/main.css?v=66">
+<link rel="stylesheet" href="/static/main.css?v=69">
 <link rel="stylesheet" href="/static/supplementary.css?v=50">
 <link rel="stylesheet" href="/static/analytics.css?v=4">
 <style>
@@ -3897,9 +3897,9 @@
     <div style="font-size:11px;color:var(--t4);">
       <a href="#" onclick="switchTab('wf-dashboard',G('nav-wf-dashboard'));return false;" style="color:var(--t4);text-decoration:none;">Workflow Manager</a>
       <span style="margin:0 4px;">/</span>
-      <span style="color:var(--t1);font-weight:600;">FinOps — Migration Costs</span>
+      <span style="color:var(--t1);font-weight:600;">FinOps — <span id="foCrumb">Migration Costs</span></span>
     </div>
-    <div style="margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    <div id="foMigTools" style="margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
       <select id="foDays" class="form-select" style="width:auto;font-size:12px;padding:5px 28px 5px 10px;" onchange="foRangeChanged()" aria-label="Period">
         <option value="7">Last 7 days</option>
         <option value="30">Last 30 days</option>
@@ -3923,6 +3923,13 @@
     </div>
   </div>
 
+  <div class="fo-tabs" role="tablist" aria-label="FinOps views">
+    <button class="fo-tab on" role="tab" id="foTabMig" aria-selected="true" onclick="foTab('mig')">
+      <svg viewBox="0 0 24 24"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 000 7h5a3.5 3.5 0 010 7H6"/></svg>Migration Costs</button>
+    <button class="fo-tab" role="tab" id="foTabOpt" aria-selected="false" onclick="foTab('opt')">
+      <svg viewBox="0 0 24 24"><path d="M12 2l2.4 4.9 5.4.8-3.9 3.8.9 5.4L12 14.4 7.2 16.9l.9-5.4L4.2 7.7l5.4-.8z"/></svg>Cost Optimisation <span class="fo-tab-badge">6 AI agents</span></button>
+  </div>
+  <div id="foPaneMig">
   <div id="foBanner" class="fo-banner" style="display:none;"></div>
 
   <div class="fo-kpis">
@@ -4028,6 +4035,47 @@
       <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--t2);">How to switch to actual billing data</summary>
       <div style="font-size:11px;color:var(--t3);margin:6px 0;">Ask a metastore admin to run the following, then refresh this page:</div>
       <pre id="foGrantSql" class="fo-pre"></pre>
+    </details>
+  </div>
+  </div><!-- /foPaneMig -->
+
+  <!-- ══ Cost Optimisation: six read-only agents ══ -->
+  <div id="foPaneOpt" style="display:none;">
+    <div class="co-hero">
+      <div>
+        <div class="co-hero-t">Cost Optimisation — six FinOps agents</div>
+        <div class="co-hero-s">Read-only: agents analyse workspace billing, clusters and SQL warehouses and only <b>recommend</b> — nothing is changed. Savings are estimates.</div>
+      </div>
+      <div class="co-hero-r">
+        <span id="coSource" class="co-src"></span>
+        <button class="btn btn-ghost btn-sm" onclick="coLoad(true)" title="Re-run all six agents">&#8635; Re-run agents</button>
+      </div>
+    </div>
+    <div id="coBanner" class="fo-banner" style="display:none;"></div>
+    <div class="co-kpis" id="coKpis"></div>
+    <div class="co-roster" id="coRoster"></div>
+    <div class="co-grid">
+      <div class="card fo-card co-sec" id="coSecMonitor"><div class="co-sec-h"><span class="co-ic">1</span><div><div class="fo-h" style="margin:0;">Cost Monitor</div><div class="co-sub">Detects spending anomalies — daily cost vs its trailing 14-day baseline, workload spikes and new spenders</div></div></div><div id="coMonitor" class="co-body"><div class="fo-empty">Waiting for agents…</div></div></div>
+      <div class="card fo-card co-sec" id="coSecForecast"><div class="co-sec-h"><span class="co-ic">3</span><div><div class="fo-h" style="margin:0;">Forecast Agent</div><div class="co-sub">Predicts month-end and next-month DBU spend from trend and weekday seasonality</div></div></div><div id="coForecast" class="co-body"><div class="fo-empty">Waiting for agents…</div></div></div>
+      <div class="card fo-card co-sec co-wide" id="coSecOptimizer"><div class="co-sec-h"><span class="co-ic">2</span><div><div class="fo-h" style="margin:0;">Resource Optimizer</div><div class="co-sub">Finds idle, oversized and never-terminating clusters and SQL warehouses, with estimated monthly savings</div></div></div><div id="coOptimizer" class="co-body"><div class="fo-empty">Waiting for agents…</div></div></div>
+      <div class="card fo-card co-sec co-wide" id="coSecRca"><div class="co-sec-h"><span class="co-ic">4</span><div><div class="fo-h" style="margin:0;">RCA Agent</div><div class="co-sub">Explains why cost moved — last 7 days vs the 7 before, by product, workload and SKU, usage vs price</div></div></div><div id="coRca" class="co-body"><div class="fo-empty">Waiting for agents…</div></div></div>
+      <div class="card fo-card co-sec co-wide" id="coSecRecommend"><div class="co-sec-h"><span class="co-ic">5</span><div><div class="fo-h" style="margin:0;">Recommendation Agent</div><div class="co-sub">Merges every agent's findings and ranks them by estimated saving ÷ effort</div></div></div><div id="coRecommend" class="co-body"><div class="fo-empty">Waiting for agents…</div></div></div>
+      <div class="card fo-card co-sec co-wide" id="coSecReport"><div class="co-sec-h"><span class="co-ic">6</span><div><div class="fo-h" style="margin:0;">Reporting Agent</div><div class="co-sub">Writes an executive cost report from the other five agents</div></div>
+        <div class="co-sec-r"><select id="coModel" class="form-select" style="width:auto;font-size:12px;" aria-label="AI model"><option value="">Loading models…</option></select>
+        <button class="btn btn-primary btn-sm" id="coReportBtn" onclick="coReport()">Generate executive report</button></div></div>
+        <div id="coReport" class="co-body"><div class="fo-empty">Generate a report to share with leadership — it uses the numbers above.</div></div>
+        <div id="coReportTools" class="co-report-tools" style="display:none;">
+          <input id="coAsk" class="form-input" placeholder="Ask the agents, e.g. “what saves the most this month with the least effort?”" onkeydown="if(event.key==='Enter')coReport(this.value)">
+          <button class="btn btn-ghost btn-sm" onclick="coReport(document.getElementById('coAsk').value)">Ask</button>
+          <button class="btn btn-ghost btn-sm" onclick="coCopyReport()">Copy</button>
+          <button class="btn btn-ghost btn-sm" onclick="coDownloadReport()">&#11015; Download .md</button>
+        </div>
+      </div>
+    </div>
+    <details id="coGrant" style="margin-top:10px;display:none;" class="card fo-card">
+      <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--t2);">How to give the agents full workspace billing and utilisation data</summary>
+      <div style="font-size:11px;color:var(--t3);margin:6px 0;">Ask a metastore admin to run the following for the app's service principal, then re-run the agents:</div>
+      <pre id="coGrantSql" class="fo-pre"></pre>
     </details>
   </div>
 </div>
@@ -4901,7 +4949,8 @@
 <script src="/static/supplementary.js?v=47"></script>
 <script src="/static/validate.js?v=7"></script>
 <script src="/static/finops.js?v=7"></script>
-<script src="/static/job-diagnostics.js?v=3"></script>
+<script src="/static/cost-optimisation.js?v=2"></script>
+<script src="/static/job-diagnostics.js?v=4"></script>
 <script src="/static/failure-forecast.js?v=1"></script>
 <script src="/static/health-panels.js?v=1"></script>
 <script src="/static/preflight.js?v=1"></script>

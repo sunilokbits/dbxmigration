@@ -463,3 +463,123 @@ def finops_ask():
         answer, used = fo.fallback_answer(q, s), None
     return _json({"success": True, "handled": True, "answer": answer, "mode": s["mode"],
                   "model": used, "totals": s["totals"], "period": s["period"], "period_label": s["period_label"]})
+
+
+# ── Cost Optimisation: six read-only agents ─────────────────────────────────
+def _clusters(host, token) -> list:
+    try:
+        r = requests.get(f"{host}/api/2.1/clusters/list", headers={"Authorization": f"Bearer {token}"},
+                         params={"page_size": 200}, timeout=20)
+        if r.status_code != 200:
+            r = requests.get(f"{host}/api/2.0/clusters/list", headers={"Authorization": f"Bearer {token}"}, timeout=20)
+        return r.json().get("clusters", []) if r.status_code == 200 else []
+    except Exception as e:
+        logger.debug("Cost agents: clusters list failed: %s", str(e)[:150])
+        return []
+
+
+def _migration_fallback_rows(notes: list) -> tuple[list, dict | None]:
+    """Without system.billing, feed the agents the migration estimate so they still work (clearly labelled)."""
+    try:
+        s = build_summary(fo.parse_period({"days": 60}), "auto", fo.clean_assumptions({}))
+    except Exception as e:
+        notes.append(f"Migration cost estimate unavailable too: {str(e)[:150]}")
+        return [], None
+    price = (s.get("assumptions") or {}).get("dbu_price") or fo.DEFAULT_ASSUMPTIONS["dbu_price"]
+    rows = [{"d": x["date"], "product": "MIGRATION (estimate)", "sku": "estimate", "wtype": "job",
+             "wid": "migration", "wname": "Migration Studio jobs", "cluster_id": None,
+             "cost": x["cost"], "dbus": (x["cost"] or 0) / price} for x in s.get("by_day", [])]
+    return rows, s
+
+
+def build_optimisation(fresh_after: float = 0.0) -> dict:
+    import datetime as _dt
+    import cost_agents as ca
+    host, token, cat, sch = _ctx()
+    key = ("optimisation", host)
+    hit = _cached(key, fresh_after)
+    if hit:
+        return hit
+    uc = UnityCatalogExecutor(host, token, cat, sch)
+    wh_list = uc.list_warehouses().get("warehouses", [])
+    wh = next((w["id"] for w in wh_list if w.get("state") == "RUNNING"), None) or (wh_list[0]["id"] if wh_list else None)
+    if not wh:
+        raise RuntimeError("No SQL warehouse available.")
+    notes, source, migration = [], "system.billing.usage (workspace, list price)", None
+    ws = fo.workspace_id_from_host(host)
+    try:
+        try:
+            rows = _rows(uc, ca.billing_sql(ws), wh)
+        except Exception as e:
+            if "UNRESOLVED" in str(e).upper() or "FIELD" in str(e).upper():
+                rows = _rows(uc, ca.billing_sql(ws, minimal=True), wh)
+            else:
+                raise
+    except Exception as e:
+        notes.append("Workspace billing (system.billing) is not readable — agents are using the migration "
+                     f"cost estimate instead. {str(e)[:160]}")
+        source = "migration estimate (wf_run_history)"
+        rows, migration = _migration_fallback_rows(notes)
+    util = {}
+    try:
+        for r in _rows(uc, ca.UTILIZATION_SQL, wh):
+            util[r.get("cluster_id")] = {"cpu": float(r["cpu"]) if r.get("cpu") is not None else None,
+                                         "mem": float(r["mem"]) if r.get("mem") is not None else None,
+                                         "samples": int(r.get("samples") or 0)}
+    except Exception as e:
+        notes.append("Cluster utilisation (system.compute.node_timeline) not readable — oversizing is judged "
+                     "from configuration only.")
+        logger.debug("Cost agents: utilisation unavailable: %s", str(e)[:150])
+    if migration is None:
+        try:
+            migration = build_summary(fo.parse_period({"days": 30}), "auto", fo.clean_assumptions({}), fresh_after)
+        except Exception:
+            migration = None
+    now = time.time()
+    out = ca.run_all(rows, _clusters(host, token), wh_list, util, _dt.date.today(), int(now * 1000), migration)
+    out.update({"source": source, "notes": notes, "rows": len(rows), "grant_sql": fo.GRANT_SQL + (
+        "\nGRANT SELECT ON TABLE system.compute.node_timeline TO `<principal>`;"),
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "cached_at": now,
+        "read_only": True})
+    _CACHE[key] = (now, out)
+    return out
+
+
+@finops_bp.route("/finops/optimisation", methods=["GET"])
+@login_required
+def finops_optimisation():
+    """Run the six read-only cost agents. ?fresh=<epoch> forces a recompute."""
+    try:
+        return _json({"success": True, **build_optimisation(_fresh(request.args))})
+    except Exception as e:
+        logger.warning("Cost optimisation failed: %s", str(e)[:300])
+        return _json({"success": False, "error": str(e)[:300]}, 500)
+
+
+@finops_bp.route("/finops/optimisation/report", methods=["POST"])
+@login_required
+def finops_optimisation_report():
+    """Reporting Agent: executive cost report from the other five agents (AI, deterministic fallback)."""
+    import cost_agents as ca
+    import model_gateway
+    d = request.get_json(silent=True) or {}
+    try:
+        o = build_optimisation(_fresh(d))
+    except Exception as e:
+        return _json({"success": False, "error": str(e)[:300]}, 500)
+    meta = {"source": o["source"], "generated_at": o["generated_at"], "notes": o["notes"], "totals": o["totals"]}
+    q = str(d.get("question") or "").strip()[:800]
+    models = model_gateway.chat_models()
+    model = (d.get("model") or "").strip() or (models[0]["name"] if models else "databricks-claude-opus-5")
+    user = ca.report_context(o["agents"], meta) + (f"\n\nThe reader asks: {q}\nAnswer it after the report." if q else "")
+    try:
+        out = model_gateway.invoke(model, {"messages": [{"role": "system", "content": ca.REPORT_SYSTEM},
+                                                        {"role": "user", "content": user}],
+                                           "max_tokens": 1800, "temperature": 0.2}, feature="cost_report", timeout=120)
+        return _json({"success": True, "report": out["text"], "ai": True, "model": out["endpoint"],
+                      "model_display": model_gateway.display_name(out["endpoint"]), "note": out.get("note", ""),
+                      "tokens": (out.get("usage") or {}).get("total_tokens")})
+    except (ValueError, model_gateway.ModelError) as e:
+        logger.info("Cost report: model unavailable (%s), using deterministic report", str(e)[:150])
+        return _json({"success": True, "report": ca.fallback_report(o["agents"], meta), "ai": False,
+                      "note": "AI model unavailable — showing the rule-based report."})

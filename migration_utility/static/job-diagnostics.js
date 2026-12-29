@@ -242,13 +242,21 @@
     }).catch(function(){models=[];}).then(function(){loadModels.busy=false;});
   }
   function md(t){
-    var out=[],code=false,buf=[],list=null;
-    var inline=function(x){return esc(x).replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+)\*\*/g,'<b>$1</b>');};
-    var close=function(){if(list){out.push('</'+list+'>');list=null;}};
+    var out=[],code=false,buf=[],list=null,tbl=null;
+    var inline=function(x){return esc(x).replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+)\*\*/g,'<b>$1</b>').replace(/(^|\s)_([^_]+)_(?=\s|$|[.,;:])/g,'$1<i>$2</i>');};
+    var cells=function(l){return l.trim().replace(/^\|/,'').replace(/\|$/,'').split('|').map(function(c){return c.trim();});};
+    var closeT=function(){if(!tbl)return;var h=tbl[0],rows=tbl.slice(1);
+      out.push('<table class="jd-md-t"><thead><tr>'+h.map(function(c){return '<th>'+inline(c)+'</th>';}).join('')+'</tr></thead><tbody>'
+        +rows.map(function(r){return '<tr>'+r.map(function(c){return '<td>'+inline(c)+'</td>';}).join('')+'</tr>';}).join('')+'</tbody></table>');tbl=null;};
+    var close=function(){if(list){out.push('</'+list+'>');list=null;}closeT();};
     String(t||'').split(/\r?\n/).forEach(function(line){
       if(/^```/.test(line)){if(code){out.push('<pre class="jd-code">'+esc(buf.join('\n'))+'</pre>');buf=[];code=false;}else{close();code=true;}return;}
       if(code){buf.push(line);return;}
       var m;
+      if(/^\s*\|.*\|\s*$/.test(line)){if(list){out.push('</'+list+'>');list=null;}
+        if(/^\s*\|?\s*:?-{2,}/.test(line.replace(/\|/g,'|')) && /^[\s|:-]+$/.test(line))return;
+        (tbl=tbl||[]).push(cells(line));return;}
+      closeT();
       if((m=line.match(/^#{1,4}\s+(.*)/))){close();out.push('<div class="jd-md-h">'+inline(m[1])+'</div>');return;}
       if((m=line.match(/^\s*[-*]\s+(.*)/))){if(list!=='ul'){close();out.push('<ul>');list='ul';}out.push('<li>'+inline(m[1])+'</li>');return;}
       if((m=line.match(/^\s*\d+[.)]\s+(.*)/))){if(list!=='ol'){close();out.push('<ol>');list='ol';}out.push('<li>'+inline(m[1])+'</li>');return;}
