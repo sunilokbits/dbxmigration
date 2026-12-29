@@ -247,6 +247,24 @@ class TestAlwaysOn(unittest.TestCase):
         self.assertNotIn("42", w["w1"])
 
 
+    def test_waker_redacted_text_uses_type_error_and_cadence(self):
+        import routes.finops as rf
+        qs = [{"query_text": "<REDACTED>", "statement_type": "SELECT", "user_name": "app@x", "status": "FAILED",
+               "error_message": "[TABLE_OR_VIEW_NOT_FOUND] `c`.`s`.`wf_scheduler_config` at pos 14",
+               "query_start_time_ms": 1_000_000 + i * 60_000} for i in range(6)]
+
+        class R:
+            status_code = 200
+            def json(self):
+                return {"res": qs}
+
+        with patch.object(rf.requests, "get", return_value=R()):
+            w = rf._warehouse_wakers("https://h", "t", ["w1"])["w1"]
+        self.assertIn("SELECT statement (text hidden by Databricks)", w)
+        self.assertIn("failing: [TABLE_OR_VIEW_NOT_FOUND]", w)
+        self.assertIn("about every 60 s", w)
+        self.assertNotIn(" 14", w)
+
 class TestPeriod(unittest.TestCase):
     def test_period_summary_breakdown(self):
         rows = rows_for(days=20, extra_last_week=10.0)

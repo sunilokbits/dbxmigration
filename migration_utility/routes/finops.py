@@ -481,6 +481,39 @@ def _clusters(host, token) -> list:
 _LIT = re.compile(r"'(?:[^']|'')*'|\b\d+(?:\.\d+)?\b")
 
 
+def _waker_key(q: dict) -> tuple:
+    """What a query is, without data values: masked text (or statement type when the text is redacted),
+    who ran it, the client that sent it, and a masked error."""
+    txt = " ".join(str(q.get("query_text") or "").split())
+    pat = "" if (not txt or "REDACTED" in txt.upper()) else _LIT.sub("?", txt)[:90]
+    kind = str(q.get("statement_type") or "").upper()
+    who = q.get("executed_as_user_name") or q.get("user_name") or "?"
+    src = q.get("query_source") if isinstance(q.get("query_source"), dict) else {}
+    client = q.get("client_application") or ", ".join(sorted(k for k, v in src.items() if v))[:60]
+    err = _LIT.sub("?", " ".join(str(q.get("error_message") or "").split()))[:80]
+    return (pat, kind, who, client, str(q.get("status") or "").upper(), err)
+
+
+def _waker_label(k: tuple) -> str:
+    pat, kind, who, client, status, err = k
+    s = f"“{pat}”" if pat else (f"{kind} statement (text hidden by Databricks)" if kind else "query (text hidden)")
+    s += f" by {who}"
+    if client:
+        s += f" via {client}"
+    if status == "FAILED":
+        s += f", failing: {err}" if err else ", failing"
+    return s
+
+
+def _cadence(ms: list | None) -> str:
+    if not ms or len(ms) < 3:
+        return ""
+    ms = sorted(ms)
+    gaps = sorted(b - a for a, b in zip(ms, ms[1:]))
+    g = gaps[len(gaps) // 2] / 1000
+    return f", about every {g:.0f} s" if g < 120 else f", about every {g / 60:.0f} min"
+
+
 def _warehouse_wakers(host, token, warehouse_ids, hours: int = 24) -> dict:
     """{warehouse_id: "N of M queries: <pattern> (user); …"} from the last day's query history (best effort).
     Literals are masked so no data values are shown."""
@@ -496,15 +529,16 @@ def _warehouse_wakers(host, token, warehouse_ids, hours: int = 24) -> dict:
             qs = r.json().get("res", []) or []
             if not qs:
                 continue
-            groups = {}
+            groups, starts = {}, {}
             for q in qs:
-                pat = _LIT.sub("?", " ".join(str(q.get("query_text") or "").split()))[:90]
-                who = q.get("executed_as_user_name") or q.get("user_name") or "?"
-                k = (pat, who)
+                k = _waker_key(q)
                 groups[k] = groups.get(k, 0) + 1
+                if q.get("query_start_time_ms"):
+                    starts.setdefault(k, []).append(int(q["query_start_time_ms"]))
             top = sorted(groups.items(), key=lambda kv: -kv[1])[:2]
-            out[wid] = f"{len(qs)} queries in the last {hours} h; top: " + "; ".join(
-                f"{n}× “{pat}” ({who})" for (pat, who), n in top)
+            more = " (API limit; there may be more)" if len(qs) >= 500 else ""
+            out[wid] = f"{len(qs)} queries in the last {hours} h{more}; top: " + "; ".join(
+                f"{n}× {_waker_label(k)}{_cadence(starts.get(k))}" for k, n in top)
         except Exception as e:
             logger.debug("Cost agents: query history for %s failed: %s", wid, str(e)[:120])
     return out
