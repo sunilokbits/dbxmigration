@@ -32,12 +32,36 @@ def _ws_filter(workspace_id: str) -> str:
     return f"u.workspace_id = '{workspace_id}' AND " if re.match(r"^\d+$", workspace_id or "") else ""
 
 
-def billing_sql(workspace_id: str, days: int = WINDOW_DAYS, minimal: bool = False) -> str:
-    """Workspace usage per day × product × SKU × workload (list price)."""
+BILLING_SOURCES = [
+    # (usage table, priced from list_prices?) — tried in order; the *_by_principal views are what
+    # non-admin principals can usually read (same columns, only usage they are allowed to see).
+    ("system.billing.usage", True),
+    ("system.billing_by_principal.usage", True),
+    ("system.billing_by_principal.usage", False),
+]
+NODE_TIMELINE_TABLES = ["system.compute.node_timeline", "system.compute_by_principal.node_timeline"]
+_TABLE = re.compile(r"^system\.[a-z_]+\.[a-z_]+$")
+
+
+def billing_sql(workspace_id: str, days: int = WINDOW_DAYS, minimal: bool = False,
+                table: str = "system.billing.usage", priced: bool = True, dbu_price: float = 0.45) -> str:
+    """Workspace usage per day × product × SKU × workload.
+
+    ``priced``: cost from system.billing.list_prices; otherwise DBUs × ``dbu_price`` (an estimate)."""
+    if not _TABLE.match(table):
+        raise ValueError("invalid billing table")
     days = max(14, min(int(days), 180))
+    price = max(0.01, min(float(dbu_price), 100.0))
     name = "CAST(NULL AS STRING)" if minimal else "MAX(COALESCE(u.usage_metadata.job_name, u.usage_metadata.endpoint_name))"
     ep = "" if minimal else "WHEN u.usage_metadata.endpoint_name IS NOT NULL THEN 'serving' "
     ep_id = "" if minimal else "u.usage_metadata.endpoint_name, "
+    cost = ("SUM(u.usage_quantity * COALESCE(p.pricing.effective_list.default, p.pricing.default))" if priced
+            else f"SUM(u.usage_quantity) * {price}")
+    join = ("""
+LEFT JOIN system.billing.list_prices p
+  ON p.sku_name = u.sku_name AND p.usage_unit = u.usage_unit
+ AND u.usage_start_time >= p.price_start_time
+ AND (p.price_end_time IS NULL OR u.usage_start_time < p.price_end_time)""" if priced else "")
     return f"""SELECT CAST(u.usage_date AS STRING) AS d,
        u.billing_origin_product AS product,
        u.sku_name AS sku,
@@ -51,14 +75,22 @@ def billing_sql(workspace_id: str, days: int = WINDOW_DAYS, minimal: bool = Fals
        {name} AS wname,
        u.usage_metadata.cluster_id AS cluster_id,
        SUM(u.usage_quantity) AS dbus,
-       SUM(u.usage_quantity * COALESCE(p.pricing.effective_list.default, p.pricing.default)) AS cost
-FROM system.billing.usage u
-LEFT JOIN system.billing.list_prices p
-  ON p.sku_name = u.sku_name AND p.usage_unit = u.usage_unit
- AND u.usage_start_time >= p.price_start_time
- AND (p.price_end_time IS NULL OR u.usage_start_time < p.price_end_time)
+       {cost} AS cost
+FROM {table} u{join}
 WHERE {_ws_filter(workspace_id)}u.usage_date >= date_sub(current_date(), {days})
 GROUP BY 1, 2, 3, 4, 5, 7"""
+
+
+def utilization_sql(table: str = "system.compute.node_timeline") -> str:
+    if not _TABLE.match(table):
+        raise ValueError("invalid node timeline table")
+    return f"""SELECT cluster_id,
+       AVG(cpu_user_percent + cpu_system_percent) AS cpu,
+       AVG(mem_used_percent) AS mem,
+       COUNT(*) AS samples
+FROM {table}
+WHERE start_time >= current_timestamp() - INTERVAL 7 DAYS
+GROUP BY cluster_id"""
 
 
 UTILIZATION_SQL = """SELECT cluster_id,
@@ -324,7 +356,7 @@ def forecast_agent(rows: list[dict], today: _dt.date) -> dict:
         d += _dt.timedelta(days=1)
         i += 1
     rem = (month_end - today).days + 1
-    band = 1.28 * sd * math.sqrt(rem)
+    band = max(1.28 * sd * math.sqrt(rem), 0.10 * fut)       # never a zero-width range
     nm_first = month_end + _dt.timedelta(days=1)
     nm_last = _dt.date(nm_first.year + (nm_first.month == 12), nm_first.month % 12 + 1, 1) - _dt.timedelta(days=1)
     nxt, j, dd = 0.0, i, nm_first

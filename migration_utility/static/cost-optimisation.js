@@ -15,6 +15,7 @@
     {id:'report',n:6,name:'Reporting Agent',role:'Executive cost reports',sec:'coSecReport'}
   ];
 
+  function price(){try{var o=JSON.parse(localStorage.getItem('ms_finops_opts')||'{}');var p=Number(o.dbu_price);return p>0?p:0.45;}catch(e){return 0.45;}}
   function money(v,dp){if(v==null)return '—';var n=Number(v)||0,d=dp!=null?dp:(Math.abs(n)<100?2:0);
     return (n<0?'-':'')+'$'+Math.abs(n).toLocaleString(undefined,{minimumFractionDigits:d,maximumFractionDigits:d});}
   function pct(v){return v==null?'—':(v>0?'+':'')+Math.round(v*10)/10+'%';}
@@ -43,7 +44,7 @@
     if(refresh)state.fresh=Date.now()/1000;
     $('coKpis').innerHTML='<div class="fo-empty" style="grid-column:1/-1;">Six agents are analysing your workspace…</div>';
     $('coRoster').innerHTML=AGENTS.map(function(a){return tile(a,{status:'run',headline:'Working…'});}).join('');
-    var q=state.fresh?'?fresh='+state.fresh:'';
+    var q='?dbu_price='+price()+(state.fresh?'&fresh='+state.fresh:'');
     fetch('/api/v1/finops/optimisation'+q,{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
       if(!d.success){$('coKpis').innerHTML='';banner('err',esc(d.error||'The agents could not run.'));$('coRoster').innerHTML='';return;}
       state.data=d;render();
@@ -194,7 +195,7 @@
     try{if(model)localStorage.setItem(MKEY,model);}catch(e){}
     if(btn){btn.disabled=true;btn.textContent='Reporting Agent writing…';}
     var box=$('coReport');if(!question)box.innerHTML='<div class="fo-empty">Reading the five agents’ findings and writing the report…</div>';
-    fetch('/api/v1/finops/optimisation/report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:model,question:question,fresh:state.fresh||0})})
+    fetch('/api/v1/finops/optimisation/report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:model,question:question,fresh:state.fresh||0,dbu_price:price()})})
       .then(function(r){return r.json();}).then(function(d){
         if(!d.success){box.innerHTML='<div class="fo-empty">'+esc(d.error||'Could not write the report')+'</div>';return;}
         state.report=d.report;

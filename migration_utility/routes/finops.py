@@ -492,11 +492,12 @@ def _migration_fallback_rows(notes: list) -> tuple[list, dict | None]:
     return rows, s
 
 
-def build_optimisation(fresh_after: float = 0.0) -> dict:
+def build_optimisation(fresh_after: float = 0.0, dbu_price: float | None = None) -> dict:
     import datetime as _dt
     import cost_agents as ca
     host, token, cat, sch = _ctx()
-    key = ("optimisation", host)
+    dbu_price = float(dbu_price or fo.DEFAULT_ASSUMPTIONS["dbu_price"])
+    key = ("optimisation", host, round(dbu_price, 4))
     hit = _cached(key, fresh_after)
     if hit:
         return hit
@@ -505,31 +506,46 @@ def build_optimisation(fresh_after: float = 0.0) -> dict:
     wh = next((w["id"] for w in wh_list if w.get("state") == "RUNNING"), None) or (wh_list[0]["id"] if wh_list else None)
     if not wh:
         raise RuntimeError("No SQL warehouse available.")
-    notes, source, migration = [], "system.billing.usage (workspace, list price)", None
+    notes, source, migration, rows = [], "", None, None
     ws = fo.workspace_id_from_host(host)
-    try:
+    errors = []
+    for table, priced in ca.BILLING_SOURCES:
         try:
-            rows = _rows(uc, ca.billing_sql(ws), wh)
+            try:
+                rows = _rows(uc, ca.billing_sql(ws, table=table, priced=priced, dbu_price=dbu_price), wh)
+            except Exception as e:
+                if "UNRESOLVED" not in str(e).upper() and "FIELD" not in str(e).upper():
+                    raise
+                rows = _rows(uc, ca.billing_sql(ws, minimal=True, table=table, priced=priced, dbu_price=dbu_price), wh)
+            source = f"{table} (" + ("list price" if priced else f"DBUs × ${dbu_price:g}/DBU estimate") + ")"
+            break
         except Exception as e:
-            if "UNRESOLVED" in str(e).upper() or "FIELD" in str(e).upper():
-                rows = _rows(uc, ca.billing_sql(ws, minimal=True), wh)
-            else:
-                raise
-    except Exception as e:
-        notes.append("Workspace billing (system.billing) is not readable — agents are using the migration "
-                     f"cost estimate instead. {str(e)[:160]}")
+            errors.append(f"{table}{'' if priced else ' (unpriced)'}: {str(e)[:140]}")
+            rows = None
+    if rows is None:
+        notes.append("Workspace billing is not readable (system.billing or system.billing_by_principal) — agents "
+                     "are using the migration cost estimate instead. " + errors[0][:200])
         source = "migration estimate (wf_run_history)"
         rows, migration = _migration_fallback_rows(notes)
-    util = {}
-    try:
-        for r in _rows(uc, ca.UTILIZATION_SQL, wh):
-            util[r.get("cluster_id")] = {"cpu": float(r["cpu"]) if r.get("cpu") is not None else None,
-                                         "mem": float(r["mem"]) if r.get("mem") is not None else None,
-                                         "samples": int(r.get("samples") or 0)}
-    except Exception as e:
-        notes.append("Cluster utilisation (system.compute.node_timeline) not readable — oversizing is judged "
-                     "from configuration only.")
-        logger.debug("Cost agents: utilisation unavailable: %s", str(e)[:150])
+    elif "by_principal" in source:
+        notes.append("Using system.billing_by_principal — the usage this account is allowed to see"
+                     + ("" if "list price" in source else f", costed at ${dbu_price:g}/DBU (system.billing.list_prices "
+                        "is not readable; set your contract price under Migration Costs → Assumptions)")
+                     + ". Grant system.billing for the full workspace at list price.")
+    util, util_src = {}, ""
+    for table in ca.NODE_TIMELINE_TABLES:
+        try:
+            for r in _rows(uc, ca.utilization_sql(table), wh):
+                util[r.get("cluster_id")] = {"cpu": float(r["cpu"]) if r.get("cpu") is not None else None,
+                                             "mem": float(r["mem"]) if r.get("mem") is not None else None,
+                                             "samples": int(r.get("samples") or 0)}
+            util_src = table
+            break
+        except Exception as e:
+            logger.debug("Cost agents: utilisation from %s unavailable: %s", table, str(e)[:150])
+    if not util_src:
+        notes.append("Cluster utilisation (system.compute or system.compute_by_principal node_timeline) is not "
+                     "readable — oversizing is judged from configuration only.")
     if migration is None:
         try:
             migration = build_summary(fo.parse_period({"days": 30}), "auto", fo.clean_assumptions({}), fresh_after)
@@ -544,9 +560,17 @@ def build_optimisation(fresh_after: float = 0.0) -> dict:
         "\n-- If system.compute is missing, an account admin enables it once:"
         "\n--   databricks system-schemas enable <metastore-id> compute"),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "cached_at": now,
-        "read_only": True})
+        "read_only": True, "utilisation_source": util_src, "dbu_price": dbu_price})
     _CACHE[key] = (now, out)
     return out
+
+
+def _dbu_price(src):
+    try:
+        v = float(src.get("dbu_price") or 0)
+        return v if 0.01 <= v <= 100 else None
+    except (TypeError, ValueError):
+        return None
 
 
 @finops_bp.route("/finops/optimisation", methods=["GET"])
@@ -554,7 +578,7 @@ def build_optimisation(fresh_after: float = 0.0) -> dict:
 def finops_optimisation():
     """Run the six read-only cost agents. ?fresh=<epoch> forces a recompute."""
     try:
-        return _json({"success": True, **build_optimisation(_fresh(request.args))})
+        return _json({"success": True, **build_optimisation(_fresh(request.args), _dbu_price(request.args))})
     except Exception as e:
         logger.warning("Cost optimisation failed: %s", str(e)[:300])
         return _json({"success": False, "error": str(e)[:300]}, 500)
@@ -568,7 +592,7 @@ def finops_optimisation_report():
     import model_gateway
     d = request.get_json(silent=True) or {}
     try:
-        o = build_optimisation(_fresh(d))
+        o = build_optimisation(_fresh(d), _dbu_price(d))
     except Exception as e:
         return _json({"success": False, "error": str(e)[:300]}, 500)
     meta = {"source": o["source"], "generated_at": o["generated_at"], "notes": o["notes"], "totals": o["totals"]}

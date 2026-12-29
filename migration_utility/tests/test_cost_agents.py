@@ -154,3 +154,49 @@ class TestRoutes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBillingFallback(unittest.TestCase):
+    def test_sql_variants(self):
+        q = ca.billing_sql("1", table="system.billing_by_principal.usage", priced=False, dbu_price=0.55)
+        self.assertIn("FROM system.billing_by_principal.usage u", q)
+        self.assertNotIn("list_prices", q)
+        self.assertIn("SUM(u.usage_quantity) * 0.55", q)
+        self.assertIn("system.compute_by_principal.node_timeline", ca.utilization_sql("system.compute_by_principal.node_timeline"))
+        with self.assertRaises(ValueError):
+            ca.billing_sql("1", table="x; DROP TABLE y")
+
+    @patch("routes.auth.get_current_user", return_value=USER)
+    def test_route_falls_back_to_by_principal_unpriced(self, *_):
+        import routes.finops as rf
+        seen = []
+
+        def rows(uc, sql, wh):
+            seen.append(sql)
+            if "system.billing.usage" in sql or "list_prices" in sql or "system.compute.node_timeline" in sql:
+                raise RuntimeError("[INSUFFICIENT_PERMISSIONS] no USE SCHEMA")
+            if "node_timeline" in sql:
+                return [{"cluster_id": "c1", "cpu": 5, "mem": 10, "samples": 20}]
+            return rows_for()
+
+        class UC:
+            def __init__(self, *a): pass
+            def list_warehouses(self): return {"warehouses": [{"id": "w", "state": "RUNNING"}]}
+
+        rf._CACHE.clear()
+        with patch.object(rf, "_ctx", return_value=("https://adb-1.2.azuredatabricks.net", "t", "c", "s")), \
+                patch.object(rf, "UnityCatalogExecutor", UC), patch.object(rf, "_rows", side_effect=rows), \
+                patch.object(rf, "_clusters", return_value=[]), \
+                patch.object(rf, "build_summary", side_effect=RuntimeError("n/a")):
+            o = rf.build_optimisation(0, 0.5)
+        self.assertEqual(o["source"], "system.billing_by_principal.usage (DBUs × $0.5/DBU estimate)")
+        self.assertEqual(o["utilisation_source"], "system.compute_by_principal.node_timeline")
+        self.assertTrue(any("billing_by_principal" in n for n in o["notes"]))
+        self.assertFalse(any("not readable" in n and "utilisation" in n.lower() for n in o["notes"]))
+        self.assertGreater(o["totals"]["cost_30d"], 0)
+
+    def test_unknown_v1_path_is_404_not_a_loop(self):
+        import app as flask_app
+        with patch("routes.auth.get_current_user", return_value=USER):
+            r = flask_app.app.test_client().post("/api/v1/no-such-endpoint", json={})
+        self.assertEqual(r.status_code, 404)

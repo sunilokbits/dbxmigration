@@ -554,6 +554,9 @@ def _fm_execute_sql():
 # ── Backward-compatible redirect: /api/* → /api/v1/* ─────────────────────────
 @app.route("/api/<path:subpath>", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
 def api_compat_redirect(subpath):
+    # An unknown /api/v1/... path must 404, not redirect to /api/v1/v1/... forever.
+    if subpath == "v1" or subpath.startswith("v1/"):
+        return jsonify({"success": False, "error": f"Unknown API endpoint: /api/{subpath}"}), 404
     dest = f"/api/v1/{subpath}"
     if request.query_string:
         dest += f"?{request.query_string.decode()}"
