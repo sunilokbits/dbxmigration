@@ -242,7 +242,7 @@ class TestRangeRoutes(unittest.TestCase):
         import routes.finops as rf
         with patch("routes.finops._rows", side_effect=self._fake(self.sql)):
             d = self.client.get("/api/v1/finops/summary?days=30").get_json()
-            key = next(iter(rf._CACHE))
+            key = next(k for k in rf._CACHE if k[0] == "summary")
             rf._CACHE[key] = (rf._CACHE[key][0] - 60, rf._CACHE[key][1])      # entry from another worker, 1 min old
             self.client.get(f"/api/v1/finops/summary?days=30&fresh={d['cached_at'] - 30}")
             self.client.get("/api/v1/finops/summary?days=30&refresh=1")
