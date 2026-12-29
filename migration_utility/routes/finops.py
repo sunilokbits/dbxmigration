@@ -527,7 +527,16 @@ def build_optimisation(fresh_after: float = 0.0, dbu_price: float | None = None)
                      "are using the migration cost estimate instead. " + errors[0][:200])
         source = "migration estimate (wf_run_history)"
         rows, migration = _migration_fallback_rows(notes)
-    elif "by_principal" in source:
+    if rows is not None and "DBU estimate" in source:
+        try:
+            extra = [f"{float(r['qty']):,.0f} {r['unit']} of {str(r['product']).replace('_', ' ').lower()}"
+                     for r in _rows(uc, ca.unpriced_units_sql(ws, table), wh) if float(r.get("qty") or 0) >= 1]
+            if extra:
+                notes.append("Not costed (not billed in DBUs, and list prices are not readable): "
+                             + ", ".join(extra[:4]) + " in the last 30 days.")
+        except Exception as e:
+            logger.debug("Cost agents: unpriced units unavailable: %s", str(e)[:150])
+    if rows is not None and "by_principal" in source:
         notes.append("Using system.billing_by_principal — the usage this account is allowed to see"
                      + ("" if "list price" in source else f", costed at ${dbu_price:g}/DBU (system.billing.list_prices "
                         "is not readable; set your contract price under Migration Costs → Assumptions)")

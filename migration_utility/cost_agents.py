@@ -55,8 +55,10 @@ def billing_sql(workspace_id: str, days: int = WINDOW_DAYS, minimal: bool = Fals
     name = "CAST(NULL AS STRING)" if minimal else "MAX(COALESCE(u.usage_metadata.job_name, u.usage_metadata.endpoint_name))"
     ep = "" if minimal else "WHEN u.usage_metadata.endpoint_name IS NOT NULL THEN 'serving' "
     ep_id = "" if minimal else "u.usage_metadata.endpoint_name, "
+    # Without list prices only DBUs can be costed (× price per DBU); GB, hours, tokens… are left out
+    # rather than multiplied by a DBU price.
     cost = ("SUM(u.usage_quantity * COALESCE(p.pricing.effective_list.default, p.pricing.default))" if priced
-            else f"SUM(u.usage_quantity) * {price}")
+            else f"SUM(CASE WHEN u.usage_unit = 'DBU' THEN u.usage_quantity ELSE 0 END) * {price}")
     join = ("""
 LEFT JOIN system.billing.list_prices p
   ON p.sku_name = u.sku_name AND p.usage_unit = u.usage_unit
@@ -74,11 +76,21 @@ LEFT JOIN system.billing.list_prices p
                 u.usage_metadata.cluster_id, {ep_id}u.billing_origin_product) AS wid,
        {name} AS wname,
        u.usage_metadata.cluster_id AS cluster_id,
-       SUM(u.usage_quantity) AS dbus,
+       SUM(CASE WHEN u.usage_unit = 'DBU' THEN u.usage_quantity ELSE 0 END) AS dbus,
        {cost} AS cost
 FROM {table} u{join}
 WHERE {_ws_filter(workspace_id)}u.usage_date >= date_sub(current_date(), {days})
-GROUP BY 1, 2, 3, 4, 5, 7"""
+GROUP BY 1, 2, 3, 4, 5, 7""" + ("" if priced else "\nHAVING SUM(CASE WHEN u.usage_unit = 'DBU' THEN u.usage_quantity ELSE 0 END) > 0")
+
+
+def unpriced_units_sql(workspace_id: str, table: str, days: int = 30) -> str:
+    """Non-DBU usage (GB of networking, etc.) that cannot be costed without list prices."""
+    if not _TABLE.match(table):
+        raise ValueError("invalid billing table")
+    return f"""SELECT u.billing_origin_product AS product, u.usage_unit AS unit, SUM(u.usage_quantity) AS qty
+FROM {table} u
+WHERE {_ws_filter(workspace_id)}u.usage_date >= date_sub(current_date(), {int(days)}) AND u.usage_unit <> 'DBU'
+GROUP BY 1, 2"""
 
 
 def utilization_sql(table: str = "system.compute.node_timeline") -> str:

@@ -108,7 +108,7 @@
     var h='<div class="co-head '+st(m.status)+'">'+dot(m.status)+esc(m.headline)+'</div>'+bars(pts,{line:true})
       +'<div class="co-legend"><i class="co-b"></i>daily cost <i class="co-b-bad"></i>anomaly <i class="co-l-exp"></i>expected <i class="co-l-band"></i>alert limit</div>';
     if((m.anomalies||[]).length)h+='<div class="co-mini-h">Anomalous days</div><ul class="fo-recs">'+m.anomalies.map(function(a){
-      return '<li><b>'+esc(a.date)+'</b>: '+money(a.cost)+' vs ~'+money(a.expected)+' expected ('+(a.pct!=null?'+'+a.pct+'%, ':'')+a.z+'σ)</li>';}).join('')+'</ul>';
+      return '<li><b>'+esc(a.date)+'</b>: '+money(a.cost)+' vs ~'+money(a.expected)+' on a normal day ('+(a.pct!=null?'+'+a.pct+'%, ':'')+money(a.excess)+' extra)</li>';}).join('')+'</ul>';
     if((m.workload_spikes||[]).length)h+='<div class="co-mini-h">Workload spikes (last 3 days)</div><ul class="fo-recs">'+m.workload_spikes.map(function(s){
       return '<li>'+esc(s.name)+' — '+money(s.recent_daily)+'/day vs '+money(s.baseline_daily)+' (<b>'+s.ratio+'×</b>)</li>';}).join('')+'</ul>';
     if((m.new_spend||[]).length)h+='<div class="co-mini-h">New spenders</div><ul class="fo-recs">'+m.new_spend.map(function(s){

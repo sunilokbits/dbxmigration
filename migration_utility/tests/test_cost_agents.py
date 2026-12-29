@@ -161,7 +161,10 @@ class TestBillingFallback(unittest.TestCase):
         q = ca.billing_sql("1", table="system.billing_by_principal.usage", priced=False, dbu_price=0.55)
         self.assertIn("FROM system.billing_by_principal.usage u", q)
         self.assertNotIn("list_prices", q)
-        self.assertIn("SUM(u.usage_quantity) * 0.55", q)
+        self.assertIn("SUM(CASE WHEN u.usage_unit = 'DBU' THEN u.usage_quantity ELSE 0 END) * 0.55", q)
+        self.assertIn("HAVING", q)                                   # GB-only rows (networking) are not costed
+        self.assertNotIn("HAVING", ca.billing_sql("1"))
+        self.assertIn("usage_unit <> 'DBU'", ca.unpriced_units_sql("1", "system.billing_by_principal.usage"))
         self.assertIn("system.compute_by_principal.node_timeline", ca.utilization_sql("system.compute_by_principal.node_timeline"))
         with self.assertRaises(ValueError):
             ca.billing_sql("1", table="x; DROP TABLE y")
