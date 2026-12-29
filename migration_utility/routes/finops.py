@@ -505,42 +505,54 @@ def _waker_label(k: tuple) -> str:
     return s
 
 
-def _cadence(ms: list | None) -> str:
-    if not ms or len(ms) < 3:
+def _cadence(starts: dict, k: tuple, slices: int) -> str:
+    """Median gap between repeats of one pattern, measured inside each sampled slice."""
+    gaps = []
+    for i in range(slices):
+        ms = sorted(starts.get((k, i)) or ())
+        gaps += [b - a for a, b in zip(ms, ms[1:])]
+    if len(gaps) < 2:
         return ""
-    ms = sorted(ms)
-    gaps = sorted(b - a for a, b in zip(ms, ms[1:]))
-    g = gaps[len(gaps) // 2] / 1000
+    g = sorted(gaps)[len(gaps) // 2] / 1000
     return f", about every {g:.0f} s" if g < 120 else f", about every {g / 60:.0f} min"
 
 
-def _warehouse_wakers(host, token, warehouse_ids, hours: int = 24) -> dict:
-    """{warehouse_id: "N of M queries: <pattern> (user); …"} from the last day's query history (best effort).
+def _warehouse_wakers(host, token, warehouse_ids, hours: int = 24, slices: int = 6) -> dict:
+    """{warehouse_id: evidence} — what keeps each warehouse busy, sampled from query history in ``slices``
+    equal time slices across the last ``hours`` so one recent burst can't hide an all-day pattern.
     Literals are masked so no data values are shown."""
     out = {}
-    since = int((time.time() - hours * 3600) * 1000)
+    now_ms = int(time.time() * 1000)
+    step = hours * 3600 * 1000 // slices
     for wid in list(warehouse_ids)[:3]:
-        try:
-            r = requests.get(f"{host}/api/2.0/sql/history/queries", headers={"Authorization": f"Bearer {token}"},
-                             params={"filter_by.warehouse_ids": wid, "max_results": 500,
-                                     "filter_by.query_start_time_range.start_time_ms": since}, timeout=20)
-            if r.status_code != 200:
+        groups, starts, seen, total = {}, {}, {}, 0
+        for i in range(slices):
+            lo, hi = now_ms - (i + 1) * step, now_ms - i * step
+            try:
+                r = requests.get(f"{host}/api/2.0/sql/history/queries", headers={"Authorization": f"Bearer {token}"},
+                                 params={"filter_by.warehouse_ids": wid, "max_results": 100,
+                                         "filter_by.query_start_time_range.start_time_ms": lo,
+                                         "filter_by.query_start_time_range.end_time_ms": hi}, timeout=20)
+                if r.status_code != 200:
+                    continue
+                qs = r.json().get("res", []) or []
+            except Exception as e:
+                logger.debug("Cost agents: query history for %s failed: %s", wid, str(e)[:120])
                 continue
-            qs = r.json().get("res", []) or []
-            if not qs:
-                continue
-            groups, starts = {}, {}
+            total += len(qs)
             for q in qs:
                 k = _waker_key(q)
                 groups[k] = groups.get(k, 0) + 1
+                seen.setdefault(k, set()).add(i)
                 if q.get("query_start_time_ms"):
-                    starts.setdefault(k, []).append(int(q["query_start_time_ms"]))
-            top = sorted(groups.items(), key=lambda kv: -kv[1])[:2]
-            more = " (API limit; there may be more)" if len(qs) >= 500 else ""
-            out[wid] = f"{len(qs)} queries in the last {hours} h{more}; top: " + "; ".join(
-                f"{n}× {_waker_label(k)}{_cadence(starts.get(k))}" for k, n in top)
-        except Exception as e:
-            logger.debug("Cost agents: query history for %s failed: %s", wid, str(e)[:120])
+                    starts.setdefault((k, i), set()).add(int(q["query_start_time_ms"]))
+        if not total:
+            continue
+        # Rank by how many slices of the day a pattern shows up in, then by count.
+        top = sorted(groups, key=lambda k: (-len(seen[k]), -groups[k]))[:2]
+        out[wid] = (f"sampled {total} queries across {slices} × {hours // slices} h of the last {hours} h; top: "
+                    + "; ".join(f"{groups[k]}× {_waker_label(k)} — in {len(seen[k])} of {slices} slices"
+                                f"{_cadence(starts, k, slices)}" for k in top))
     return out
 
 
