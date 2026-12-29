@@ -41,7 +41,8 @@
 
   /* ── load ─────────────────────────────────────────────────────────── */
   window.coLoad=function(refresh){
-    if(state.loading)return;state.loading=true;
+    if(state.loading){state.again=true;if(refresh)state.fresh=Date.now()/1000;return;}
+    state.loading=true;state.again=false;
     if(refresh)state.fresh=Date.now()/1000;
     $('coKpis').innerHTML='<div class="fo-empty" style="grid-column:1/-1;">Six agents are analysing your workspace…</div>';
     $('coRoster').innerHTML=AGENTS.map(function(a){return tile(a,{status:'run',headline:'Working…'});}).join('');
@@ -50,8 +51,13 @@
     var q='?'+new URLSearchParams(Object.assign({dbu_price:price()},per,state.fresh?{fresh:state.fresh}:{})).toString();
     fetch('/api/v1/finops/optimisation'+q,{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
       if(!d.success){$('coKpis').innerHTML='';banner('err',esc(d.error||'The agents could not run.'));$('coRoster').innerHTML='';return;}
+      if(JSON.stringify(period())!==JSON.stringify(per))return;   // stale: a newer period is selected
       state.data=d;state.perKey=JSON.stringify(per);render();
-    }).catch(function(e){banner('err',esc(e.message||e));}).then(function(){state.loading=false;});
+    }).catch(function(e){banner('err',esc(e.message||e));}).then(function(){
+      state.loading=false;
+      // The period changed while the agents were running: load the one now selected.
+      if(state.again||JSON.stringify(period())!==JSON.stringify(per))window.coLoad();
+    });
     loadModels();
   };
 
