@@ -30,9 +30,41 @@ def _load_schedules_local():
     return {"schedules": [], "history": []}
 
 
+# When the local file is empty (fresh deploy) or can't be written, the 60-second tick used to re-read the
+# schedules from Databricks on every tick -- two SQL statements a minute, around the clock, which kept the
+# SQL warehouse from ever auto-stopping. The tick now reuses this copy and re-reads at most every
+# _DB_REFRESH_SEC, or straight away after any schedule change (_save_schedules_local clears it).
+_DB_REFRESH_SEC = 600
+_db_copy = {"t": 0.0, "data": None}
+_warned_unwritable = False
+
+
 def _save_schedules_local(data):
-    with open(SCHEDULE_PATH, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, default=str)
+    global _warned_unwritable
+    _db_copy.update(t=0.0, data=None)
+    try:
+        with open(SCHEDULE_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, default=str)
+    except OSError as exc:
+        if not _warned_unwritable:
+            _warned_unwritable = True
+            logger.warning("Scheduler: cannot write %s (%s) -- keeping schedules in memory", SCHEDULE_PATH, exc)
+        _db_copy.update(t=__import__("time").time(), data=data)
+
+
+def _schedules_for_tick():
+    """Local file, else a recent in-memory copy from Databricks (re-read at most every _DB_REFRESH_SEC)."""
+    import time
+    data = _load_schedules_local()
+    if data.get("schedules"):
+        return data
+    if _db_copy["data"] is not None and time.time() - _db_copy["t"] < _DB_REFRESH_SEC:
+        return _db_copy["data"]
+    data = _load_schedules()                # full DB read + merge (also tries to save the local file)
+    _db_copy.update(t=time.time(), data=data)
+    if data.get("schedules"):
+        logger.info("📂 Scheduler tick: loaded %d schedules from DB (local was empty)", len(data["schedules"]))
+    return data
 
 
 def _load_schedules():
@@ -567,19 +599,9 @@ def _scheduler_tick_inner():
     import time
     now = datetime.now(timezone.utc)
     try:
-        data = _load_schedules_local()     # fast local read — no DB call
+        data = _schedules_for_tick()       # local file, else a cached DB copy -- not a DB read every tick
     except Exception:
         return
-
-    # If local file has no schedules (fresh deploy), load from DB
-    if not data.get("schedules"):
-        try:
-            data = _load_schedules()       # full DB read + merge
-            if data.get("schedules"):
-                _save_schedules_local(data)
-                logger.info("📂 Scheduler tick: loaded %d schedules from DB (local was empty)", len(data["schedules"]))
-        except Exception:
-            return
 
     changed = False
 
