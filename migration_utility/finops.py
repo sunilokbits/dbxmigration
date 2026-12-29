@@ -220,13 +220,24 @@ def _check_ident(catalog: str, schema: str) -> None:
         raise ValueError("invalid metadata catalog/schema")
 
 
+# The migration notebook writes one wf_run_history row per stage (extract, dlt_bronze_silver) but stamps
+# every row of a pipeline run with the same started_at / completed_at / duration_sec -- the whole run's.
+# Summing them counts that time once per stage (2x). ``_RUN_K`` = rows sharing a run window; each row
+# carries duration / k, and table-level runs count each window once.
+_RUN_KEY = "full_table, COALESCE(CAST(started_at AS STRING), CAST(run_id AS STRING)), CAST(completed_at AS STRING)"
+_RUN_K = f"COUNT(*) OVER (PARTITION BY {_RUN_KEY})"
+
+
 def run_history_sql(catalog: str, schema: str, period) -> str:
     _check_ident(catalog, schema)
     cond = _ts_filter("started_at", period)
     where = f"WHERE {cond}" if cond else ""
     return (f"SELECT CAST(to_date(started_at) AS STRING) AS d, stage, full_table, status, "
-            f"COUNT(*) AS runs, SUM(COALESCE(duration_sec, 0)) AS secs "
-            f"FROM `{catalog}`.`{schema}`.`wf_run_history` {where} "
+            f"COUNT(*) AS runs, SUM(COALESCE(duration_sec, 0) / k) AS secs, "
+            f"SUM(1.0 / k) AS table_runs, SUM(CASE WHEN anyfail = 1 THEN 1.0 / k ELSE 0 END) AS table_failed "
+            f"FROM (SELECT started_at, stage, full_table, status, duration_sec, {_RUN_K} AS k, "
+            f"MAX(CASE WHEN lower(status) = 'failed' THEN 1 ELSE 0 END) OVER (PARTITION BY {_RUN_KEY}) AS anyfail "
+            f"FROM `{catalog}`.`{schema}`.`wf_run_history` {where}) h "
             f"GROUP BY 1, 2, 3, 4")
 
 
@@ -313,22 +324,25 @@ def summarize_runs(rows: list[dict], assumptions: dict, period) -> dict:
     for r in rows:
         n, h = _i(r.get("runs")), _f(r.get("secs")) / 3600.0
         status = (r.get("status") or "").lower()
+        # Pipeline runs (one per run window, see run_history_sql); older callers pass stage rows only.
+        tr = _f(r.get("table_runs"), n) if r.get("table_runs") is not None else float(n)
+        tf = (_f(r.get("table_failed")) if r.get("table_failed") is not None
+              else (float(n) if status == "failed" else 0.0))
         tbl = r.get("full_table") or "(no table)"
         stg = r.get("stage") or "other"
         cost = h * rate
-        runs += n
+        runs += tr
         hours += h
+        failed_runs += tf
         if status == "failed":
-            failed_runs += n
             failed_hours += h
         if status in ("running", "created") and h == 0:
-            stuck += n
-        t = tables.setdefault(tbl, {"name": tbl, "runs": 0, "failed_runs": 0, "hours": 0.0, "cost": 0.0})
-        t["runs"] += n
+            stuck += tr
+        t = tables.setdefault(tbl, {"name": tbl, "runs": 0.0, "failed_runs": 0.0, "hours": 0.0, "cost": 0.0})
+        t["runs"] += tr
         t["hours"] += h
         t["cost"] += cost
-        if status == "failed":
-            t["failed_runs"] += n
+        t["failed_runs"] += tf
         s = stages.setdefault(stg, {"name": _STAGE_LABELS.get(stg, stg), "runs": 0, "hours": 0.0, "cost": 0.0})
         s["runs"] += n
         s["hours"] += h
@@ -336,6 +350,9 @@ def summarize_runs(rows: list[dict], assumptions: dict, period) -> dict:
         if r.get("d"):
             by_day[r["d"]] = by_day.get(r["d"], 0.0) + cost
     total = hours * rate
+    runs, failed_runs, stuck = int(round(runs)), int(round(failed_runs)), int(round(stuck))
+    for t in tables.values():
+        t["runs"], t["failed_runs"] = int(round(t["runs"])), int(round(t["failed_runs"]))
     out = {
         "mode": "estimate", **_period_fields(period), "currency": "USD", "assumptions": a,
         "totals": {
@@ -603,13 +620,16 @@ def summarize_ai(rows: list[dict], assumptions: dict | None, source: str | None,
 def calibration_sql(catalog: str, schema: str) -> str:
     """All-time stage durations of finished runs; percentiles give the low/high band."""
     _check_ident(catalog, schema)
+    # secs = duration / rows sharing the run window (see run_history_sql), so per-stage means add up
+    # to the pipeline's real time instead of counting it once per stage.
     return (f"SELECT stage, CASE WHEN lower(COALESCE(load_type, '')) RLIKE 'incr|cdc|delta|watermark' "
             f"THEN 'incremental' ELSE 'full' END AS load_type, lower(status) AS status, "
-            f"COUNT(*) AS runs, COUNT(DISTINCT full_table) AS tables, SUM(duration_sec) AS secs, "
+            f"COUNT(*) AS runs, COUNT(DISTINCT full_table) AS tables, SUM(secs) AS secs, "
             f"SUM(COALESCE(rows_processed, 0)) AS rows_processed, "
-            f"percentile_approx(duration_sec, 0.25) AS p25, percentile_approx(duration_sec, 0.75) AS p75 "
+            f"percentile_approx(secs, 0.25) AS p25, percentile_approx(secs, 0.75) AS p75 "
+            f"FROM (SELECT stage, load_type, status, full_table, rows_processed, duration_sec / {_RUN_K} AS secs "
             f"FROM `{catalog}`.`{schema}`.`wf_run_history` WHERE duration_sec > 0 "
-            f"AND lower(status) IN ('success', 'failed') GROUP BY 1, 2, 3")
+            f"AND lower(status) IN ('success', 'failed')) h GROUP BY 1, 2, 3")
 
 
 # Used when there is no successful run history yet (labelled "assumed").
@@ -1026,6 +1046,7 @@ def batch_windows(rows: list[dict] | None, gap_sec: int = BATCH_GAP_SEC) -> dict
         if e <= s:
             continue
         iv.append((s, e, r.get("full_table") or ""))
+    iv = list(set(iv))          # stage rows of one pipeline run share the same window -- count it once
     if not iv:
         return {"elapsed_sec": None, "batches": 0, "peak_parallel": 0, "windows": []}
     iv.sort()
