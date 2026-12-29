@@ -49,3 +49,35 @@ class TestSizeScope(unittest.TestCase):
         self.assertTrue(fo.in_scope("dbx_silver.snowflake.shipments", sc))
         self.assertFalse(fo.in_scope("silver_data.it.shipments", sc))
         self.assertTrue(fo.in_scope("any.where.t", fo.target_scope(None)))
+
+
+class TestSizeSpeed(unittest.TestCase):
+    def test_skips_missing_names_and_views_and_caches(self):
+        from unittest.mock import patch
+        import routes.finops as rf
+        rf._SIZE_CACHE.clear()
+        seen = []
+        tc = '{"bronze_catalog": "dbx_bronze", "silver_catalog": "dbx_silver", "target_schema": "snowflake"}'
+
+        def rows(uc, sql, wh):
+            seen.append(sql)
+            if "wf_job_metadata" in sql:
+                return [{"full_table": "ECOM.SHIPMENTS", "table_name": "SHIPMENTS", "target_config": tc}]
+            if "information_schema" in sql:
+                return [{"table_catalog": "dbx_silver", "table_schema": "snowflake", "table_name": "shipments",
+                         "table_type": "MATERIALIZED_VIEW"},
+                        {"table_catalog": "dbx_bronze", "table_schema": "snowflake", "table_name": "shipments",
+                         "table_type": "STREAMING_TABLE"}]
+            if sql.startswith("DESCRIBE DETAIL `dbx_bronze`"):
+                return [{"sizeInBytes": "116097268473"}]
+            if sql.startswith("DESCRIBE TABLE EXTENDED"):
+                return []
+            raise AssertionError("unexpected statement: " + sql)
+
+        with patch.object(rf, "_rows", side_effect=rows), patch.object(rf, "get_config", return_value={}):
+            sizes, *_ = rf._sizes(None, "w", "c", "s", set())
+            n1 = len(seen)
+            rf._sizes(None, "w", "c", "s", set())
+        self.assertEqual(sizes["ECOM.SHIPMENTS"], 116097268473)
+        self.assertFalse(any(q.startswith("DESCRIBE DETAIL `dbx_silver`") for q in seen))   # MV: no DETAIL
+        self.assertEqual(len(seen) - n1, 2)        # second load: only the two lookups, sizes from cache

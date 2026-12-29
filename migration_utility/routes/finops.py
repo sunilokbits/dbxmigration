@@ -109,16 +109,35 @@ def _q3(fqn: str) -> str:
     return ".".join(f"`{x}`" for x in fqn.split("."))
 
 
-def _table_bytes(uc, wh, fqn: str, errs: list | None = None):
+# Table sizes don't depend on the selected period: cache them so changing the filter (or reloading
+# the page) doesn't re-run one or two DESCRIBE statements (~1 s each) per table. Refresh bypasses it.
+_SIZE_TTL = 3600
+_SIZE_CACHE: dict = {}          # lower(fqn) -> (ts, bytes | None)
+_TTYPE: dict = {}               # lower(fqn) -> information_schema table_type
+_NO_DETAIL = ("VIEW", "MATERIALIZED_VIEW", "METRIC_VIEW")      # DESCRIBE DETAIL always fails on these
+
+
+def _table_bytes(uc, wh, fqn: str, errs: list | None = None, fresh_after: float = 0.0):
+    k = fqn.lower()
+    hit = _SIZE_CACHE.get(k)
+    if hit and time.time() - hit[0] < _SIZE_TTL and hit[0] >= fresh_after:
+        return hit[1]
+    b = _table_bytes_uncached(uc, wh, fqn, errs)
+    _SIZE_CACHE[k] = (time.time(), b)
+    return b
+
+
+def _table_bytes_uncached(uc, wh, fqn: str, errs: list | None = None):
     """Delta size of one table: DESCRIBE DETAIL, else DESCRIBE EXTENDED statistics
     (materialized views / streaming tables), else None."""
-    try:
-        r = _rows(uc, f"DESCRIBE DETAIL {_q3(fqn)}", wh)
-        if r and r[0].get("sizeInBytes") not in (None, ""):
-            return int(float(r[0]["sizeInBytes"]))
-    except Exception as e:
-        if errs is not None:
-            errs.append(f"{fqn}: {str(e)[:160]}")
+    if _TTYPE.get(fqn.lower(), "").upper() not in _NO_DETAIL:
+        try:
+            r = _rows(uc, f"DESCRIBE DETAIL {_q3(fqn)}", wh)
+            if r and r[0].get("sizeInBytes") not in (None, ""):
+                return int(float(r[0]["sizeInBytes"]))
+        except Exception as e:
+            if errs is not None:
+                errs.append(f"{fqn}: {str(e)[:160]}")
     try:
         for r in _rows(uc, f"DESCRIBE TABLE EXTENDED {_q3(fqn)}", wh) or []:
             name = str(r.get("col_name") or "").strip().lower()
@@ -156,44 +175,50 @@ def _locate_tables(uc, wh, names: list[str]) -> dict:
             or ttype == "MATERIALIZED_VIEW"
         bronzeish = tn.startswith("bronze_") or "bronze" in cat_.lower() or ttype == "STREAMING_TABLE"
         layer = "silver" if silverish and not tn.startswith("bronze_") else ("bronze" if bronzeish else "other")
-        out.setdefault(base, []).append((f"{cat_}.{sch_}.{r.get('table_name')}", layer))
+        fq = f"{cat_}.{sch_}.{r.get('table_name')}"
+        _TTYPE[fq.lower()] = ttype
+        out.setdefault(base, []).append((fq, layer))
     rank = {"silver": 0, "other": 1, "bronze": 2}
     for k in out:
         out[k].sort(key=lambda x: rank[x[1]])
     return out
 
 
-def _sizes(uc, wh, cat, sch, summary) -> None:
-    """Migrated data size per table (Silver Delta size, Bronze as fallback); best effort, parallel."""
+def _sizes(uc, wh, cat, sch, listed_names: set, fresh_after: float = 0.0) -> tuple:
+    """Migrated data size per table (Silver Delta size, Bronze as fallback); best effort, parallel.
+    Returns (sizes, note, layer, layers) for fo.attach_size."""
     from concurrent.futures import ThreadPoolExecutor
     try:
         jobs = _rows(uc, fo.target_jobs_sql(cat, sch), wh) or []
     except Exception as e:
-        fo.attach_size(summary, {}, "" if _missing(e) else f"sizes unavailable ({str(e)[:120]})")
-        return
+        return {}, ("" if _missing(e) else f"sizes unavailable ({str(e)[:120]})"), "Silver", None
     try:
         default_lm = (get_config().get("existing_setting") or {}).get("medallion_layer_mapping") or {}
     except Exception:
         default_lm = {}
-    listed = {fo._tkey(x.get("name")) for x in (summary.get("by_table_all") or summary.get("by_table") or [])}
+    listed = listed_names
     todo = [j for j in jobs if not listed or fo._tkey(j.get("full_table")) in listed][:200]
     short = lambda j: (j.get("table_name") or str(j.get("full_table") or "").split(".")[-1]).strip()
     errs: list = []
+    located = True
     try:
         found = _locate_tables(uc, wh, [short(j) for j in todo])
     except Exception as e:
-        found = {}
+        found, located = {}, False
         errs.append(f"information_schema: {str(e)[:160]}")
+    existing = {f.lower() for v in found.values() for f, _ in v}
 
     def one(j):
         t = short(j)
         cands = [(f, "silver") for f in fo.silver_candidates(t, j.get("target_config"), default_lm)]
+        if located:     # don't spend a failing DESCRIBE (~1 s) on names that don't exist
+            cands = [c for c in cands if c[0].lower() in existing]
         scope = fo.target_scope(j.get("target_config"), default_lm)
         # Same-named tables elsewhere (e.g. an unrelated silver_data.it.shipments) are not this job's output.
         cands += [c for c in found.get(t.lower(), []) if c[0] not in {x for x, _ in cands} and fo.in_scope(c[0], scope)]
         cands.sort(key=lambda c: {"silver": 0, "other": 1, "bronze": 2}[c[1]])
         for fqn, layer in cands:
-            b = _table_bytes(uc, wh, fqn, errs)
+            b = _table_bytes(uc, wh, fqn, errs, fresh_after)
             if b:
                 return j.get("full_table"), b, layer
         return j.get("full_table"), None, None
@@ -208,23 +233,20 @@ def _sizes(uc, wh, cat, sch, summary) -> None:
         note.append(f"size unavailable for {missing} of {len(res)} table(s)")
         if errs:
             note.append("first error: " + errs[0])
-    fo.attach_size(summary, sizes, "; ".join(note), layer="Silver" if layers == {"silver"} or not layers
-                   else ("Bronze" if layers == {"bronze"} else "Silver/Bronze"),
-                   layers={k: l for k, v, l in res if v})
-    if missing:
         logger.info("FinOps sizes: %s", "; ".join(note)[:400])
+    layer = ("Silver" if layers == {"silver"} or not layers else ("Bronze" if layers == {"bronze"} else "Silver/Bronze"))
+    return sizes, "; ".join(note), layer, {k: l for k, v, l in res if v}
 
 
-def _batch(uc, wh, cat, sch, period, summary) -> None:
-    """Wall-clock batch time from run windows (tables run in parallel)."""
+def _batch_rows(uc, wh, cat, sch, period) -> list:
+    """Run windows for wall-clock batch time (tables run in parallel)."""
     try:
-        rows = _rows(uc, fo.run_windows_sql(cat, sch, period), wh)
+        return _rows(uc, fo.run_windows_sql(cat, sch, period), wh)
     except Exception:
-        rows = []
-    fo.attach_batch(summary, rows, period.get("tz"))
+        return []
 
 
-def _volume(uc, wh, cat, sch, period, summary) -> None:
+def _volume_rows(uc, wh, cat, sch, period) -> tuple:
     """Rows migrated (run history) and columns (saved source discovery); best effort."""
     vol, cols, notes = [], [], []
     try:
@@ -237,7 +259,12 @@ def _volume(uc, wh, cat, sch, period, summary) -> None:
     except Exception as e:
         notes.append("no saved source discovery, so column counts are unavailable" if _missing(e)
                      else f"columns unavailable ({str(e)[:120]})")
-    fo.attach_volume(summary, vol, cols, "; ".join(notes))
+    return vol, cols, "; ".join(notes)
+
+
+# While system.billing is denied, don't re-try it (pipelines API + a failing query) on every load.
+# Kept in _CACHE (key ("billing_denied", host)) so clearing the cache clears it too.
+_BILLING_RETRY = 1800
 
 
 def build_summary(period, mode: str, assumptions: dict, fresh_after: float = 0.0) -> dict:
@@ -253,30 +280,49 @@ def build_summary(period, mode: str, assumptions: dict, fresh_after: float = 0.0
     if not wh:
         raise RuntimeError("No SQL warehouse available.")
 
+    from concurrent.futures import ThreadPoolExecutor
     billing = {"available": False, "error": "", "grant_sql": fo.GRANT_SQL}
-    summary = None
-    if mode != "estimate":
-        try:
-            pipes = _migration_pipelines(host, token)
-            rows = _rows(uc, fo.billing_sql(fo.workspace_id_from_host(host), period, list(pipes)), wh)
-            billing["available"] = True
-            summary = fo.summarize_billing(rows, period, pipes)
-        except Exception as e:
-            billing["error"] = str(e)[:300]
-            logger.info("FinOps: billing system tables unavailable, using estimate: %s", billing["error"][:150])
-    if summary is None:
+
+    def main():
+        if mode != "estimate":
+            denied = _CACHE.get(("billing_denied", host))
+            if denied and time.time() - denied[0] < _BILLING_RETRY and denied[0] >= fresh_after:
+                billing["error"] = denied[1]["error"]
+            else:
+                try:
+                    pipes = _migration_pipelines(host, token)
+                    rows = _rows(uc, fo.billing_sql(fo.workspace_id_from_host(host), period, list(pipes)), wh)
+                    billing["available"] = True
+                    _CACHE.pop(("billing_denied", host), None)
+                    return fo.summarize_billing(rows, period, pipes)
+                except Exception as e:
+                    billing["error"] = str(e)[:300]
+                    if "PERMISSION" in billing["error"].upper() or "does not have" in billing["error"]:
+                        _CACHE[("billing_denied", host)] = (time.time(), {"error": billing["error"]})
+                    logger.info("FinOps: billing system tables unavailable, using estimate: %s", billing["error"][:150])
         try:
             rows = _rows(uc, fo.run_history_sql(cat, sch, period), wh)
         except Exception as e:
-            if _missing(e):
-                rows = []           # no MetadataFlow run yet
-            else:
+            if not _missing(e):
                 raise
-        summary = fo.summarize_runs(rows, assumptions, period)
-    _volume(uc, wh, cat, sch, period, summary)
-    _sizes(uc, wh, cat, sch, summary)
-    _batch(uc, wh, cat, sch, period, summary)
-    summary["ai"] = _ai_summary(uc, wh, cat, sch, period, assumptions)
+            rows = []           # no MetadataFlow run yet
+        return fo.summarize_runs(rows, assumptions, period)
+
+    # Independent statements run side by side (each costs ~1 s of warehouse round trip).
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        f_main = ex.submit(main)
+        f_vol = ex.submit(_volume_rows, uc, wh, cat, sch, period)
+        f_batch = ex.submit(_batch_rows, uc, wh, cat, sch, period)
+        f_ai = ex.submit(_ai_summary, uc, wh, cat, sch, period, assumptions)
+        summary = f_main.result()
+        listed = {fo._tkey(x.get("name")) for x in (summary.get("by_table_all") or summary.get("by_table") or [])}
+        f_size = ex.submit(_sizes, uc, wh, cat, sch, listed, fresh_after)
+        vol, cols, vnote = f_vol.result()
+        fo.attach_volume(summary, vol, cols, vnote)
+        sizes, snote, slayer, slayers = f_size.result()
+        fo.attach_size(summary, sizes, snote, layer=slayer, layers=slayers)
+        fo.attach_batch(summary, f_batch.result(), period.get("tz"))
+        summary["ai"] = f_ai.result()
     summary["billing_access"] = billing
     summary["source"] = f"{cat}.{sch}.wf_run_history" if summary["mode"] == "estimate" else "system.billing.usage"
     now = time.time()
