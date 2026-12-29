@@ -538,7 +538,11 @@ def build_optimisation(fresh_after: float = 0.0) -> dict:
     now = time.time()
     out = ca.run_all(rows, _clusters(host, token), wh_list, util, _dt.date.today(), int(now * 1000), migration)
     out.update({"source": source, "notes": notes, "rows": len(rows), "grant_sql": fo.GRANT_SQL + (
-        "\nGRANT SELECT ON TABLE system.compute.node_timeline TO `<principal>`;"),
+        "\n-- Cluster CPU / memory use (oversized-cluster detection)"
+        "\nGRANT USE SCHEMA ON SCHEMA system.compute TO `<principal>`;"
+        "\nGRANT SELECT ON TABLE system.compute.node_timeline TO `<principal>`;"
+        "\n-- If system.compute is missing, an account admin enables it once:"
+        "\n--   databricks system-schemas enable <metastore-id> compute"),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "cached_at": now,
         "read_only": True})
     _CACHE[key] = (now, out)
