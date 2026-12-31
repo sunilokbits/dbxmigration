@@ -231,3 +231,13 @@ def test_export_explains_missing_layers():
     assert ve.layer_status({"read_only": True}, "ai") == "not run"
     assert ve.source_compared({"checks": [{"id": "exec_run"}, {"id": "exec_count"}]}) == "Yes"
     assert ve.source_compared({"checks": [{"id": "exec_run"}, {"id": "exec_cmp"}]}).startswith("No")
+
+
+def test_pymssql_gets_percent_placeholders():
+    import routes.validate as rv
+    Pym = type("Connection", (), {"__module__": "pymssql._pymssql"})
+    Odbc = type("Connection", (), {"__module__": "pyodbc"})
+    stmt = "EXEC [banking].[usp_X] @Id = ?, @Name = ?"
+    assert rv._bind_style(Pym(), stmt) == "EXEC [banking].[usp_X] @Id = %s, @Name = %s"
+    assert rv._bind_style(Odbc(), stmt) == stmt
+    assert rv._bind_style(Pym(), "SELECT '5%' AS p, ?") == "SELECT '5%%' AS p, %s"

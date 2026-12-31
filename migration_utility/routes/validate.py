@@ -197,7 +197,10 @@ def _profile_source(name: str, object_type: str, static: dict, params: dict):
                 pass
         cur = conn.cursor()
         cur.execute("SET NOCOUNT ON")
-        cur.execute(stmt, tuple(args)) if args else cur.execute(stmt)
+        if args:
+            cur.execute(_bind_style(conn, stmt), tuple(args))
+        else:
+            cur.execute(stmt)
         # A proc may emit several result sets; compare the last one with rows.
         cols, rows, capped = [], [], False
         while True:
@@ -309,6 +312,16 @@ def _profile_redshift_source(src: dict, name: str, object_type: str, static: dic
             conn.close()
         except Exception:
             pass
+
+
+def _bind_style(conn, stmt: str) -> str:
+    """The statements use '?' placeholders (pyodbc). pymssql wants '%s' (and a literal
+    '%' doubled) — sending '?' to it failed every parameterised source call with
+    "Incorrect syntax near '?'"."""
+    mod = (type(conn).__module__ or "") + " " + type(conn).__name__
+    if "pymssql" in mod.lower() or "_mssql" in mod.lower():
+        return stmt.replace("%", "%%").replace("?", "%s")
+    return stmt
 
 
 def _sqlserver_conn(src: dict, stype: str):
