@@ -1041,8 +1041,34 @@ function _renderAiTabs(){
 
 var AI_CONVERT_CONCURRENCY = 8;
 
-window.aiConvertSelected = async function(){
+/* Failed conversions stay visible (they used to vanish after a 4-second toast): a bar above
+   the notebook tabs lists them with the reason and a "Retry failed" button. */
+function _showAiFailures(errors){
+  var bar = document.getElementById('aiFailBar');
+  var host = document.getElementById('nbBar');
+  if(!errors.length){ if(bar) bar.remove(); return; }
+  if(!bar){
+    bar = document.createElement('div');
+    bar.id = 'aiFailBar';
+    bar.className = 'alert a-warn';
+    bar.style.cssText = 'margin:8px 10px;display:block;font-size:12px;max-height:150px;overflow:auto;';
+    if(host && host.parentNode) host.parentNode.insertBefore(bar, host); else return;
+  }
+  var esc = function(t){ return String(t).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); };
+  bar.innerHTML = '<div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;"><b>\u26a0 ' + errors.length +
+    ' object' + (errors.length !== 1 ? 's' : '') + ' not converted</b>' +
+    '<button class="btn btn-xs" style="margin-left:auto" onclick="aiConvertSelected(window.AI_FAILED)">\u21bb Retry failed</button></div>' +
+    errors.map(function(e){ return '<div>\u2022 ' + esc(e).slice(0, 300) + '</div>'; }).join('');
+}
+
+window.aiConvertSelected = async function(retryNames){
   var sel = (typeof getSel === 'function') ? getSel() : [];
+  var keep = [];
+  if(Array.isArray(retryNames) && retryNames.length){
+    // Retry failed: convert only those, keep the notebooks already converted.
+    keep = AI_RESULTS.filter(function(r){ return retryNames.indexOf(r.name) < 0; });
+    sel = sel.filter(function(o){ return retryNames.indexOf(o.key || o.name || '') >= 0; });
+  }
   if(!sel.length){ alert('No objects selected. Please check one or more SQL objects, then click AI SQL \u2192 PySpark.'); return; }
   var model = (document.getElementById('aiModelSelect')||{}).value || 'databricks-claude-opus-4-7';
   var btn = document.getElementById('btnAiConvert');
@@ -1076,20 +1102,38 @@ window.aiConvertSelected = async function(){
     if(codeOut) codeOut.innerHTML = '<div class="loading-state"><div class="spin spin-lg"></div><span>Converting in parallel: '
       + done + '/' + sel.length + ' done \u00b7 ' + running + ' running \u00b7 ' + secs + 's</span></div>';
   }
+  // One object = one background job on the server, polled here: a long conversion no longer
+  // dies on the proxy's request timeout (which returned an HTML page and dropped the object).
+  async function _aiPost(url, body){
+    var r = await fetch(url, {method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Requested-With': 'MigrationStudio'},
+      body: JSON.stringify(body)});
+    var t = await r.text();
+    try { return JSON.parse(t); } catch(pe) { return {success: false, error: 'HTTP ' + r.status + ' (no JSON answer)', _http: r.status}; }
+  }
+  async function convertJob(body){
+    var st = await _aiPost('/api/v1/convert/ai-convert/start', body);
+    if(st._http === 404 || st._http === 405) return _aiPost('/api/v1/convert/ai-convert', body);  // older server
+    if(!st.success) return st;
+    var started = Date.now(), misses = 0;
+    while(Date.now() - started < 31 * 60 * 1000){
+      await new Promise(function(ok){ setTimeout(ok, 3000); });
+      var p = await _aiPost('/api/v1/convert/ai-convert/status', {job_id: st.job_id});
+      if(p.success && p.done) return p.result || {success: false, error: 'empty result'};
+      if(!p.success){ if(++misses >= 5) return {success: false, error: p.error || 'status check failed'}; }
+      else misses = 0;
+    }
+    return {success: false, error: 'Conversion did not finish in 30 minutes.'};
+  }
   async function convertOne(i){
     var obj = sel[i];
     var name = obj.key || obj.name || '';
     var code = obj.code || '';
     var objType = obj.object_type || obj.type || 'stored_procedure';
     try {
-      var r = await fetch('/api/v1/convert/ai-convert', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json', 'X-Requested-With': 'MigrationStudio'},
-        body: JSON.stringify({name: name, model: model, code: code, object_type: objType})
-      });
-      var data;
-      try { data = await r.json(); } catch(pe) { data = {success: false, error: 'HTTP ' + r.status}; }
+      var data = await convertJob({name: name, model: model, code: code, object_type: objType});
       if(!data.success){ errSlots[i] = name + ': ' + (data.error || 'Unknown error'); return; }
+      errSlots[i] = null;
       // One provenance line; manual-review notes and syntax errors only when present.
       // Token usage stays out of the notebook (logged to the console instead).
       var header = '# Converted from ' + (({snowflake:'Snowflake SQL', redshift:'Redshift SQL', postgres:'PostgreSQL', oracle:'Oracle PL/SQL', mysql:'MySQL', teradata:'Teradata SQL', bigquery:'BigQuery SQL'})[data.dialect] || 'T-SQL') + ' by Migration Studio AI (' + data.model + ', ' + new Date().toISOString().slice(0,10) + ')\n';
@@ -1115,9 +1159,34 @@ window.aiConvertSelected = async function(){
     var workers = [];
     for(var w = 0; w < POOL; w++) workers.push(worker());
     await Promise.all(workers);
+    // Second pass for the ones that failed (rate limit, restart, timeout): fewer at a time.
+    var failed = [];
+    errSlots.forEach(function(x, i){ if(x) failed.push(i); });
+    if(failed.length){
+      var q = failed.slice();
+      async function retryWorker(){
+        while(q.length){
+          var i = q.shift();
+          running++; showProgress();
+          await convertOne(i);
+          running--; showProgress();
+        }
+      }
+      var rw = [];
+      for(var k = 0; k < Math.min(3, failed.length); k++) rw.push(retryWorker());
+      await Promise.all(rw);
+    }
   } finally { clearInterval(ticker); }
+  AI_RESULTS = keep.slice();
   slots.forEach(function(x){ if(x) AI_RESULTS.push(x); });
   errSlots.forEach(function(x){ if(x) errors.push(x); });
+  var allSel = (typeof getSel === 'function') ? getSel() : sel;
+  if(keep.length){   // keep the selection order across the retry
+    var order = {}; allSel.forEach(function(o, i){ order[o.key || o.name || ''] = i; });
+    AI_RESULTS.sort(function(a, b){ return (order[a.name] || 0) - (order[b.name] || 0); });
+  }
+  window.AI_FAILED = errors.map(function(e){ return e.split(': ')[0]; });
+  _showAiFailures(errors);
   console.info('[AI convert] ' + sel.length + ' objects in ' + Math.round((Date.now() - t0) / 1000) + 's, ' + POOL + ' at a time');
 
   if(prog){ prog.style.width = '100%'; setTimeout(function(){ prog.style.width='0%'; }, 600); }
@@ -1161,7 +1230,7 @@ window.aiConvertSelected = async function(){
         };
       }),
       // source SQL travels with the conversion so Validate / Fix with AI can compare against it
-      source_sql: Object.fromEntries(sel.map(function(o){ return [o.key || o.name || '', o.code || '']; })),
+      source_sql: Object.fromEntries(allSel.map(function(o){ return [o.key || o.name || '', o.code || '']; })),
     };
     if(typeof updDeployList === 'function') updDeployList();
     if(G('wf1')) G('wf1').className = 'wf-step done';
@@ -1172,7 +1241,7 @@ window.aiConvertSelected = async function(){
   var firstTab = document.getElementById('nbt_ai_' + first.name.replace(/[^a-zA-Z0-9_]/g,'_'));
   if(firstTab) firstTab.classList.add('active');
 
-  var msg = AI_RESULTS.length + '/' + sel.length + ' object' + (sel.length>1?'s':'') + ' converted via AI';
+  var msg = AI_RESULTS.length + '/' + allSel.length + ' object' + (allSel.length>1?'s':'') + ' converted via AI';
   if(errors.length) msg += ' (' + errors.length + ' failed)';
   if(typeof toast === 'function') toast(msg, errors.length ? 'twrn' : 'tok', 4000);
   if(errors.length && typeof console !== 'undefined') console.warn('AI Convert errors:', errors);
@@ -1268,7 +1337,8 @@ window.msClearConversion = function(){
       ', validation results and the upload log?\n\nThis resets both Convert to PySpark and Deploy Notebooks. Your selected SQL objects stay selected. Nothing in Databricks is deleted.')) return;
   try{ HELPER_RESULT = null; }catch(e){}
   try{ ACTIVE_FILE = null; }catch(e){}
-  AI_RESULTS = []; AI_ACTIVE_FILE = null;
+  AI_RESULTS = []; AI_ACTIVE_FILE = null; window.AI_FAILED = [];
+  var fb = document.getElementById('aiFailBar'); if(fb) fb.remove();
   try{ VALIDATION = null; }catch(e){}
   try{ sessionStorage.removeItem('ms_helper_result'); sessionStorage.removeItem('ms_validation'); }catch(e){}
   var set = function(id, fn){ var el = document.getElementById(id); if(el) fn(el); };

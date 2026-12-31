@@ -29,7 +29,7 @@ _TTL = 300
 _EMBED_RX = re.compile(r"(?i)(gte|bge|embed|e5-|rerank)")
 
 
-_RATE_RETRIES = 3
+_RATE_RETRIES = 5
 
 
 def _rate_wait(n: int, retry_after=None) -> float:
