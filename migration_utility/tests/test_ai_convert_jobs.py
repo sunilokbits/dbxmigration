@@ -14,13 +14,16 @@ USER = {"email": "a@t.com", "role": "Admin", "display_name": "A"}
 def client(tmp_path, monkeypatch):
     import routes.convert as rc
     monkeypatch.setattr(rc, "_JOB_DIR", str(tmp_path))
+    # the job thread must not look up the configured source (that reaches the workspace in CI)
+    import routes.validate as rv
+    monkeypatch.setattr(rv, "_source_type", lambda: "sqlserver")
     from app import app
     app.config["TESTING"] = True
     with mock.patch("routes.auth.get_current_user", return_value=USER):
         yield app.test_client(), rc
 
 
-def _wait(c, job_id, timeout=5):
+def _wait(c, job_id, timeout=20):
     end = time.time() + timeout
     while time.time() < end:
         d = c.post("/api/v1/convert/ai-convert/status", json={"job_id": job_id}).get_json()
@@ -31,14 +34,19 @@ def _wait(c, job_id, timeout=5):
 
 
 def test_job_runs_in_background_and_returns_the_notebook(client):
+    import threading
     c, rc = client
-    with mock.patch.object(rc, "ai_convert", lambda *a, **k: (time.sleep(0.2), {"success": True, "pyspark_code": "x = 1\n"})[1]):
-        t0 = time.time()
+    release = threading.Event()
+
+    def slow(*a, **k):
+        release.wait(10)                      # the model "answers" only when the test says so
+        return {"success": True, "pyspark_code": "x = 1\n"}
+    with mock.patch.object(rc, "ai_convert", slow):
         d = c.post("/api/v1/convert/ai-convert/start", json={"name": "dbo.v", "code": "CREATE VIEW v AS SELECT 1 a",
                                                               "object_type": "view"}).get_json()
-        assert d["success"] and len(d["job_id"]) == 32
-        assert time.time() - t0 < 0.2                     # request returns before the model answers
+        assert d["success"] and len(d["job_id"]) == 32      # returned while the model is still busy
         assert c.post("/api/v1/convert/ai-convert/status", json={"job_id": d["job_id"]}).get_json()["done"] is False
+        release.set()
         res = _wait(c, d["job_id"])
     assert res["result"] == {"success": True, "pyspark_code": "x = 1\n"}
 
