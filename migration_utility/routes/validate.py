@@ -22,6 +22,7 @@ from config_cache import get_config, get_databricks_token, normalize_host
 from keyvault_helper import is_masked
 from security import stored_databricks_token_for
 import notebook_validator as nv
+import sql_dialects
 
 logger = get_logger(__name__)
 validate_bp = Blueprint("validate", __name__, url_prefix="/api/v1")
@@ -29,6 +30,9 @@ validate_bp = Blueprint("validate", __name__, url_prefix="/api/v1")
 _SOURCE_ROW_CAP = 100_000
 _SQLSERVER_FAMILY = ("sqlserver", "azuresql", "synapse")
 _VALIDATE_WORKERS = 8
+# The harness exits with JSON stats (columns, dtypes, SUMs); wide results are
+# far over the 2,000 characters other callers keep, and a cut JSON can't parse.
+_HARNESS_RESULT_CAP = 1_000_000
 
 
 def _source_sql_for(name: str, given: str) -> str:
@@ -182,15 +186,7 @@ def _profile_source(name: str, object_type: str, static: dict, params: dict):
     stmt, args = nv.source_exec_statement(name, object_type, static, params)
     if stmt is None:
         return None, args
-    server = (src.get("server") or "").strip()
-    database = (src.get("database") or "").strip()
-    username = (src.get("username") or "").strip()
-    if stype in ("azuresql", "synapse") and server and "." not in server:
-        server += ".database.windows.net"
-    from config_cache import get_source_password
-    password = get_source_password(source_type=src.get("source_type", ""))
-    from sql_pool import get_connection
-    conn = get_connection(stype, server, database, username, password, timeout=20)
+    conn = _sqlserver_conn(src, stype)
     try:
         try:
             conn.autocommit = False          # pyodbc
@@ -218,7 +214,8 @@ def _profile_source(name: str, object_type: str, static: dict, params: dict):
                 break
         if not cols:
             return None, "Source object returned no result set."
-        return nv.profile_rows(cols, rows, capped), ""
+        scalar = (object_type or "").lower() == "udf" and not static.get("returns_table")
+        return nv.profile_rows(cols, rows, capped, scalar=scalar), ""
     finally:
         try:
             conn.rollback()
@@ -314,6 +311,61 @@ def _profile_redshift_source(src: dict, name: str, object_type: str, static: dic
             pass
 
 
+def _sqlserver_conn(src: dict, stype: str):
+    server = (src.get("server") or "").strip()
+    database = (src.get("database") or "").strip()
+    username = (src.get("username") or "").strip()
+    if stype in ("azuresql", "synapse") and server and "." not in server:
+        server += ".database.windows.net"
+    from config_cache import get_source_password
+    password = get_source_password(source_type=src.get("source_type", ""))
+    from sql_pool import get_connection
+    return get_connection(stype, server, database, username, password, timeout=20)
+
+
+def _sample_eq_params(static: dict, src_sql: str, names: list[str]) -> dict:
+    """{param: {"value", "reason"}} for equality parameters, sampled read-only from the
+    configured SQL Server-family source (most frequent non-NULL value of the column the
+    parameter is compared with). Anything that fails is simply left for the user."""
+    if not names or (static.get("dialect") or "tsql") != "tsql":
+        return {}
+    try:
+        cfg = get_config() or {}
+        src = cfg.get("source") if isinstance(cfg.get("source"), dict) else {}
+        from source_registry import connector_type
+        stype = connector_type(src) if src else ""
+        if stype not in _SQLSERVER_FAMILY:
+            return {}
+        probes = nv.eq_param_probes(static, src_sql, names)
+        if not probes:
+            return {}
+        conn = _sqlserver_conn(src, stype)
+    except Exception as e:
+        logger.info("Parameter sampling skipped: %s", str(e)[:200])
+        return {}
+    out = {}
+    try:
+        cur = conn.cursor()
+        for name, cands in probes.items():
+            for sql, label in cands[:4]:
+                try:
+                    cur.execute(sql)
+                    row = cur.fetchone()
+                except Exception:
+                    continue            # column not in this table -> next candidate
+                if row and row[0] is not None:
+                    v = row[0]
+                    v = v.isoformat() if hasattr(v, "isoformat") else str(v)
+                    out[name] = {"value": v, "reason": f"real value sampled from {label} (most frequent)"}
+                    break
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return out
+
+
 def _harness_dir(workspace_path: str) -> str:
     base = (workspace_path or "/Shared/Migrations").rstrip("/")
     return f"{base}/_validation"
@@ -353,6 +405,13 @@ def validate_execute():
                                                              if str(v).strip() != ""}}
     need = nv.missing_param_values(static, params)
     if need:
+        # Equality parameters (WHERE Id = @Id, YEAR(d) = @Year): sample a real value from the source.
+        sampled = _sample_eq_params(static, src_sql, need)
+        if sampled:
+            auto.update(sampled)
+            params = {**{k: v["value"] for k, v in sampled.items()}, **params}
+            need = nv.missing_param_values(static, params)
+    if need:
         return jsonify({"success": True, "skipped": True, "needs_params": need,
                         "reason": "Enter values for parameters without a source default: "
                                   + ", ".join(("@" if static.get("dialect", "tsql") == "tsql" else "") + n for n in need)})
@@ -373,7 +432,9 @@ def validate_execute():
                 table_map = nv.harness_table_map(static, catalog, schema, _catalog_query)
             except Exception as e:  # run anyway against the first target
                 logger.warning("Table lookup across targets failed for %s: %s", name, str(e)[:300])
-        up = conn.upload_notebook(nb_name, nv.build_harness(name, code, helper, table_map), path=folder)
+        up = conn.upload_notebook(nb_name, nv.build_harness(name, code, helper, table_map,
+                                                         fn_params=[p["name"] for p in static.get("params", []) if not p.get("output")]
+                                                         if (otype or "").lower() == "udf" else None), path=folder)
         if not up.get("success"):
             return jsonify({"success": False, "error": "Could not upload validation harness: "
                             + str(up.get("error") or up.get("message"))[:300]})
@@ -410,7 +471,7 @@ def validate_execute_status():
         life = (st.get("life_cycle") or "").upper()
         if life not in ("TERMINATED", "SKIPPED", "INTERNAL_ERROR"):
             return jsonify({"success": True, "done": False, "state": life or "PENDING"})
-        out = conn.get_run_output(int(run_id))
+        out = conn.get_run_output(int(run_id), result_limit=_HARNESS_RESULT_CAP)
         if path:  # remove the throwaway harness before anything below can fail
             try:
                 conn.delete_notebook(path)

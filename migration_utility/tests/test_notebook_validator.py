@@ -313,8 +313,10 @@ class TestExecutionCheck(unittest.TestCase):
         self.assertIn("no DataFrame", res["checks"][-1]["detail"])
         tgt = {"executed": True, "row_count": 2, "columns": ["id"], "sums": {"id": 3.0}}
         res = nv.compare_profiles({"error": "source unavailable"}, tgt)
-        self.assertEqual(res["checks"][-1]["status"], nv.SKIP)
-        self.assertNotEqual(res["status"], nv.FAIL)
+        # not compared is a WARN (never shown as PASS), not a failure of the notebook
+        self.assertEqual(res["checks"][-1]["status"], nv.WARN)
+        self.assertIn("NOT COMPARED", res["checks"][-1]["detail"])
+        self.assertEqual(res["status"], nv.WARN)
 
     def test_parse_harness_output_rejects_non_result(self):
         for raw in ("0", "", None, "[1, 2]", '{"other": 1}'):

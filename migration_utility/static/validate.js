@@ -337,7 +337,9 @@ async function _valAutopilot(idx, opts){
     await valRunExec(idx);
     const e = cur().exec || {};
     log.push('Run & compare: ' + String(e.status||'skip').toUpperCase() + (e.auto_params && Object.keys(e.auto_params).length ? ' (parameters auto-filled)' : ''));
-    if((e.status==='fail' || e.status==='warn') && (e.checks||[]).some(c => c.status==='fail' || c.status==='warn')){
+    // AI can fix a different result, not an unreachable source: only real differences trigger a fix.
+    const realDiff = (e.checks||[]).some(c => (c.status==='fail' || c.status==='warn') && !['exec_cmp','exec_src','exec_tables'].includes(c.id));
+    if((e.status==='fail' || e.status==='warn') && realDiff){
       if(await fix('Run & compare differences')){ await valRunExec(idx); log.push('Run & compare (after fix): ' + String((cur().exec||{}).status||'skip').toUpperCase()); }
     }
   }
@@ -452,6 +454,8 @@ function valRender(){
 // Excel workbook of everything on the card (server builds it: routes/validate.py → validation_export.py).
 async function valExportExcel(){
   if(!VALIDATION || !(VALIDATION.results||[]).length){ toast('Click Validate first — there is nothing to export yet.','tinfo'); return; }
+  const pending = VALIDATION.results.filter(r => (r.autopilot && (r.autopilot.queued || r.autopilot.running)) || (r.exec && r.exec.state) || (r.ai && r.ai.state)).length;
+  if(pending && !confirm(`${pending} notebook${pending!==1?'s are':' is'} still being validated. Export now (those rows will say "queued" / "running") or wait for Autopilot to finish?\n\nOK = export now, Cancel = wait.`)) return;
   const btn = G('btnValExport'), lbl = G('valExportTxt');
   if(btn) btn.disabled = true; if(lbl) lbl.textContent = 'Exporting…';
   try{
@@ -484,6 +488,8 @@ async function valExportExcel(){
 async function validateAll(){
   if(!HELPER_RESULT || !(HELPER_RESULT.files||[]).length){ toast('Convert objects in Step 1 first.','tinfo'); return; }
   const opts = _valOpts();
+  // Autopilot means the full pipeline: static + Unity Catalog + Run & compare + AI review.
+  if(opts.auto){ opts.exec = true; opts.ai = true; }
   const bad = _valTargetError(opts.catalog, opts.schema);
   if(bad){
     toast(bad,'terr',6000);
@@ -507,8 +513,18 @@ async function validateAll(){
     const s = d.summary||{};
     toast(`Validation: ${s.pass||0} pass · ${s.warn||0} warn · ${s.fail||0} fail`, s.fail ? 'terr' : (s.warn ? 'tinfo' : 'tok'), 4500);
     if(opts.auto){
-      lbl.textContent = `Autopilot running, ${Math.min(VAL_CONCURRENCY, VALIDATION.results.length)} notebooks in parallel…`;
-      await _valPool(VALIDATION.results.map((_, i) => i), VAL_CONCURRENCY, i => _valAutopilot(i, opts).catch(e => console.warn('Autopilot', i, e)));
+      const total = VALIDATION.results.length;
+      let done = 0;
+      VALIDATION.results.forEach(r => { r.autopilot = {queued:true, log:[], fixes:0}; });
+      _valSave();
+      const tick = () => { lbl.textContent = `Autopilot ${done}/${total} done · ${Math.min(VAL_CONCURRENCY, total - done)} running…`; };
+      tick();
+      await _valPool(VALIDATION.results.map((_, i) => i), VAL_CONCURRENCY, async i => {
+        VALIDATION.results[i].autopilot = {running:true, log:[], fixes:0};
+        try{ await _valAutopilot(i, opts); }
+        catch(e){ console.warn('Autopilot', i, e); VALIDATION.results[i].autopilot = {log:['Autopilot error: ' + e.message], fixes:0}; }
+        done++; tick();
+      });
       const ready = VALIDATION.results.filter(r => _valReadiness(r).label==='Ready to deploy').length;
       toast(`AI Autopilot finished: ${ready} of ${VALIDATION.results.length} ready to deploy.`, 'tok', 6000);
       return;
@@ -631,6 +647,7 @@ function valGate(action){
     (VALIDATION && VALIDATION.results || []).forEach(r => {
       if(r.exec && r.exec.state) r.exec = {status:'skip', reason:'Interrupted by a page reload — run it again.'};
       if(r.ai && r.ai.state) delete r.ai;
+      if(r.autopilot && (r.autopilot.queued || r.autopilot.running)) delete r.autopilot;
     });
   }catch(e){ VALIDATION = null; }
   if(typeof updDeployList==='function') updDeployList();

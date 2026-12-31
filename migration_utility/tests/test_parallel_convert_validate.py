@@ -123,7 +123,7 @@ def test_validation_client_uses_bounded_pool():
     assert "const VAL_CONCURRENCY = 6" in js
     assert "await Promise.all(jobs)" not in js
     assert "_valPool(jobs, VAL_CONCURRENCY" in js
-    assert "VAL_CONCURRENCY, i => _valAutopilot" in js
+    assert "VAL_CONCURRENCY, async i =>" in js and "_valAutopilot(i, opts)" in js
 
 
 def test_clear_buttons_on_both_pages_share_one_reset():

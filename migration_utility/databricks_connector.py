@@ -383,7 +383,7 @@ class DatabricksConnector:
             return {"success": False, "message": str(e)[:300]}
 
     # ── Get Run Output ───────────────────────────────────────────────────────
-    def get_run_output(self, run_id: int) -> dict:
+    def get_run_output(self, run_id: int, result_limit: int = 2000) -> dict:
         """Fetch notebook output and error details for a completed run."""
         try:
             if self._sess:
@@ -422,8 +422,8 @@ class DatabricksConnector:
                 state = run.get("state", {})
                 err_str = "\n".join(task_errors)
                 return {"success": True, "run_id": run_id,
-                        "notebook_result": task_nb_result[:2000] if task_nb_result else "",
-                        "notebook_truncated": False, "error": err_str[:2000],
+                        "notebook_result": task_nb_result[:result_limit] if task_nb_result else "",
+                        "notebook_truncated": len(task_nb_result or "") > result_limit, "error": err_str[:2000],
                         "error_trace": err_str[:2000],
                         "life_cycle": state.get("life_cycle_state", ""),
                         "result_state": state.get("result_state", ""),
@@ -461,8 +461,8 @@ class DatabricksConnector:
             state = run.state
             err_str = "\n".join(task_errors)
             return {"success": True, "run_id": run_id,
-                    "notebook_result": task_nb_result[:2000] if task_nb_result else "",
-                    "notebook_truncated": False, "error": err_str[:2000],
+                    "notebook_result": task_nb_result[:result_limit] if task_nb_result else "",
+                    "notebook_truncated": len(task_nb_result or "") > result_limit, "error": err_str[:2000],
                     "error_trace": err_str[:2000],
                     "life_cycle": state.life_cycle_state.value if state and state.life_cycle_state else "",
                     "result_state": state.result_state.value if state and state.result_state else "",

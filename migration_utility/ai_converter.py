@@ -63,6 +63,13 @@ RULES
 - Scalar functions: a Python function that takes and returns pyspark Columns built from F.*
   (no Python UDF unless F.* cannot express it); table-valued functions: a function returning
   a DataFrame.
+- Functions must be runnable on their own for validation: after defining the function, read its
+  parameters from widgets and end with result_df — scalar: result_df =
+  spark.range(1).select(<fn>(F.lit(<param>), ...).alias("result")); table-valued:
+  result_df = <fn>(<params>); then display(result_df).
+- SQL Server system views (sys.tables, sys.schemas, sys.columns, sys.dm_db_partition_stats,
+  INFORMATION_SCHEMA.*) do not exist in Databricks: use {catalog}.information_schema.tables /
+  columns, and DESCRIBE DETAIL <table> (sizeInBytes, numFiles) for sizes and row estimates.
 - Cursors / WHILE loops / row-by-row logic: rewrite set-based (joins, Window, groupBy).
 - Temp tables / table variables: DataFrame variables. Transactions, SET NOCOUNT, TRY/CATCH,
   PRINT, RAISERROR -> drop them (Delta writes are atomic); keep a validation as
@@ -80,6 +87,12 @@ SEMANTICS THAT MUST MATCH THE SOURCE
   DATEADD(month,n,d) -> F.add_months(d, n); DATEDIFF(month,a,b) -> month boundary count, not months_between.
 - COUNT(DISTINCT x) -> F.countDistinct(x); COUNT(*) -> F.count(F.lit(1)); STRING_AGG -> F.concat_ws + F.collect_list.
 - IIF / CASE -> F.when(...).otherwise(...); LEN -> F.length(F.rtrim(...)); LEFT/RIGHT -> F.substring / F.expr("right(...)").
+
+COMPLETENESS (most important)
+- Convert the ENTIRE object, however long. Every output column, every CASE/IIF branch, every
+  constant, every list value and every statement must appear in the notebook.
+- Never abbreviate: no "...", no "remaining columns follow the same pattern", no "omitted for
+  brevity", no placeholders. A long notebook is expected and correct.
 
 DO NOT
 - No SparkSession builder, no `import *`, no unused imports.
@@ -184,7 +197,7 @@ def ai_convert(name: str, object_type: str, sql_code: str, model: str = "databri
             seed_code = ""
 
     otype = (object_type or "stored_procedure").replace("_", " ")
-    user_msg = f"Object: {name}\nType: {otype}\n\n```sql\n{sql_code[:12000]}\n```"
+    user_msg = f"Object: {name}\nType: {otype}\n\n```sql\n{sql_code[:SOURCE_MAX]}\n```"
     if seed_code:
         user_msg += ("\n\nA rule-based draft is attached for reference only (do not copy its "
                      f"boilerplate):\n```python\n{seed_code[:3000]}\n```")
@@ -215,6 +228,10 @@ def ai_convert(name: str, object_type: str, sql_code: str, model: str = "databri
                 pass
 
         validation = _validate_python(pyspark_code)
+        notes = extract_notes(response_text)
+        if resp.get("_truncated"):
+            notes = ["The model stopped at its output limit even after continuing — the notebook may be "
+                     "incomplete; Validate will flag missing logic."] + notes
         return {
             "success": True,
             "name": name,
@@ -222,7 +239,9 @@ def ai_convert(name: str, object_type: str, sql_code: str, model: str = "databri
             "model": model,
             "pyspark_code": pyspark_code,
             "explanation": _extract_explanation(response_text),
-            "notes": extract_notes(response_text),
+            "notes": notes[:4],
+            "truncated": bool(resp.get("_truncated")),
+            "continued": int(resp.get("_continued") or 0),
             "valid_syntax": validation["valid"],
             "syntax_errors": validation.get("errors", []),
             "usage": {
@@ -334,7 +353,7 @@ def ai_fix(name: str, object_type: str, sql_code: str, code: str, problems: list
         messages = [{"role": "system", "content": system_prompt(dialect)},
                     {"role": "user", "content": _FIX_PROMPT.format(
                         name=name, otype=otype, dialect=_DIALECT_NAMES.get(dialect, "SQL"),
-                        sql=sql_code[:12000], code=current[:16000], uc=uc,
+                        sql=sql_code[:SOURCE_MAX], code=current[:CODE_MAX], uc=uc,
                         problems="\n".join(f"- {p}" for p in current_probs))}]
         try:
             text, resp = _chat(messages, model)
@@ -396,15 +415,78 @@ def _hard_failures(name: str, object_type: str, sql_code: str, code: str, source
     return out
 
 
-def _chat(messages: list, model: str):
-    payload = {"messages": messages, "max_tokens": 8192, "temperature": 0.1}
+# Whole objects go to the model: cutting the source at 12,000 characters made long
+# generator procedures come back with most columns missing.
+SOURCE_MAX = 150_000
+CODE_MAX = 200_000
+# Output budget per call, tried high to low (endpoints differ in their maximum),
+# plus automatic "continue" calls when a reply still stops at the limit.
+_OUT_BUDGETS = (32000, 16000, 8192)
+_MAX_CONTINUE = 3
+_CONTINUE_PROMPT = ("Your reply was cut off at the output limit. Continue EXACTLY from the last character you "
+                    "wrote: no repetition, no new code fence, no commentary. Finish the notebook and close "
+                    "the ```python block.")
+
+
+def _finish_reason(resp: dict) -> str:
+    try:
+        ch = (resp.get("choices") or [{}])[0]
+        return str(ch.get("finish_reason") or resp.get("stop_reason") or "").lower()
+    except Exception:
+        return ""
+
+
+def _stitch(prev: str, more: str) -> str:
+    """Join a continuation onto the cut-off text: drop a re-opened code fence and
+    any overlap the model repeated."""
+    more = re.sub(r"^\s*```(?:python)?\s*\n", "", more or "")
+    tail = prev[-400:]
+    for k in range(min(len(tail), len(more), 300), 20, -1):
+        if tail.endswith(more[:k]):
+            more = more[k:]
+            break
+    return prev + more
+
+
+def _chat_once(payload: dict, model: str):
     try:
         return _invoke_chat(payload, model)
     except RuntimeError as e:
-        if "temperature" not in str(e).lower():
+        if "temperature" not in str(e).lower() or "temperature" not in payload:
             raise
         payload.pop("temperature")
         return _invoke_chat(payload, model)
+
+
+def _chat(messages: list, model: str):
+    """One conversion reply, never silently cut: the largest output budget the endpoint
+    accepts, then up to _MAX_CONTINUE continuation calls while the reply stops at the
+    limit. resp["_truncated"] is True when it still did not finish."""
+    last_err = None
+    for budget in _OUT_BUDGETS:
+        payload = {"messages": messages, "max_tokens": budget, "temperature": 0.1}
+        try:
+            text, resp = _chat_once(payload, model)
+            break
+        except RuntimeError as e:
+            last_err = e
+            if not re.search(r"max_tokens|max tokens|maximum|too large|exceed", str(e), re.I):
+                raise
+    else:
+        raise last_err
+    usage = dict(resp.get("usage") or {})
+    n = 0
+    while _finish_reason(resp) in ("length", "max_tokens") and n < _MAX_CONTINUE:
+        n += 1
+        cont = messages + [{"role": "assistant", "content": text}, {"role": "user", "content": _CONTINUE_PROMPT}]
+        more, resp = _chat_once(dict(payload, messages=cont), model)
+        text = _stitch(text, more)
+        for k, v in (resp.get("usage") or {}).items():
+            if isinstance(v, (int, float)):
+                usage[k] = usage.get(k, 0) + v
+    resp = dict(resp, usage=usage, _continued=n,
+                _truncated=_finish_reason(resp) in ("length", "max_tokens"))
+    return text, resp
 
 
 _BOILERPLATE = [
@@ -483,6 +565,10 @@ def _extract_code(text: str) -> str:
     if matches:
         # Return the longest code block (main conversion)
         return max(matches, key=len).strip()
+    # A reply cut off inside its code block has no closing fence: keep the code after the opening one.
+    m = re.search(r"```(?:python)?\s*\n(.*)$", text or "", re.DOTALL)
+    if m:
+        return m.group(1).strip()
     # Fallback: if no code block, return full text
     return text.strip()
 

@@ -73,6 +73,36 @@ def _status(v) -> str:
     return (v or "").lower() or "—"
 
 
+def layer_status(r: dict, layer: str) -> str:
+    """Status of the Run & compare / AI review layer for the export, saying why it has
+    none: still queued or running, not applicable (the object writes data), or not run."""
+    x = r.get(layer) or {}
+    if x.get("state"):
+        return "running"
+    if x.get("status"):
+        return _status(x.get("status"))
+    ap = r.get("autopilot") or {}
+    if ap.get("running"):
+        return "running"
+    if ap.get("queued"):
+        return "queued"
+    if layer == "exec" and not r.get("read_only"):
+        return "n/a (writes data)"
+    if layer == "exec" and (r.get("status") or "").lower() == "fail":
+        return "blocked (static fail)"
+    return "not run"
+
+
+def source_compared(e: dict) -> str:
+    """Yes when the source result was really compared, No when only Databricks ran."""
+    ids = {c.get("id") for c in (e or {}).get("checks") or []}
+    if ids & {"exec_count", "exec_value", "exec_cols", "exec_sums"}:
+        return "Yes"
+    if "exec_run" in ids:
+        return "No — Databricks side only"
+    return ""
+
+
 def _sheet(wb, title, headers, rows, widths, status_cols=()):
     ws = wb.create_sheet(title)
     ws.append(headers)
@@ -146,8 +176,8 @@ def build_workbook(results: list, meta: dict | None = None) -> bytes:
         ws.cell(row=i, column=2, value=safe_cell(v))
     head_row = 3 + len(info) + 1
     headers = ["Notebook", "Type", "Read-only", "Overall", "Static checks", "Checks passed",
-               "Logic matched", "Run & compare", "Run & compare detail", "AI review", "AI summary",
-               "AI issues", "Run link"]
+               "Logic matched", "Run & compare", "Source compared", "Run & compare detail", "AI review",
+               "AI summary", "AI issues", "Run link"]
     for c, h in enumerate(headers, start=1):
         cell = ws.cell(row=head_row, column=c, value=h)
         cell.fill, cell.font, cell.border = _HEAD_FILL, _HEAD_FONT, _BORDER
@@ -160,12 +190,12 @@ def build_workbook(results: list, meta: dict | None = None) -> bytes:
             r.get("name"), (r.get("object_type") or "").replace("_", " ").upper(), bool(r.get("read_only")),
             overall_status(r), _status(r.get("status")), _check_counts(checks),
             f"{logic_ok} of {len(logic)}" if logic else "",
-            _status(e.get("status")) if e else "not run", _exec_detail(e),
-            _status(a.get("status")) if a else "not run", a.get("summary") or a.get("error") or "",
+            layer_status(r, "exec"), source_compared(e), _exec_detail(e),
+            layer_status(r, "ai"), a.get("summary") or a.get("error") or "",
             len(a.get("issues") or []) if a else "", e.get("run_url") or "",
         )])
-    _style_body(ws, head_row + 1, len(headers), (4, 5, 8, 10))
-    for i, w in enumerate((38, 12, 10, 11, 13, 13, 13, 14, 50, 11, 60, 9, 40), start=1):
+    _style_body(ws, head_row + 1, len(headers), (4, 5, 8, 11))
+    for i, w in enumerate((38, 12, 10, 11, 13, 13, 13, 16, 16, 50, 11, 60, 9, 40), start=1):
         ws.column_dimensions[get_column_letter(i)].width = w
     ws.freeze_panes = ws.cell(row=head_row + 1, column=2)
     if results:

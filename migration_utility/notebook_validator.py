@@ -867,6 +867,18 @@ def _table_names(an: dict) -> dict:
     return out
 
 
+# The AI reviewer sees the whole object (Claude has room for it); cutting the source made it
+# report "the T-SQL source is truncated" for every long generator procedure.
+AI_SOURCE_MAX = 150_000
+AI_CODE_MAX = 200_000
+
+_ELIDED = re.compile(
+    r"(?im)^\s*#.*?\b(remaining (?:columns?|fields?|logic|rows?|cases?)|same pattern|for brevity|"
+    r"abbreviated|not shown|left as an exercise|and so on|repeat (?:for|the same))\b.*$"
+    r"|^\s*#\s*\.\.\.\s*$|^\s*\.\.\.\s*#.*$|^\s*(?:\.\.\.|…)\s*,?\s*$")
+_SYS_OBJ = re.compile(r"(?i)(^|\.)(sys|information_schema)\.|(^|\.)dm_\w+$")
+
+
 def static_validate(name: str, object_type: str, source_sql: str, pyspark_code: str,
                     helper_code: str = "", source_type: str = "") -> dict:
     """Run every offline check for one converted object. source_type (the configured
@@ -1102,6 +1114,30 @@ def static_validate(name: str, object_type: str, source_sql: str, pyspark_code: 
         checks.append(_chk("todo", "Manual-review markers", WARN,
                            "Converter left markers that need a human: " + ", ".join(todos)))
 
+    # 13. Completeness: the converter abbreviated ("remaining columns follow the same pattern")
+    # or the notebook is far shorter than the logic it replaces.
+    elided = sorted({m.group(0).strip()[:60] for m in _ELIDED.finditer(pyspark_code or "")})
+    if elided:
+        checks.append(_chk("complete", "Complete conversion", FAIL,
+                           "The notebook abbreviates the conversion — parts of the source logic are missing. "
+                           "Convert again (or Fix with AI).", elided[:6]))
+    elif src and (source_sql or "").strip():
+        s_lines = len([ln for ln in _strip_sql_comments(source_sql).splitlines() if ln.strip()])
+        n_lines = len([ln for ln in (pyspark_code or "").splitlines() if ln.strip() and not ln.strip().startswith("#")])
+        if s_lines >= 120 and n_lines < s_lines * 0.25:
+            checks.append(_chk("complete", "Complete conversion", WARN,
+                               f"The notebook has {n_lines} code lines for {s_lines} source lines — check that no "
+                               "logic was left out."))
+
+    # 14. SQL Server system catalog: no such tables in Unity Catalog.
+    if src:
+        sys_objs = sorted({t for t in src.get("tables", []) if _SYS_OBJ.search(t)})
+        if sys_objs:
+            checks.append(_chk("sysobj", "SQL Server system views", WARN,
+                               "The source reads SQL Server system views; they do not exist in Databricks. Use "
+                               "{catalog}.information_schema.tables / columns and DESCRIBE DETAIL (size, files) "
+                               "instead.", sys_objs))
+
     read_only = bool(src and src["read_only"] and (not an["writes"] or view_writes))
     return {**base, "status": overall(checks), "checks": checks,
             "read_only": read_only, "params": (src or {}).get("params", []),
@@ -1247,7 +1283,8 @@ def harness_table_map(static_result: dict, catalog: str, schema: str, query_fn) 
 # Execution check — harness notebook + comparison
 # ═══════════════════════════════════════════════════════════════════════════
 
-def build_harness(name: str, pyspark_code: str, helper_code: str = "", table_map: dict | None = None) -> str:
+def build_harness(name: str, pyspark_code: str, helper_code: str = "", table_map: dict | None = None,
+                  fn_params: list | None = None) -> str:
     """Notebook source that exec()s the converted code with writes blocked and
     exits with JSON stats of its result DataFrame. Code travels base64-encoded
     so no quoting in the converted notebook can break the harness. table_map
@@ -1256,6 +1293,10 @@ def build_harness(name: str, pyspark_code: str, helper_code: str = "", table_map
     b64 = base64.b64encode((pyspark_code or "").encode("utf-8")).decode("ascii")
     hb64 = base64.b64encode((helper_code or "").encode("utf-8")).decode("ascii")
     tmap = base64.b64encode(json.dumps(table_map or {}).encode("utf-8")).decode("ascii")
+    # Functions: the notebook may only define the function; the harness then calls it with
+    # the same parameter values the source was called with (fn_params = names in order).
+    fnp = base64.b64encode(json.dumps(fn_params if fn_params is not None else None).encode("utf-8")).decode("ascii")
+    fn_key = re.sub(r"[^a-z0-9]", "", str(name or "").split(".")[-1].lower())
     # The name lands in a comment line: strip line breaks so it can never
     # start a new line of executable code in the harness.
     safe_name = re.sub(r"[\r\n\u2028\u2029]+", " ", str(name or ""))[:200]
@@ -1393,6 +1434,40 @@ if _df is None:
     _dfs = [k for k, v in _ns.items() if _is_df(v) and not k.startswith("_")]
     if _dfs:
         _df, _src = _ns[_dfs[-1]], _dfs[-1]
+
+_FN_PARAMS = json.loads(base64.b64decode("{fnp}").decode("utf-8"))
+if _df is None and out["executed"] and _FN_PARAMS is not None:
+    import inspect
+    def _norm(n):
+        return re.sub(r"[^a-z0-9]", "", n.lower())
+    _fns = [(k, v) for k, v in _ns.items() if inspect.isfunction(v) and not k.startswith("_")
+            and getattr(v, "__module__", "") == "__validation__"]
+    _want = "{fn_key}"
+    _pick = [f for k, f in _fns if _norm(k) in (_want, _want[2:] if _want.startswith("fn") else _want)]
+    if not _pick:
+        _pick = [f for k, f in _fns if len(inspect.signature(f).parameters) == len(_FN_PARAMS)][-1:]
+    _vals = []
+    for _p in _FN_PARAMS:
+        try:
+            _vals.append(dbutils.widgets.get(_p))
+        except Exception:
+            _vals.append(None)
+    for _f in _pick[:1]:
+        for _mk in (lambda: [F.lit(v) for v in _vals], lambda: list(_vals)):
+            try:
+                _r = _f(*_mk())
+            except Exception as e:
+                out["fn_call_error"] = (type(e).__name__ + ": " + str(e))[:300]
+                continue
+            if _is_df(_r):
+                _df, _src = _r, _f.__name__ + "(...)"
+            elif _r is not None and type(_r).__name__ == "Column":
+                _df, _src = spark.range(1).select(_r.alias("result")), _f.__name__ + "(...)"
+            elif _r is not None:
+                _df, _src = spark.createDataFrame([(str(_r),)], "result string"), _f.__name__ + "(...)"
+            if _df is not None:
+                out.pop("fn_call_error", None)
+                break
 
 if _df is not None and out["executed"]:
     try:
@@ -1622,8 +1697,75 @@ def source_exec_statement(object_name: str, object_type: str, static_result: dic
     if otype == "stored_procedure":
         return f"EXEC {q} " + ", ".join(assigns), args
     if otype == "udf":
-        return None, "Functions are validated through the objects that call them."
+        # T-SQL functions take every argument positionally; DEFAULT uses the declared default.
+        holes, fargs = [], []
+        for prm in static_result.get("params", []):
+            v = vals.get(prm["name"].lower())
+            if v is None or str(v).strip() == "":
+                if prm.get("default") is None:
+                    return None, f"Enter a value for @{prm['name']} to run the source side."
+                holes.append("DEFAULT")
+                continue
+            holes.append("?")
+            fargs.append(v)
+        call = f"{q}({', '.join(holes)})"
+        if static_result.get("returns_table"):
+            return f"SELECT * FROM {call}", fargs
+        return f"SELECT {call} AS result", fargs
     return None, f"Unsupported object type '{object_type}'."
+
+
+_EQ_COL = r"(?:\[?(?P<a>\w+)\]?\.)?\[?(?P<c>[A-Za-z_]\w*)\]?"
+_EQ_EXPR = re.compile(r"(?:(?P<fn>YEAR|MONTH|DAY)\s*\(\s*" + _EQ_COL + r"\s*\)|" + _EQ_COL.replace("?P<a>", "?P<a2>")
+                      .replace("?P<c>", "?P<c2>") + r")$", re.I)
+_SQL_WORDS = {"and", "or", "not", "where", "on", "set", "select", "when", "then", "else", "case", "null", "is",
+              "in", "exists", "declare", "return", "returns", "begin", "end", "if", "while"}
+
+
+def eq_param_probes(static_result: dict, source_sql: str, names: list[str]) -> dict:
+    """T-SQL read-only queries that sample a real value for parameters compared with
+    `=` (WHERE CustomerId = @CustomerId, YEAR(d) = @Year), so Run & compare compares a
+    slice that has rows instead of asking the user to type one.
+
+    Returns {param: [(sql, label), ...]} — one candidate per source table that may hold
+    the column; the most frequent non-NULL value is picked. Identifiers are validated
+    (word characters only) and bracket-quoted; no value from the source text is ever
+    interpolated as a literal."""
+    clean = _strip_sql_comments(source_sql or "")
+    tables = [t for t in static_result.get("source_tables", []) if re.match(r"^[\w.\[\]]+$", t or "")]
+    out = {}
+    for name in names:
+        p = r"@" + re.escape(name) + r"\b"
+        exprs = []
+        for m in re.finditer(r"((?:YEAR|MONTH|DAY)\s*\(\s*[\w.\[\]]+\s*\)|[\w.\[\]]+)\s*=\s*" + p, clean, re.I):
+            exprs.append(m.group(1))
+        for m in re.finditer(p + r"\s*=\s*((?:YEAR|MONTH|DAY)\s*\(\s*[\w.\[\]]+\s*\)|[\w.\[\]]+)", clean, re.I):
+            exprs.append(m.group(1))
+        cands, seen = [], set()
+        for e in exprs:
+            m = _EQ_EXPR.match(e.strip())
+            if not m:
+                continue
+            col = m.group("c") or m.group("c2")
+            fn = (m.group("fn") or "").upper()
+            if not col or col.lower() in _SQL_WORDS or col.startswith("@"):
+                continue
+            sel = f"{fn}([{col}])" if fn else f"[{col}]"
+            for t in tables:
+                parts = [x.strip("[]") for x in t.split(".") if x.strip("[]")]
+                if not parts or not all(re.match(r"^\w+$", x) for x in parts):
+                    continue
+                fq = ".".join(f"[{x}]" for x in parts[-2:])
+                key = (sel, fq)
+                if key in seen:
+                    continue
+                seen.add(key)
+                cands.append((f"SELECT TOP 1 {sel} AS v FROM {fq} WHERE [{col}] IS NOT NULL "
+                              f"GROUP BY {sel} ORDER BY COUNT(*) DESC",
+                              f"{'.'.join(parts[-2:])}.{col}" + (f" ({fn.lower()})" if fn else "")))
+        if cands:
+            out[name] = cands
+    return out
 
 
 def profile_rows(columns: list[str], rows: list, capped: bool = False, scalar: bool = False) -> dict:
@@ -1689,7 +1831,10 @@ def compare_profiles(src: dict, tgt: dict) -> dict:
     checks.append(_chk("exec_run", "Notebook run", PASS,
                        f"Ran on serverless; compared {tgt.get('result_source') or 'result'}."))
     if not src:
-        checks.append(_chk("exec_cmp", "Source comparison", SKIP, "Source result not available — only the Databricks side was executed."))
+        # Only half the check ran: never report PASS for a result nobody compared.
+        checks.append(_chk("exec_cmp", "Source comparison", WARN,
+                           "NOT COMPARED — the source query did not run, so only the Databricks side was "
+                           "executed. The reason is under 'Source side'."))
         return {"status": overall(checks), "checks": checks}
 
     sc, tc = src.get("row_count"), tgt.get("row_count")
@@ -1699,8 +1844,9 @@ def compare_profiles(src: dict, tgt: dict) -> dict:
                                                "(assign the final rows to result_df or display(df))."))
         return {"status": overall(checks), "checks": checks}
     if sc is None:
-        checks.append(_chk("exec_cmp", "Source comparison", SKIP,
-                           src.get("error") or "Source result not available — only the Databricks side was executed."))
+        checks.append(_chk("exec_cmp", "Source comparison", WARN,
+                           "NOT COMPARED — " + (src.get("error") or "the source result is not available; only the "
+                                                                   "Databricks side was executed.")))
         return {"status": overall(checks), "checks": checks}
     if src.get("scalar"):
         checks.extend(_scalar_compare(src, tgt))
@@ -1808,8 +1954,8 @@ def ai_review_messages(name: str, source_sql: str, pyspark_code: str, static_res
     return [
         {"role": "system", "content": AI_REVIEW_SYSTEM.format(
             dialect=dialect, facts=sql_dialects.REVIEW_FACTS.get(dkey, "standard SQL semantics."))},
-        {"role": "user", "content": f"Object: {name} ({dialect})\n\n```sql\n{(source_sql or '')[:8000]}\n```\n\n"
-                                    f"```python\n{(pyspark_code or '')[:10000]}\n```{known}"},
+        {"role": "user", "content": f"Object: {name} ({dialect})\n\n```sql\n{(source_sql or '')[:AI_SOURCE_MAX]}\n```\n\n"
+                                    f"```python\n{(pyspark_code or '')[:AI_CODE_MAX]}\n```{known}"},
     ]
 
 
