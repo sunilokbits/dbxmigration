@@ -345,6 +345,8 @@ async function _valAutopilot(idx, opts){
   _valSave(); valRender();
 }
 
+const VAL_CONCURRENCY = 6;
+
 async function _valPool(items, n, fn){
   let i = 0;
   const run = async () => { while(i < items.length){ const k = items[i++]; await fn(k); } };
@@ -505,18 +507,20 @@ async function validateAll(){
     const s = d.summary||{};
     toast(`Validation: ${s.pass||0} pass · ${s.warn||0} warn · ${s.fail||0} fail`, s.fail ? 'terr' : (s.warn ? 'tinfo' : 'tok'), 4500);
     if(opts.auto){
-      lbl.textContent = 'Autopilot running…';
-      await _valPool(VALIDATION.results.map((_, i) => i), 3, i => _valAutopilot(i, opts));
+      lbl.textContent = `Autopilot running, ${Math.min(VAL_CONCURRENCY, VALIDATION.results.length)} notebooks in parallel…`;
+      await _valPool(VALIDATION.results.map((_, i) => i), VAL_CONCURRENCY, i => _valAutopilot(i, opts).catch(e => console.warn('Autopilot', i, e)));
       const ready = VALIDATION.results.filter(r => _valReadiness(r).label==='Ready to deploy').length;
       toast(`AI Autopilot finished: ${ready} of ${VALIDATION.results.length} ready to deploy.`, 'tok', 6000);
       return;
     }
+    // exec + AI review for every notebook, VAL_CONCURRENCY at a time (not all at once)
     const jobs = [];
-    if(opts.exec) VALIDATION.results.forEach((x, i) => { if(x.read_only && x.status!=='fail') jobs.push(valRunExec(i)); });
-    if(opts.ai) VALIDATION.results.forEach((x, i) => jobs.push(valRunAi(i)));
+    if(opts.exec) VALIDATION.results.forEach((x, i) => { if(x.read_only && x.status!=='fail') jobs.push(() => valRunExec(i)); });
+    if(opts.ai) VALIDATION.results.forEach((x, i) => jobs.push(() => valRunAi(i)));
     if(opts.exec && !VALIDATION.results.some(x => x.read_only && x.status!=='fail'))
       toast('Run & compare skipped: no read-only notebook passed the static checks.','tinfo',4500);
-    await Promise.all(jobs);
+    if(jobs.length) lbl.textContent = `Running ${jobs.length} check${jobs.length!==1?'s':''}, ${Math.min(VAL_CONCURRENCY, jobs.length)} in parallel…`;
+    await _valPool(jobs, VAL_CONCURRENCY, f => f().catch(() => {}));
   }catch(e){
     G('valResults').innerHTML = `<div class="alert a-err"><span class="a-ico">✕</span>${_vesc(e.message)}</div>`;
     toast('Validation error: '+e.message,'terr');

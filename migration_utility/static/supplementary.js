@@ -1039,6 +1039,8 @@ function _renderAiTabs(){
   if(nbBar) nbBar.style.display = '';
 }
 
+var AI_CONVERT_CONCURRENCY = 6;
+
 window.aiConvertSelected = async function(){
   var sel = (typeof getSel === 'function') ? getSel() : [];
   if(!sel.length){ alert('No objects selected. Please check one or more SQL objects, then click AI SQL \u2192 PySpark.'); return; }
@@ -1061,28 +1063,33 @@ window.aiConvertSelected = async function(){
   if(nbBar) nbBar.style.display = 'none';
   if(pyBadge) pyBadge.style.display = 'none';
 
+  // Convert in parallel: a bounded pool of AI calls (the app serves 2 workers x
+  // 8 threads), results kept in the order the objects were selected.
   var errors = [];
-  for(var i = 0; i < sel.length; i++){
+  var slots = new Array(sel.length);
+  var errSlots = new Array(sel.length);
+  var POOL = Math.min(AI_CONVERT_CONCURRENCY, sel.length);
+  var next = 0, done = 0, running = 0, t0 = Date.now();
+  function showProgress(){
+    if(prog) prog.style.width = Math.max(3, Math.round(done / sel.length * 100)) + '%';
+    var secs = Math.round((Date.now() - t0) / 1000);
+    if(codeOut) codeOut.innerHTML = '<div class="loading-state"><div class="spin spin-lg"></div><span>Converting in parallel: '
+      + done + '/' + sel.length + ' done \u00b7 ' + running + ' running \u00b7 ' + secs + 's</span></div>';
+  }
+  async function convertOne(i){
     var obj = sel[i];
     var name = obj.key || obj.name || '';
     var code = obj.code || '';
     var objType = obj.object_type || obj.type || 'stored_procedure';
-
-    var pctBase = Math.round(((i + 0.5) / sel.length) * 100);
-    if(prog) prog.style.width = pctBase + '%';
-    if(codeOut) codeOut.innerHTML = '<div class="loading-state"><div class="spin spin-lg"></div><span>Converting ' + (i+1) + '/' + sel.length + ': ' + name + '\u2026</span></div>';
-
     try {
       var r = await fetch('/api/v1/convert/ai-convert', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: {'Content-Type': 'application/json', 'X-Requested-With': 'MigrationStudio'},
         body: JSON.stringify({name: name, model: model, code: code, object_type: objType})
       });
-      var data = await r.json();
-      if(!data.success){
-        errors.push(name + ': ' + (data.error || 'Unknown error'));
-        continue;
-      }
+      var data;
+      try { data = await r.json(); } catch(pe) { data = {success: false, error: 'HTTP ' + r.status}; }
+      if(!data.success){ errSlots[i] = name + ': ' + (data.error || 'Unknown error'); return; }
       // One provenance line; manual-review notes and syntax errors only when present.
       // Token usage stays out of the notebook (logged to the console instead).
       var header = '# Converted from ' + (({snowflake:'Snowflake SQL', redshift:'Redshift SQL', postgres:'PostgreSQL', oracle:'Oracle PL/SQL', mysql:'MySQL', teradata:'Teradata SQL', bigquery:'BigQuery SQL'})[data.dialect] || 'T-SQL') + ' by Migration Studio AI (' + data.model + ', ' + new Date().toISOString().slice(0,10) + ')\n';
@@ -1090,11 +1097,28 @@ window.aiConvertSelected = async function(){
       if(data.valid_syntax === false) header += '# WARNING: syntax error: ' + (data.syntax_errors||[]).join('; ') + '\n';
       header += '\n';
       if(data.usage) console.info('[AI convert]', name, 'tokens', data.usage, data.repaired ? '(auto-repaired)' : '');
-      AI_RESULTS.push({name: name, objType: objType, code: data.pyspark_code, header: header});
+      slots[i] = {name: name, objType: objType, code: data.pyspark_code, header: header};
     } catch(e) {
-      errors.push(name + ': ' + e.message);
+      errSlots[i] = name + ': ' + e.message;
     }
   }
+  async function worker(){
+    while(next < sel.length){
+      var i = next++;
+      running++; showProgress();
+      await convertOne(i);
+      running--; done++; showProgress();
+    }
+  }
+  var ticker = setInterval(showProgress, 1000);
+  try {
+    var workers = [];
+    for(var w = 0; w < POOL; w++) workers.push(worker());
+    await Promise.all(workers);
+  } finally { clearInterval(ticker); }
+  slots.forEach(function(x){ if(x) AI_RESULTS.push(x); });
+  errSlots.forEach(function(x){ if(x) errors.push(x); });
+  console.info('[AI convert] ' + sel.length + ' objects in ' + Math.round((Date.now() - t0) / 1000) + 's, ' + POOL + ' at a time');
 
   if(prog){ prog.style.width = '100%'; setTimeout(function(){ prog.style.width='0%'; }, 600); }
   if(btn) btn.disabled = false;

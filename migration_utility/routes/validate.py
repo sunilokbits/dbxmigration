@@ -28,6 +28,7 @@ validate_bp = Blueprint("validate", __name__, url_prefix="/api/v1")
 
 _SOURCE_ROW_CAP = 100_000
 _SQLSERVER_FAMILY = ("sqlserver", "azuresql", "synapse")
+_VALIDATE_WORKERS = 8
 
 
 def _source_sql_for(name: str, given: str) -> str:
@@ -100,8 +101,8 @@ def validate_notebooks():
     check_catalog = bool(data.get("check_catalog")) and catalog and schema
 
     stype = (data.get("source_type") or "").strip().lower() or _source_type()
-    results = []
-    for o in objects:
+
+    def one(o):
         name = (o.get("name") or "").strip()
         try:
             src_sql = _source_sql_for(name, o.get("source_sql"))
@@ -110,11 +111,42 @@ def validate_notebooks():
             if check_catalog and r["checks"][0]["status"] == nv.PASS:
                 r["checks"].append(nv.catalog_validate(r, catalog, schema, _catalog_query))
                 r["status"] = nv.overall(r["checks"])
+            return r
         except Exception as e:  # never let one object break the batch
             logger.exception("Validation crashed for %s", name)
-            r = {"name": name, "object_type": o.get("object_type", ""), "status": nv.FAIL, "read_only": False,
-                 "checks": [nv._chk("internal", "Validator", nv.FAIL, f"Validator error: {str(e)[:300]}")]}
-        results.append(r)
+            return {"name": name, "object_type": o.get("object_type", ""), "status": nv.FAIL, "read_only": False,
+                    "checks": [nv._chk("internal", "Validator", nv.FAIL, f"Validator error: {str(e)[:300]}")]}
+
+    # Objects are independent: check them in parallel (the Unity Catalog lookups
+    # are network-bound), results in the order they were sent.
+    if len(objects) > 1:
+        import threading
+        import dbsql_client
+        results = [None] * len(objects)
+        nxt = iter(range(len(objects)))
+        lock = threading.Lock()
+
+        def worker():
+            # each worker reuses one warehouse connection, closed when it is done
+            try:
+                while True:
+                    with lock:
+                        i = next(nxt, None)
+                    if i is None:
+                        return
+                    results[i] = one(objects[i])
+            finally:
+                if check_catalog:
+                    dbsql_client.close_thread_connection()
+
+        threads = [threading.Thread(target=worker, daemon=True)
+                   for _ in range(min(_VALIDATE_WORKERS, len(objects)))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    else:
+        results = [one(o) for o in objects]
 
     summary = {s: sum(1 for r in results if r["status"] == s) for s in (nv.PASS, nv.WARN, nv.FAIL)}
     try:

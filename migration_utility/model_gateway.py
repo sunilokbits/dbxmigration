@@ -29,6 +29,20 @@ _TTL = 300
 _EMBED_RX = re.compile(r"(?i)(gte|bge|embed|e5-|rerank)")
 
 
+_RATE_RETRIES = 3
+
+
+def _rate_wait(n: int, retry_after=None) -> float:
+    """Seconds to wait before retry n after an HTTP 429 (honours Retry-After, max 20 s)."""
+    try:
+        if retry_after:
+            return min(20.0, max(0.5, float(retry_after)))
+    except (TypeError, ValueError):
+        pass
+    import random
+    return min(20.0, 2.0 * (2 ** (n - 1)) + random.uniform(0, 1.0))
+
+
 class ModelError(RuntimeError):
     def __init__(self, msg, status=502, attempts=None):
         super().__init__(msg)
@@ -178,7 +192,8 @@ def invoke(endpoint: str, payload: dict, feature: str = "ai", timeout: int = 120
     for ep in order:
         for tok in tokens:
             body = dict(payload)
-            for _ in range(2):
+            busy = 0
+            for _ in range(2 + _RATE_RETRIES):
                 try:
                     r = requests.post(f"{host}/serving-endpoints/{quote(ep, safe='')}/invocations", json=body,
                                       headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
@@ -204,6 +219,12 @@ def invoke(endpoint: str, payload: dict, feature: str = "ai", timeout: int = 120
                                 f"app.yml resources) to use it directly.")
                     return {"resp": resp, "text": text_of(resp), "endpoint": ep, "requested": requested,
                             "note": note, "usage": resp.get("usage") or {}}
+                if r.status_code == 429 and busy < _RATE_RETRIES:
+                    # parallel conversions can briefly exceed the endpoint's rate
+                    # limit: wait and retry the same model before falling back
+                    busy += 1
+                    time.sleep(_rate_wait(busy, r.headers.get("Retry-After")))
+                    continue
                 if r.status_code == 400:
                     trimmed = _drop_bad_params(body, r.text)
                     if trimmed is not None:

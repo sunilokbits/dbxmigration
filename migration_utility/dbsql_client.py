@@ -186,6 +186,23 @@ def get_connection():
     return _local.conn
 
 
+def close_thread_connection():
+    """Close this thread's connection, if any. Short-lived worker threads (a
+    ThreadPoolExecutor inside one request) call this so they don't leave an
+    open warehouse session behind."""
+    conn = getattr(_local, "conn", None)
+    if conn is None:
+        return
+    _local.conn = None
+    with _connections_lock:
+        if conn in _open_connections:
+            _open_connections.remove(conn)
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
 def execute_query(sql: str, params: dict | None = None) -> list[dict]:
     """Execute a SELECT and return rows as list of dicts."""
     conn = get_connection()
