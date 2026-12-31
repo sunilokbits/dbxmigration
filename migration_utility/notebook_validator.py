@@ -876,6 +876,7 @@ _ELIDED = re.compile(
     r"(?im)^\s*#.*?\b(remaining (?:columns?|fields?|logic|rows?|cases?)|same pattern|for brevity|"
     r"abbreviated|not shown|left as an exercise|and so on|repeat (?:for|the same))\b.*$"
     r"|^\s*#\s*\.\.\.\s*$|^\s*\.\.\.\s*#.*$|^\s*(?:\.\.\.|…)\s*,?\s*$")
+_PIPELINE_COL = re.compile(r"^(__\w+|_rescued_data)$", re.I)
 _SYS_OBJ = re.compile(r"(?i)(^|\.)(sys|information_schema)\.|(^|\.)dm_\w+$")
 
 
@@ -1395,12 +1396,33 @@ class _DbutilsProxy:
 
 _WRITE_SQL = re.compile(r"^\\s*(INSERT|UPDATE|DELETE|MERGE|TRUNCATE|DROP|CREATE|ALTER|REPLACE|COPY|OPTIMIZE|VACUUM|GRANT|REVOKE|RESTORE)\\b", re.I)
 
+_FN_DEF = re.compile(r"^\\s*CREATE\\s+(?:OR\\s+REPLACE\\s+)?(?:TEMP(?:ORARY)?\\s+)?FUNCTION\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?([`\\w.]+)", re.I)
+_fn_alias = []
+def _fn_rewrite(q):
+    """A notebook that defines its own SQL function and then calls it: create it as a
+    TEMPORARY function (nothing is written to Unity Catalog) and point the calls at it."""
+    m = _FN_DEF.match(q)
+    if m:
+        parts = [p for p in m.group(1).replace("`", "").split(".") if p]
+        short = parts[-1]
+        if len(parts) > 1:
+            _fn_alias.append((re.compile(r"`?" + r"`?\\.`?".join(re.escape(p) for p in parts) + r"`?", re.I), short))
+        _skipped.append("CREATE FUNCTION " + ".".join(parts) + " -> temporary " + short)
+        return "CREATE OR REPLACE TEMPORARY FUNCTION " + short + q[m.end():], True
+    for rx, short in _fn_alias:
+        q = rx.sub(short, q)
+    return q, False
+
 class _SparkProxy:
     """spark with write statements in spark.sql() skipped (recorded) — the
     converted notebook runs read-only."""
     def __init__(self, real):
         self._real = real
     def sql(self, sqlQuery, *a, **k):
+        if isinstance(sqlQuery, str):
+            sqlQuery, is_fn = _fn_rewrite(sqlQuery)
+            if is_fn:
+                return self._real.sql(sqlQuery, *a, **k)
         if isinstance(sqlQuery, str) and _WRITE_SQL.match(sqlQuery):
             _skipped.append(sqlQuery.strip()[:120])
             return self._real.range(0)
@@ -1594,6 +1616,36 @@ def suggest_param_values(static_result: dict, source_sql: str, given: dict | Non
             out[name] = {"value": "%", "reason": "LIKE pattern — matches every row"}
         elif side == "top" and is_num:
             out[name] = {"value": "1000", "reason": "TOP / LIMIT size"}
+    return out
+
+
+def sample_function_args(static_result: dict, names: list[str]) -> dict:
+    """Test inputs for a scalar / table function's parameters (no table to sample from):
+    the source and the converted function get the same value, so any valid value of the
+    declared type is a fair test. {name: {"value", "reason"}}."""
+    out = {}
+    types = {p["name"].lower(): str(p.get("type") or "").upper() for p in static_result.get("params", [])}
+    for n in names:
+        t, low = types.get(n.lower(), ""), n.lower()
+        if re.match(r"^(DATETIME2?|SMALLDATETIME|DATETIMEOFFSET|TIMESTAMP)", t):
+            v = "2024-06-15 10:30:00"
+        elif re.match(r"^DATE\b", t):
+            v = "2024-06-15"
+        elif re.match(r"^(BIT|BOOL)", t):
+            v = "1"
+        elif re.match(r"^(DECIMAL|NUMERIC|MONEY|SMALLMONEY|FLOAT|REAL|DOUBLE)", t):
+            v = "123.45"
+        elif re.match(r"^(TINYINT|SMALLINT|INT|INTEGER|BIGINT)", t):
+            v = "2024" if "year" in low else ("6" if "month" in low else "1")
+        elif "email" in low or "mail" in low:
+            v = "john.doe@example.com"
+        elif re.search(r"phone|mobile", low):
+            v = "+1-555-0100"
+        elif re.match(r"^(N?VARCHAR|N?CHAR|N?TEXT|STRING)", t) or not t:
+            v = "Sample"
+        else:
+            continue
+        out[n] = {"value": v, "reason": f"test input for the function ({t.lower() or 'text'})"}
     return out
 
 
@@ -1863,14 +1915,26 @@ def compare_profiles(src: dict, tgt: dict) -> dict:
     s_cols = {c.lower(): c for c in src.get("columns", [])}
     t_cols = {c.lower(): c for c in tgt.get("columns", [])}
     miss = [s_cols[k] for k in s_cols if k not in t_cols]
-    extra = [t_cols[k] for k in t_cols if k not in s_cols]
+    extra_all = [t_cols[k] for k in t_cols if k not in s_cols]
+    # Audit columns the migration pipeline adds to every silver table (__landing_ts, __batch_id,
+    # _rescued_data, …) come along with SELECT * — not a difference in the converted logic.
+    audit = [c for c in extra_all if _PIPELINE_COL.match(c)]
+    extra = [c for c in extra_all if not _PIPELINE_COL.match(c)]
+    note = f" ({len(audit)} pipeline audit column(s) ignored)" if audit else ""
     if miss:
         checks.append(_chk("exec_cols", "Result columns", FAIL,
                            f"{len(miss)} source column(s) missing from the Databricks result.", miss + [f"+{e}" for e in extra]))
     elif extra:
-        checks.append(_chk("exec_cols", "Result columns", WARN, f"Databricks result has {len(extra)} extra column(s).", extra))
+        checks.append(_chk("exec_cols", "Result columns", WARN,
+                           f"Databricks result has {len(extra)} extra column(s){note}.", extra))
     else:
-        checks.append(_chk("exec_cols", "Result columns", PASS, f"Same {len(s_cols)} column(s)."))
+        checks.append(_chk("exec_cols", "Result columns", PASS, f"Same {len(s_cols)} column(s){note}."))
+
+    if src.get("capped"):
+        # Totals of a capped source fetch can never match the full Databricks result.
+        checks.append(_chk("exec_sums", "Numeric SUMs", INFO,
+                           f"Not compared — the source result was capped at {sc:,} rows."))
+        return {"status": overall(checks), "checks": checks}
 
     t_sums = {k.lower(): v for k, v in (tgt.get("sums") or {}).items()}
     bad, warn = [], []
@@ -1884,7 +1948,8 @@ def compare_profiles(src: dict, tgt: dict) -> dict:
         var = abs(s - b)
         pct = (var / abs(s) * 100) if s != 0 else (0.0 if var < 0.01 else 100.0)
         # Same thresholds as the per-table reconciliation task.
-        st = PASS if var < 0.01 else (WARN if pct < 0.01 else FAIL)
+        # float SUMs of very large totals differ in the last digits between engines
+        st = PASS if (var < 0.01 or pct < 1e-7) else (WARN if pct < 0.01 else FAIL)
         line = f"{c}: source {s:,.4f} vs Databricks {b:,.4f} (Δ {pct:.4f}%)"
         if st == FAIL:
             bad.append(line)

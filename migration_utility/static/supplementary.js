@@ -1039,7 +1039,7 @@ function _renderAiTabs(){
   if(nbBar) nbBar.style.display = '';
 }
 
-var AI_CONVERT_CONCURRENCY = 6;
+var AI_CONVERT_CONCURRENCY = 8;
 
 window.aiConvertSelected = async function(){
   var sel = (typeof getSel === 'function') ? getSel() : [];

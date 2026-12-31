@@ -69,7 +69,7 @@ def build_sql_conn_str(source_type: str, server: str, database: str,
 
 
 def get_connection(source_type: str, server: str, database: str,
-                   username: str, password: str, timeout: int = 15):
+                   username: str, password: str, timeout: int = 15, query_timeout: int | None = None):
     """Return a pooled pyodbc connection with a hard thread-based timeout.
     
     On Linux/unixODBC, pyodbc's timeout parameter and ODBC Connection Timeout
@@ -83,7 +83,8 @@ def get_connection(source_type: str, server: str, database: str,
 
     # Route to pymssql when pyodbc/libodbc is unavailable (non-Docker runtime)
     if _ensure_pyodbc() is None:
-        return _connect_pymssql(source_type, server, database, username, password, timeout)
+        return _connect_pymssql(source_type, server, database, username, password, timeout,
+                                query_timeout=query_timeout)
 
     conn_str = build_sql_conn_str(source_type, server, database, username, password, timeout=timeout)
 
@@ -129,6 +130,11 @@ def get_connection(source_type: str, server: str, database: str,
         # autocommit=True prevents implicit transaction BEGIN/COMMIT messages.
         # SET NOCOUNT ON + ANSI_WARNINGS OFF suppresses row-count and warning
         # messages that cause pyodbc "Check messages from the SQL Server" errors.
+        if query_timeout:
+            try:
+                result[0].timeout = int(query_timeout)   # per-statement timeout (seconds)
+            except Exception:
+                pass
         try:
             result[0].autocommit = True
             _cur = result[0].cursor()
@@ -140,7 +146,7 @@ def get_connection(source_type: str, server: str, database: str,
 
 
 def _connect_pymssql(source_type: str, server: str, database: str,
-                     username: str, password: str, timeout: int = 15):
+                     username: str, password: str, timeout: int = 15, query_timeout: int | None = None):
     """Pure-Python fallback when pyodbc/libodbc is not available (non-Docker runtime).
     Returns tuples (not dicts) to match pyodbc row access patterns.
     """
@@ -154,7 +160,7 @@ def _connect_pymssql(source_type: str, server: str, database: str,
         database=database,
         port=1433,
         login_timeout=timeout,
-        timeout=timeout,
+        timeout=query_timeout or timeout,
         tds_version="7.4",
     )
     # Permanent fix: suppress informational messages on pymssql path

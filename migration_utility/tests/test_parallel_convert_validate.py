@@ -120,8 +120,9 @@ def test_ai_convert_is_a_bounded_parallel_pool():
 
 def test_validation_client_uses_bounded_pool():
     js = _read("static/validate.js")
-    assert "const VAL_CONCURRENCY = 6" in js
-    assert "await Promise.all(jobs)" not in js
+    assert "const VAL_CONCURRENCY = 10" in js
+    va = js[js.index("async function validateAll"):]
+    assert "await Promise.all(jobs)" not in va      # no unbounded fan-out over all notebooks
     assert "_valPool(jobs, VAL_CONCURRENCY" in js
     assert "VAL_CONCURRENCY, async i =>" in js and "_valAutopilot(i, opts)" in js
 

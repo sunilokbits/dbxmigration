@@ -33,6 +33,7 @@ _VALIDATE_WORKERS = 8
 # The harness exits with JSON stats (columns, dtypes, SUMs); wide results are
 # far over the 2,000 characters other callers keep, and a cut JSON can't parse.
 _HARNESS_RESULT_CAP = 1_000_000
+_SOURCE_QUERY_TIMEOUT = 150
 
 
 def _source_sql_for(name: str, given: str) -> str:
@@ -197,6 +198,19 @@ def _profile_source(name: str, object_type: str, static: dict, params: dict):
                 pass
         cur = conn.cursor()
         cur.execute("SET NOCOUNT ON")
+        # Views / table functions: COUNT and SUMs computed by the source itself — exact for any
+        # size, no 100,000-row cap, and seconds instead of streaming every row to the app.
+        if stmt.startswith("SELECT * FROM "):
+            try:
+                prof = _aggregate_profile(conn, cur, stmt, args)
+                if prof:
+                    return prof, ""
+            except Exception as e:
+                logger.info("Source aggregate profile fell back to row fetch for %s: %s", name, str(e)[:200])
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
         if args:
             cur.execute(_bind_style(conn, stmt), tuple(args))
         else:
@@ -314,12 +328,46 @@ def _profile_redshift_source(src: dict, name: str, object_type: str, static: dic
             pass
 
 
+_NUMERIC_SQL = re.compile(r"^(tinyint|smallint|int|bigint|decimal|numeric|money|smallmoney|float|real)\b", re.I)
+
+
+def _aggregate_profile(conn, cur, stmt: str, args: list):
+    """Profile a SELECT * FROM <view | table function> without fetching its rows: column
+    names/types from sys.dm_exec_describe_first_result_set, then one
+    SELECT COUNT_BIG(*), SUM(CAST(col AS FLOAT)) ... FROM (<stmt>) x. Same numeric
+    rule as the harness (bit is boolean, not summed). None when it can't describe."""
+    desc_sql = stmt.replace("?", "NULL")
+    cur.execute("SELECT name, system_type_name FROM sys.dm_exec_describe_first_result_set(%s, NULL, 0) "
+                "WHERE is_hidden = 0 ORDER BY column_ordinal" if _is_pymssql(conn) else
+                "SELECT name, system_type_name FROM sys.dm_exec_describe_first_result_set(?, NULL, 0) "
+                "WHERE is_hidden = 0 ORDER BY column_ordinal", (desc_sql,))
+    meta = [(r[0], str(r[1] or "")) for r in cur.fetchall() if r[0]]
+    if not meta:
+        return None
+    nums = [c for c, t in meta if _NUMERIC_SQL.match(t)]
+    q = lambda c: "[" + c.replace("]", "]]") + "]"
+    agg = "SELECT COUNT_BIG(*) AS __n" + "".join(f", SUM(CAST(x.{q(c)} AS FLOAT)) AS s{i}" for i, c in enumerate(nums)) \
+          + f" FROM ({stmt}) AS x"
+    if args:
+        cur.execute(_bind_style(conn, agg), tuple(args))
+    else:
+        cur.execute(agg)
+    row = cur.fetchone()
+    sums = {c: (0.0 if row[i + 1] is None else float(row[i + 1])) for i, c in enumerate(nums)}
+    return {"row_count": int(row[0]), "columns": [c for c, _ in meta], "sums": sums, "capped": False,
+            "exact": True}
+
+
+def _is_pymssql(conn) -> bool:
+    mod = (type(conn).__module__ or "") + " " + type(conn).__name__
+    return "pymssql" in mod.lower() or "_mssql" in mod.lower()
+
+
 def _bind_style(conn, stmt: str) -> str:
     """The statements use '?' placeholders (pyodbc). pymssql wants '%s' (and a literal
     '%' doubled) — sending '?' to it failed every parameterised source call with
     "Incorrect syntax near '?'"."""
-    mod = (type(conn).__module__ or "") + " " + type(conn).__name__
-    if "pymssql" in mod.lower() or "_mssql" in mod.lower():
+    if _is_pymssql(conn):
         return stmt.replace("%", "%%").replace("?", "%s")
     return stmt
 
@@ -333,7 +381,10 @@ def _sqlserver_conn(src: dict, stype: str):
     from config_cache import get_source_password
     password = get_source_password(source_type=src.get("source_type", ""))
     from sql_pool import get_connection
-    return get_connection(stype, server, database, username, password, timeout=20)
+    # 20 s to connect, but statements may run longer: search procs scanning big tables
+    # timed out at 20 s ("TDS server connection timed out").
+    return get_connection(stype, server, database, username, password, timeout=20,
+                          query_timeout=_SOURCE_QUERY_TIMEOUT)
 
 
 def _sample_eq_params(static: dict, src_sql: str, names: list[str]) -> dict:
@@ -350,7 +401,8 @@ def _sample_eq_params(static: dict, src_sql: str, names: list[str]) -> dict:
         if stype not in _SQLSERVER_FAMILY:
             return {}
         probes = nv.eq_param_probes(static, src_sql, names)
-        if not probes:
+        years = [n for n in names if n not in probes and re.search(r"year", n, re.I)]
+        if not probes and not years:
             return {}
         conn = _sqlserver_conn(src, stype)
     except Exception as e:
@@ -370,6 +422,35 @@ def _sample_eq_params(static: dict, src_sql: str, names: list[str]) -> dict:
                     v = row[0]
                     v = v.isoformat() if hasattr(v, "isoformat") else str(v)
                     out[name] = {"value": v, "reason": f"real value sampled from {label} (most frequent)"}
+                    break
+        # @Year used in a range (DATEFROMPARTS(@Year, 1, 1) <= d …): the busiest year of a date
+        # column of the source tables, preferring columns the procedure mentions.
+        for name in years:
+            for t in static.get("source_tables", [])[:4]:
+                parts = [x.strip("[]") for x in t.split(".") if x.strip("[]")]
+                if not parts or not all(re.match(r"^\w+$", x) for x in parts):
+                    continue
+                sch, tbl = (parts[-2] if len(parts) > 1 else "dbo"), parts[-1]
+                try:
+                    cur.execute(_bind_style(conn, "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE "
+                                                  "TABLE_SCHEMA = ? AND TABLE_NAME = ? AND DATA_TYPE IN "
+                                                  "('date','datetime','datetime2','smalldatetime','datetimeoffset')"),
+                                (sch, tbl))
+                    cols = [r[0] for r in cur.fetchall() if re.match(r"^\w+$", r[0] or "")]
+                except Exception:
+                    continue
+                cols.sort(key=lambda c: 0 if re.search(r"\b" + re.escape(c) + r"\b", src_sql or "", re.I) else 1)
+                for c in cols[:2]:
+                    try:
+                        cur.execute(f"SELECT TOP 1 YEAR([{c}]) FROM [{sch}].[{tbl}] WHERE [{c}] IS NOT NULL "
+                                    f"GROUP BY YEAR([{c}]) ORDER BY COUNT(*) DESC")
+                        row = cur.fetchone()
+                    except Exception:
+                        continue
+                    if row and row[0] is not None:
+                        out[name] = {"value": str(row[0]), "reason": f"busiest year in {sch}.{tbl}.{c}"}
+                        break
+                if name in out:
                     break
     finally:
         try:
@@ -424,6 +505,12 @@ def validate_execute():
             auto.update(sampled)
             params = {**{k: v["value"] for k, v in sampled.items()}, **params}
             need = nv.missing_param_values(static, params)
+    if need and (otype or "").lower() == "udf":
+        # Functions: both sides get the same test input, so a typed sample value is a fair test.
+        sampled = nv.sample_function_args(static, need)
+        auto.update(sampled)
+        params = {**{k: v["value"] for k, v in sampled.items()}, **params}
+        need = nv.missing_param_values(static, params)
     if need:
         return jsonify({"success": True, "skipped": True, "needs_params": need,
                         "reason": "Enter values for parameters without a source default: "

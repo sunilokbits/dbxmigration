@@ -63,6 +63,11 @@ RULES
 - Scalar functions: a Python function that takes and returns pyspark Columns built from F.*
   (no Python UDF unless F.* cannot express it); table-valued functions: a function returning
   a DataFrame.
+- SELECT * / alias.* stays a star: select("*") or select("alias.*"). NEVER replace it with a
+  column list you think the table has — you do not know its columns. Drop only the migration's
+  audit columns: .select([c for c in df.columns if not c.startswith("_")]).
+- A function the notebook creates with CREATE FUNCTION and then calls: create it first, call it
+  by the same name.
 - Functions must be runnable on their own for validation: after defining the function, read its
   parameters from widgets and end with result_df — scalar: result_df =
   spark.range(1).select(<fn>(F.lit(<param>), ...).alias("result")); table-valued:
