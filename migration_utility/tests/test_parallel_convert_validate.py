@@ -124,3 +124,15 @@ def test_validation_client_uses_bounded_pool():
     assert "await Promise.all(jobs)" not in js
     assert "_valPool(jobs, VAL_CONCURRENCY" in js
     assert "VAL_CONCURRENCY, i => _valAutopilot" in js
+
+
+def test_clear_buttons_on_both_pages_share_one_reset():
+    html = _read("templates/index.html")
+    js = _read("static/supplementary.js")
+    assert 'id="btnClearConv"' in html and 'id="btnClearDeploy"' in html
+    assert html.count('onclick="msClearConversion()"') == 2
+    body = js[js.index("window.msClearConversion"):]
+    for needle in ("HELPER_RESULT = null", "VALIDATION = null", "AI_RESULTS = []",
+                   "removeItem('ms_helper_result')", "removeItem('ms_validation')",
+                   "updDeployList()", "confirm("):
+        assert needle in body, needle

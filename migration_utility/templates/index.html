@@ -6,7 +6,7 @@
 <title>SQL → Databricks Migration Studio</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/main.css?v=70">
+<link rel="stylesheet" href="/static/main.css?v=71">
 <link rel="stylesheet" href="/static/supplementary.css?v=50">
 <link rel="stylesheet" href="/static/analytics.css?v=4">
 <style>
@@ -483,6 +483,7 @@
             <button class="btn btn-ghost btn-xs" onclick="copyCode()" id="btnCopy" disabled>📋 Copy</button>
             <button class="btn btn-ghost btn-xs" onclick="dlCode()" id="btnDL" disabled>↓ Save</button>
             <button class="btn btn-ghost btn-xs" onclick="dlAllFiles()" id="btnDLAll" disabled>↓ All Files</button>
+            <button class="btn btn-ghost btn-xs ms-clear-btn" onclick="msClearConversion()" id="btnClearConv" disabled title="Clear the converted notebooks, validation results and upload log on this page and Deploy Notebooks">✕ Clear</button>
           </div>
           <div class="nb-bar" id="nbBar" style="display:none;"><div id="nbTabs" style="display:flex;gap:4px;flex-wrap:wrap;width:100%;"></div></div>
           <div class="editor" id="codeOut"><div class="empty" style="color:#4b5563;"><div class="empty-ico">📓</div><div class="empty-t" style="color:#8B949E;">No Output Yet</div><div class="empty-s" style="color:#4B5563;">Select SQL objects, then click<br><strong style="color:#58A6FF;">Convert - SQL → PySpark</strong></div></div></div>
@@ -570,6 +571,7 @@
             <div class="card-ico"><svg viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z"/></svg></div>
             <div class="card-title">Ready to Deploy</div>
             <span class="sel-count" id="depCnt" style="margin-left:auto;">0 files</span>
+            <button class="btn btn-xs ms-clear-btn ms-clear-light" onclick="msClearConversion()" id="btnClearDeploy" disabled title="Clear the converted notebooks, validation results and upload log here and on Convert to PySpark">✕ Clear</button>
           </div>
           <div id="deployList" style="flex:1;overflow-y:auto;padding-right:2px;"><div class="empty" style="padding:12px;"><div class="empty-ico">📓</div><div class="empty-s">Convert objects in Step 1 first.</div></div></div>
         </div>
@@ -4949,7 +4951,7 @@
     </div>
   </div>
 </div>
-<script src="/static/supplementary.js?v=48"></script>
+<script src="/static/supplementary.js?v=49"></script>
 <script src="/static/validate.js?v=9"></script>
 <script src="/static/finops.js?v=7"></script>
 <script src="/static/cost-optimisation.js?v=6"></script>

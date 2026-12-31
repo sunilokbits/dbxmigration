@@ -1234,3 +1234,72 @@ window.aiConvertSelected = async function(){
     if(typeof _origDlAll === 'function') _origDlAll();
   };
 })();
+
+
+/* ── Clear: one action for Convert to PySpark + Deploy Notebooks ───────────
+   Both pages show the same conversion (HELPER_RESULT / AI_RESULTS), so Clear
+   on either page resets both: converted notebooks, validation results, the
+   upload log and what was kept in sessionStorage. The selected SQL objects
+   stay selected so they can be converted again. */
+var _MS_EMPTY = {
+  codeOut: '<div class="empty" style="color:#4b5563;"><div class="empty-ico">\ud83d\udcd3</div><div class="empty-t" style="color:#8B949E;">No Output Yet</div><div class="empty-s" style="color:#4B5563;">Select SQL objects, then click<br><strong style="color:#58A6FF;">Convert - SQL \u2192 PySpark</strong></div></div>',
+  valResults: '<div class="empty"><div class="empty-ico">\ud83d\udee1\ufe0f</div><div class="empty-t">Not Validated Yet</div><div class="empty-s">Click <strong>Validate</strong> to check each converted notebook against its source SQL before deploying.</div></div>',
+  deployLog: '<div class="empty"><div class="empty-ico">\ud83d\udce4</div><div class="empty-t">No Deployments Yet</div><div class="empty-s">Results appear here after deploy.</div></div>'
+};
+
+function _msHasConversion(){
+  try{ if(typeof HELPER_RESULT !== 'undefined' && HELPER_RESULT) return true; }catch(e){}
+  if(AI_RESULTS && AI_RESULTS.length) return true;
+  try{ if(typeof VALIDATION !== 'undefined' && VALIDATION) return true; }catch(e){}
+  var log = document.getElementById('deployLog');
+  return !!(log && !log.querySelector('.empty'));
+}
+
+window.msSyncClearButtons = function(){
+  var on = _msHasConversion();
+  ['btnClearConv', 'btnClearDeploy'].forEach(function(id){ var b = document.getElementById(id); if(b) b.disabled = !on; });
+};
+
+window.msClearConversion = function(){
+  if(!_msHasConversion()) return;
+  var n = 0;
+  try{ n = (HELPER_RESULT && HELPER_RESULT.files || []).length; }catch(e){}
+  if(!confirm('Clear ' + (n ? n + ' converted notebook' + (n !== 1 ? 's' : '') : 'the converted notebooks') +
+      ', validation results and the upload log?\n\nThis resets both Convert to PySpark and Deploy Notebooks. Your selected SQL objects stay selected. Nothing in Databricks is deleted.')) return;
+  try{ HELPER_RESULT = null; }catch(e){}
+  try{ ACTIVE_FILE = null; }catch(e){}
+  AI_RESULTS = []; AI_ACTIVE_FILE = null;
+  try{ VALIDATION = null; }catch(e){}
+  try{ sessionStorage.removeItem('ms_helper_result'); sessionStorage.removeItem('ms_validation'); }catch(e){}
+  var set = function(id, fn){ var el = document.getElementById(id); if(el) fn(el); };
+  set('codeOut', function(el){ el.innerHTML = _MS_EMPTY.codeOut; });
+  set('codeTitle', function(el){ el.textContent = 'Select objects \u2192 Convert'; });
+  set('pyBadge', function(el){ el.style.display = 'none'; });
+  set('nbTabs', function(el){ el.innerHTML = ''; });
+  set('nbBar', function(el){ el.style.display = 'none'; });
+  set('notesCard', function(el){ el.style.display = 'none'; });
+  set('notesList', function(el){ el.innerHTML = ''; });
+  set('srcPanel', function(el){ el.style.display = 'none'; });
+  ['btnCopy', 'btnDL', 'btnDLAll', 'btnValExport'].forEach(function(id){ set(id, function(b){ b.disabled = true; }); });
+  set('valResults', function(el){ el.innerHTML = _MS_EMPTY.valResults; });
+  set('valSummary', function(el){ el.textContent = 'Not validated'; });
+  set('deployLog', function(el){ el.innerHTML = _MS_EMPTY.deployLog; });
+  set('depBtnTxt', function(el){ el.textContent = 'Deploy All to Databricks'; });
+  set('wf1', function(el){ el.className = 'wf-step active'; });
+  if(typeof updDeployList === 'function') updDeployList();
+  msSyncClearButtons();
+  if(typeof toast === 'function') toast('Cleared converted notebooks, validation and upload log.', 'tok', 3000);
+};
+
+// Keep the Clear buttons enabled only while there is something to clear:
+// re-check whenever the Ready to Deploy list, the code panel or the upload log changes.
+(function(){
+  function hook(){
+    ['deployList', 'codeOut', 'deployLog', 'valResults'].forEach(function(id){
+      var el = document.getElementById(id);
+      if(el && window.MutationObserver) new MutationObserver(function(){ msSyncClearButtons(); }).observe(el, {childList: true});
+    });
+    msSyncClearButtons();
+  }
+  if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded', hook); else hook();
+})();
