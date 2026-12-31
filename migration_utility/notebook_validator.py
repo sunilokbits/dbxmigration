@@ -1459,6 +1459,69 @@ def harness_params(static_result: dict, catalog: str, schema: str, param_values:
     return p
 
 
+_DATE_T = re.compile(r"^(DATE|DATETIME2?|SMALLDATETIME|DATETIMEOFFSET|TIMESTAMP\w*|TIME)\b", re.I)
+_NUM_T = re.compile(r"^(TINYINT|SMALLINT|INT|INTEGER|BIGINT|DECIMAL|NUMERIC|NUMBER|FLOAT|REAL|DOUBLE|MONEY|SMALLMONEY)\b", re.I)
+_LOW_NAME = re.compile(r"(from|start|begin|min|since|after|lower|low)", re.I)
+_HIGH_NAME = re.compile(r"(to|end|thru|through|until|max|before|upper|high)$|(^|_)(to|end)(_|$)", re.I)
+
+
+def _param_usage(sql: str, name: str) -> str:
+    """How the source compares a column with the parameter: 'low' (col >= @p), 'high' (col <= @p),
+    'like', 'top', 'eq' or ''. Operators are read with the parameter on either side."""
+    clean = _strip_sql_comments(sql or "")
+    p = r"[@:$]?" + re.escape(name) + r"\b"
+    if re.search(r"\bTOP\s*\(?\s*" + p, clean, re.I) or re.search(r"\bLIMIT\s+" + p, clean, re.I):
+        return "top"
+    if re.search(r"\bLIKE\s+" + p, clean, re.I):
+        return "like"
+    if re.search(r"\bBETWEEN\s+" + p + r"\s+AND\b", clean, re.I):
+        return "low"
+    if re.search(r"\bAND\s+" + p, clean, re.I) and re.search(r"\bBETWEEN\b[^;]{0,80}\bAND\s+" + p, clean, re.I):
+        return "high"
+    if re.search(r"(>=|>)\s*" + p, clean) or re.search(p + r"\s*(<=|<)(?!>)", clean):
+        return "low"
+    if re.search(r"(<=|<)(?!>)\s*" + p, clean) or re.search(p + r"\s*(>=|>)", clean):
+        return "high"
+    if re.search(r"=\s*" + p, clean):
+        return "eq"
+    return ""
+
+
+def suggest_param_values(static_result: dict, source_sql: str, given: dict | None = None) -> dict:
+    """Values for parameters that have no source default, so Run & compare needs no typing.
+
+    Only where a value is safe without knowing the data: the open end of a range
+    (date / number compared with >=, <=, BETWEEN) gets a bound that covers all rows,
+    a LIKE pattern gets '%', TOP/LIMIT gets 1000. Equality parameters (WHERE Id = @Id)
+    are left for the user -- any guess would compare an arbitrary slice.
+    Returns {name: {"value": str, "reason": str}}."""
+    have = {k.lstrip("@").lower() for k, v in (given or {}).items() if str(v).strip() != ""}
+    out = {}
+    for prm in static_result.get("params", []):
+        name, typ = prm["name"], str(prm.get("type") or "")
+        if name.lower() in have or prm.get("default") is not None or prm.get("output"):
+            continue
+        use = _param_usage(source_sql, name)
+        is_date, is_num = bool(_DATE_T.match(typ)), bool(_NUM_T.match(typ))
+        if use == "low" or (use == "" and _LOW_NAME.search(name) and (is_date or is_num)):
+            side = "low"
+        elif use == "high" or (use == "" and _HIGH_NAME.search(name) and (is_date or is_num)):
+            side = "high"
+        else:
+            side = use
+        if side in ("low", "high") and is_date:
+            v = "1900-01-01" if side == "low" else "2099-12-31"
+            out[name] = {"value": v, "reason": f"{'start' if side == 'low' else 'end'} of a date range — covers every row"}
+        elif side in ("low", "high") and is_num:
+            v = "-999999999" if side == "low" else "999999999"
+            out[name] = {"value": v, "reason": f"{'lower' if side == 'low' else 'upper'} bound of a numeric range — covers every row"}
+        elif side == "like":
+            out[name] = {"value": "%", "reason": "LIKE pattern — matches every row"}
+        elif side == "top" and is_num:
+            out[name] = {"value": "1000", "reason": "TOP / LIMIT size"}
+    return out
+
+
 def missing_param_values(static_result: dict, param_values: dict) -> list[str]:
     vals = {k.lstrip("@").lower() for k, v in (param_values or {}).items() if str(v).strip() != ""}
     return [p["name"] for p in static_result.get("params", [])

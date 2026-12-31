@@ -314,6 +314,11 @@ def validate_execute():
     if static["status"] == nv.FAIL:
         return jsonify({"success": True, "skipped": True,
                         "reason": "Fix the failing static checks first — the notebook would fail at runtime."})
+    # Autopilot: fill range / LIKE / TOP parameters that have no source default with values that
+    # cover every row, so Run & compare needs no typing. Values the user typed always win.
+    auto = nv.suggest_param_values(static, src_sql, params)
+    params = {**{k: v["value"] for k, v in auto.items()}, **{k.lstrip("@"): v for k, v in params.items()
+                                                             if str(v).strip() != ""}}
     need = nv.missing_param_values(static, params)
     if need:
         return jsonify({"success": True, "skipped": True, "needs_params": need,
@@ -351,7 +356,8 @@ def validate_execute():
 
     log_action("notebook_validation_run", "notebook", name, {"run_id": run.get("run_id"), "harness": path})
     return jsonify({"success": True, "run_id": run.get("run_id"), "run_url": run.get("run_url"),
-                    "harness_path": path, "source_profile": src_profile, "source_message": src_msg})
+                    "harness_path": path, "source_profile": src_profile, "source_message": src_msg,
+                    "auto_params": auto})
 
 
 @validate_bp.route("/notebooks/validate/execute/status", methods=["POST"])

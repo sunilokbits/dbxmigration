@@ -755,6 +755,12 @@ def _agg_match(a: str, pool: set, src_derived: dict | None = None, tgt_derived: 
         cols2 = _expand(set(filter(None, cols2.rstrip(")").split(","))) - {"*"}, tgt_derived or {})
         if fn == fn2 and (cols == cols2 or (cols & cols2) or (not cols and not cols2)):
             return True
+    if fn == "avg" and cols:
+        # AVG written as SUM / COUNT (e.g. floor(sum(x) / count(x)) to keep T-SQL's integer AVG) is the same aggregate.
+        sums = [b for b in pool if b.startswith("sum(") and
+                (_expand(set(filter(None, b[4:].rstrip(")").split(","))), tgt_derived or {}) & cols)]
+        if sums and any(b.startswith("count(") for b in pool):
+            return True
     return False
 
 

@@ -6,7 +6,7 @@
 <title>SQL → Databricks Migration Studio</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/main.css?v=69">
+<link rel="stylesheet" href="/static/main.css?v=70">
 <link rel="stylesheet" href="/static/supplementary.css?v=50">
 <link rel="stylesheet" href="/static/analytics.css?v=4">
 <style>
@@ -546,6 +546,8 @@
                 <label title="Read-only Unity Catalog metadata lookup on the SQL warehouse"><input type="checkbox" id="valChkCatalog" checked> Check tables in UC</label>
                 <label title="Read-only objects only: source query in a rolled-back transaction + converted notebook on a one-time serverless run; compares row count, columns and numeric SUMs"><input type="checkbox" id="valChkExec"> Run &amp; compare</label>
                 <label title="Ask a Databricks-hosted Claude model to list logic differences"><input type="checkbox" id="valChkAi"> AI review</label>
+                <label title="One click: fix findings with AI, AI review, fix again, then Run &amp; compare the final code (max 2 AI fixes per notebook, never worse)"><input type="checkbox" id="valChkAuto" checked> 🤖 AI Autopilot</label>
+                <a href="#" class="val-link" onclick="valHowItWorks();return false;" style="font-size:11px;">How validation works</a>
               </div>
             </div>
             <button class="btn btn-primary btn-full" id="btnValidate" onclick="validateAll()">
@@ -4948,7 +4950,7 @@
   </div>
 </div>
 <script src="/static/supplementary.js?v=47"></script>
-<script src="/static/validate.js?v=7"></script>
+<script src="/static/validate.js?v=8"></script>
 <script src="/static/finops.js?v=7"></script>
 <script src="/static/cost-optimisation.js?v=6"></script>
 <script src="/static/job-diagnostics.js?v=4"></script>

@@ -36,6 +36,7 @@ function _valOpts(){
     check_catalog: !!(G('valChkCatalog')||{}).checked,
     exec: !!(G('valChkExec')||{}).checked,
     ai: !!(G('valChkAi')||{}).checked,
+    auto: !!(G('valChkAuto')||{}).checked,
   };
   try{ localStorage.setItem(_VAL_OPTS, JSON.stringify(o)); }catch(e){}
   return o;
@@ -107,6 +108,8 @@ function _valExecHtml(r, idx){
   h += '</div>';
   if(e.state) h += `<div class="val-det"><span class="spin" style="border-top-color:var(--accent-primary);width:10px;height:10px;"></span> ${_vesc(e.state)}</div>`;
   if(e.reason) h += `<div class="val-det">${_vesc(e.reason)}</div>`;
+  const ap = e.auto_params || {};
+  if(Object.keys(ap).length) h += `<div class="val-det">🤖 Auto-filled: ${Object.keys(ap).map(k => `<code>${(r.dialect||'tsql')==='tsql'?'@':''}${_vesc(k)} = ${_vesc(ap[k].value)}</code> <span style="opacity:.75">(${_vesc(ap[k].reason)})</span>`).join(' · ')}</div>`;
   if(e.needs_params && e.needs_params.length){
     h += `<div class="val-params">` + e.needs_params.map(p =>
       `<input class="form-inp" data-vp="${_vesc(p)}" id="vp_${idx}_${_vesc(p)}" placeholder="${(r.dialect||'tsql')==='tsql'?'@':''}${_vesc(p)}" value="${_vesc((r.paramValues||{})[p]||'')}">`).join('') +
@@ -287,6 +290,97 @@ function _valExportBtn(){
   if(b) b.disabled = !(VALIDATION && (VALIDATION.results||[]).length);
 }
 
+/* Deploy readiness 0-100: each layer that ran contributes its weight (pass = full, warn = half,
+   fail = 0); layers that did not run are left out, so the score reflects the evidence collected. */
+const _VAL_W = {static:40, catalog:15, exec:30, ai:15};
+function _valReadiness(r){
+  const pts = s => s==='pass' ? 1 : (s==='warn' ? 0.5 : (s==='fail' ? 0 : null));
+  const cat = (r.checks||[]).find(c => c.id==='catalog');
+  const stat = (r.checks||[]).filter(c => c.id!=='catalog');
+  const statS = stat.some(c => c.status==='fail') ? 'fail' : (stat.some(c => c.status==='warn') ? 'warn' : 'pass');
+  const parts = {static:statS, catalog:cat&&cat.status, exec:r.exec&&!r.exec.state&&r.exec.status, ai:r.ai&&!r.ai.state&&r.ai.status};
+  let got = 0, max = 0;
+  Object.keys(_VAL_W).forEach(k => { const v = pts(parts[k]); if(v!=null){ got += v*_VAL_W[k]; max += _VAL_W[k]; } });
+  const score = max ? Math.round(100*got/max) : 0;
+  const blocked = _valOverall(r)==='fail';
+  const label = blocked ? 'Blocked' : (score>=85 && parts.exec==='pass' ? 'Ready to deploy' : (score>=70 ? 'Review' : 'Needs work'));
+  const cls = blocked ? 'fail' : (label==='Ready to deploy' ? 'pass' : 'warn');
+  const missing = Object.keys(_VAL_W).filter(k => pts(parts[k])==null).map(k => ({static:'static', catalog:'Unity Catalog', exec:'Run & compare', ai:'AI review'})[k]);
+  return {score, label, cls, missing};
+}
+function _valReadyHtml(r){
+  const x = _valReadiness(r);
+  return `<span class="val-ready val-ready-${x.cls}" title="Deploy readiness from the checks that ran${x.missing.length?' (not run: '+x.missing.join(', ')+')':''}">${x.score}% · ${x.label}</span>`;
+}
+
+/* AI Autopilot for one notebook: fix code findings → AI review → fix review findings →
+   Run & compare on the final code → fix a failed comparison. At most 2 AI fixes per notebook;
+   every fix is re-validated and kept only if it is not worse ("never worse"). */
+async function _valAutopilot(idx, opts){
+  const log = [];
+  const cur = () => VALIDATION.results[idx];
+  const codeProblems = r => _valOverall(r)!=='pass' && _valProblems(r).length > 0;
+  let fixes = 0;
+  const fix = async why => {
+    if(fixes >= 2) return false;
+    fixes++;
+    const ok = await valFixAi(idx, true);
+    const f = cur().fix || {};
+    log.push(`AI fix (${why}): ${ok ? (f.label||'fixed') : (f.label||'no change')}`);
+    return ok;
+  };
+  if(codeProblems(cur())) await fix('static / logic findings');
+  if(opts.ai && !cur().ai){ await valRunAi(idx); log.push('AI review: ' + String((cur().ai||{}).status||'skip').toUpperCase()); }
+  const a = cur().ai;
+  if(opts.ai && a && (a.status==='warn' || a.status==='fail') && (a.issues||[]).length) await fix('AI review findings');
+  if(opts.exec && cur().read_only && cur().status!=='fail'){
+    await valRunExec(idx);
+    const e = cur().exec || {};
+    log.push('Run & compare: ' + String(e.status||'skip').toUpperCase() + (e.auto_params && Object.keys(e.auto_params).length ? ' (parameters auto-filled)' : ''));
+    if((e.status==='fail' || e.status==='warn') && (e.checks||[]).some(c => c.status==='fail' || c.status==='warn')){
+      if(await fix('Run & compare differences')){ await valRunExec(idx); log.push('Run & compare (after fix): ' + String((cur().exec||{}).status||'skip').toUpperCase()); }
+    }
+  }
+  cur().autopilot = {log, fixes, at: new Date().toLocaleTimeString()};
+  _valSave(); valRender();
+}
+
+async function _valPool(items, n, fn){
+  let i = 0;
+  const run = async () => { while(i < items.length){ const k = items[i++]; await fn(k); } };
+  await Promise.all(Array.from({length: Math.min(n, items.length)}, run));
+}
+
+function _valAutopilotHtml(r){
+  const a = r.autopilot; if(!a || !(a.log||[]).length) return '';
+  return `<details class="val-items val-auto"><summary>🤖 Autopilot: ${a.log.length} step${a.log.length!==1?'s':''}, ${a.fixes} AI fix${a.fixes!==1?'es':''} · ${_vesc(a.at||'')}</summary><ol>${a.log.map(x=>`<li>${_vesc(x)}</li>`).join('')}</ol></details>`;
+}
+
+function valHowItWorks(){
+  if(G('valHowModal')){ G('valHowModal').remove(); return; }
+  const step = (n, t, where, body) => `<div class="vh-step"><div class="vh-n">${n}</div><div><div class="vh-t">${t} <span class="vh-where">${where}</span></div><div class="vh-b">${body}</div></div></div>`;
+  document.body.insertAdjacentHTML('beforeend', `
+  <div id="valHowModal" class="vh-overlay" onclick="if(event.target===this)this.remove()">
+    <div class="vh-card">
+      <div class="vh-hd"><div><div class="vh-title">How pre-deployment validation works</div>
+        <div class="vh-sub">Every check runs <b>before</b> anything is deployed. Nothing is written to your target tables or to the source database.</div></div>
+        <button class="btn btn-ghost btn-xs" onclick="G('valHowModal').remove()">✕</button></div>
+      <div class="vh-flow">
+        ${step(1,'Static analysis','in the app · no network','The notebook is parsed (Python AST) and compared with the source SQL (sqlglot): it compiles, every parameter is handled, every source table is read, no T-SQL syntax is left inside Spark SQL, no undefined names, source writes are not silently lost, and the <b>logic matrix</b> compares joins, filters, grouping keys, aggregates and window functions side by side.')}
+        ${step(2,'Unity Catalog check','SQL warehouse · metadata only','The tables the notebook reads must exist in the validation target <code>catalog.schema</code> and carry the columns the source query uses. Read-only <code>information_schema</code> lookups.')}
+        ${step(3,'AI fix loop','Databricks-hosted model','Findings from every layer go back to the conversion model, which regenerates the notebook (up to 2 rounds). Each candidate is validated again and kept only if <b>no check gets worse</b> — otherwise the previous notebook stays.')}
+        ${step(4,'AI review','Databricks-hosted model','A second model reads source and notebook side by side and lists semantic differences a parser cannot see (integer vs decimal AVG, NULL handling, string collation, date rounding) with a concrete fix.')}
+        ${step(5,'Run &amp; compare','source DB + serverless job','<b>Source:</b> the original procedure runs inside a transaction that is always <b>rolled back</b>. <b>Target:</b> the notebook is wrapped in a throwaway <i>harness</i> in <code>&lt;workspace&gt;/_validation</code> and runs once on serverless: the harness blocks every write (INSERT/MERGE/DROP/saveAsTable…), reads the real Unity Catalog tables, and returns only row count, column list and SUMs of numeric columns. Both profiles are compared with the same PASS/WARN/FAIL rules as reconciliation; the harness is deleted afterwards. Parameters without a default are filled automatically where safe (a date range gets 1900-01-01 → 2099-12-31 so every row is compared).')}
+        ${step(6,'Readiness &amp; deploy gate','in the app','Each notebook gets a readiness score (static 40 · Unity Catalog 15 · Run &amp; compare 30 · AI review 15). Deploy and Push warn when a notebook is not validated, out of date or failing.')}
+      </div>
+      <div class="vh-foot">
+        <div><b>AI Autopilot</b> chains 1 → 3 → 4 → 3 → 5 for every notebook with one click; you only review what is still WARN or FAIL.</div>
+        <div><b>Safety:</b> read-only on both sides · writes blocked in the harness · source transaction rolled back · only read-only objects are executed · the audit log records every validation, fix and run.</div>
+      </div>
+    </div>
+  </div>`);
+}
+
 function valRender(){
   const box = G('valResults'), sum = G('valSummary');
   _valExportBtn();
@@ -300,7 +394,13 @@ function valRender(){
   if(sum) sum.textContent = stale ? 'Out of date' : `${counts.pass} pass · ${counts.warn} warn · ${counts.fail} fail`;
   let head = '';
   if(stale) head += `<div class="alert a-warn" style="margin-bottom:10px;"><span class="a-ico">⚠</span> The notebooks changed since this validation (${_vesc(VALIDATION.at)}). Click <strong>Validate</strong> again.</div>`;
-  else head += `<div class="val-meta">Validated ${_vesc(VALIDATION.at)} · ${total} notebook${total!==1?'s':''}</div>`;
+  else{
+    const ready = VALIDATION.results.filter(r => _valReadiness(r).label==='Ready to deploy').length;
+    const avg = Math.round(VALIDATION.results.reduce((a, r) => a + _valReadiness(r).score, 0) / Math.max(total,1));
+    const fixed = VALIDATION.results.filter(r => r.autopilot && r.autopilot.fixes && r.fix && /FIXED/.test(r.fix.label||'')).length;
+    head += `<div class="val-meta">Validated ${_vesc(VALIDATION.at)} · ${total} notebook${total!==1?'s':''} · readiness <b>${avg}%</b> · <b>${ready}</b> ready to deploy${fixed?` · <b>${fixed}</b> auto-fixed by AI`:''}
+      · <a href="#" class="val-link" onclick="valHowItWorks();return false;">How validation works</a></div>`;
+  }
   const pct = n => (100*n/Math.max(total,1)).toFixed(1)+'%';
   if(counts.fail && !stale) head += `<div class="val-fixall"><button class="btn btn-ghost btn-xs" id="btnValFixAll" onclick="valFixAllFailing()"
       title="Fix with AI for every failing notebook, one after another">✨ Fix all failing (${counts.fail})</button></div>`;
@@ -327,12 +427,14 @@ function valRender(){
       <div class="val-obj-hd">${_valPill(s)}<span class="val-name">${_vesc(r.name)}</span>
         <span class="val-type">${_vesc((r.object_type||'').replace('stored_procedure','SP').toUpperCase())}</span>
         ${r.read_only?'<span class="val-ro" title="No writes on either side — eligible for Run & compare">read-only</span>':''}
+        ${stale ? '' : _valReadyHtml(r)}
         <span style="margin-left:auto;display:flex;gap:6px;">
         ${(!r.exec && r.read_only && r.status!=='fail') ? `<button class="btn btn-ghost btn-xs" onclick="valRunExec(${idx})">▶ Run &amp; compare</button>` : ''}
         ${(s==='fail' || s==='warn') && !stale ? `<button class="btn btn-ghost btn-xs" onclick="valFixAi(${idx})" ${r.fix&&r.fix.state?'disabled':''}
             title="Send the failed checks to the AI converter, regenerate the notebook and validate it again (max 2 rounds)">✨ Fix with AI</button>` : ''}
         </span>
       </div>
+      ${_valAutopilotHtml(r)}
       ${_valFixHtml(r)}
       ${nonPass.map(_valCheckRow).join('')}
       ${passCnt ? `<details class="val-items val-passed"><summary>${passCnt} check${passCnt!==1?'s':''} passed</summary>${checks.filter(c=>c.status==='pass').map(_valCheckRow).join('')}</details>` : ''}
@@ -402,6 +504,13 @@ async function validateAll(){
     _valSave(); updDeployList();
     const s = d.summary||{};
     toast(`Validation: ${s.pass||0} pass · ${s.warn||0} warn · ${s.fail||0} fail`, s.fail ? 'terr' : (s.warn ? 'tinfo' : 'tok'), 4500);
+    if(opts.auto){
+      lbl.textContent = 'Autopilot running…';
+      await _valPool(VALIDATION.results.map((_, i) => i), 3, i => _valAutopilot(i, opts));
+      const ready = VALIDATION.results.filter(r => _valReadiness(r).label==='Ready to deploy').length;
+      toast(`AI Autopilot finished: ${ready} of ${VALIDATION.results.length} ready to deploy.`, 'tok', 6000);
+      return;
+    }
     const jobs = [];
     if(opts.exec) VALIDATION.results.forEach((x, i) => { if(x.read_only && x.status!=='fail') jobs.push(valRunExec(i)); });
     if(opts.ai) VALIDATION.results.forEach((x, i) => jobs.push(valRunAi(i)));
@@ -440,7 +549,7 @@ async function valRunExec(idx, fromParams){
                                             source_message:d.source_message}, _valCreds()))});
       const p = await pr.json();
       if(!p.success){ r.exec = {status:'fail', reason:p.error||'Status check failed', run_url:d.run_url}; break; }
-      if(p.done){ r.exec = {status:p.status, checks:p.checks, run_url:d.run_url}; break; }
+      if(p.done){ r.exec = {status:p.status, checks:p.checks, run_url:d.run_url, auto_params:d.auto_params||{}}; break; }
       r.exec.state = 'Serverless run ' + (p.state||'PENDING').toLowerCase().replace(/_/g,' ') + '…';
       valRender();
     }
@@ -509,6 +618,7 @@ function valGate(action){
       if(G('valChkCatalog')) G('valChkCatalog').checked = o.check_catalog!==false;
       if(G('valChkExec')) G('valChkExec').checked = !!o.exec;
       if(G('valChkAi')) G('valChkAi').checked = !!o.ai;
+      if(G('valChkAuto')) G('valChkAuto').checked = o.auto!==false;
     }
   }catch(e){}
   try{
