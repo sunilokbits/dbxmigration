@@ -1589,6 +1589,7 @@ details.cfg-danger-zone[open] .cfg-danger-summary::before{transform:rotate(90deg
 .val-hint { cursor:help; color:var(--accent-primary); font-weight:600; }
 .val-opts-grid { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
 .val-opts-grid .form-inp { padding:6px 8px; font-size:11.5px; }
+.val-multi-hint { font-size:10.5px; color:var(--t4); margin-top:4px; line-height:1.35; }
 .val-opts-chk { display:flex; flex-wrap:wrap; gap:4px 10px; }
 .val-opts-chk label { display:flex; align-items:center; gap:4px; font-size:11px; color:var(--t2); cursor:pointer; white-space:nowrap; }
 .val-opts-chk input { accent-color:var(--accent-primary); }
@@ -1751,6 +1752,8 @@ details.cfg-danger-zone[open] .cfg-danger-summary::before{transform:rotate(90deg
 .jd-dot.failed{background:#dc2626}.jd-dot.success{background:#16a34a}.jd-dot.running{background:#2563eb}
 .jd-dot.canceled,.jd-dot.skipped{background:#9ca3af}.jd-dot.pending{background:#d97706}
 .jd-sel{width:auto;padding:5px 26px 5px 8px;font-size:12px;}
+.jd-custom{gap:6px;align-items:center;}
+.jd-custom input.jd-sel{padding:4px 8px;}
 .jd-search{flex:1;min-width:180px;padding:6px 10px;font-size:12px;}
 .jd-toggle{display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--t3);white-space:nowrap;cursor:pointer;}
 .jd-kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin-bottom:10px;}

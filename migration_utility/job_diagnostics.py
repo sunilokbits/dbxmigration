@@ -404,10 +404,15 @@ class Client:
             raise RuntimeError(f"Databricks API {r.status_code}: {r.text[:300]}")
         return r.json() if r.text else {}
 
-    def list_runs(self, days: int = 7, limit: int = 200, job_id=None) -> list[dict]:
+    def list_runs(self, days: int = 7, limit: int = 200, job_id=None,
+                  start_ms: int | None = None, end_ms: int | None = None) -> list[dict]:
         params = {"limit": 25, "expand_tasks": "false"}
-        if days:
+        if start_ms:
+            params["start_time_from"] = int(start_ms)
+        elif days:
             params["start_time_from"] = int((time.time() - days * 86400) * 1000)
+        if end_ms:
+            params["start_time_to"] = int(end_ms)
         if job_id:
             params["job_id"] = int(job_id)
         out, token = [], None

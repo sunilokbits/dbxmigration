@@ -75,9 +75,21 @@ class TestSizeSpeed(unittest.TestCase):
             raise AssertionError("unexpected statement: " + sql)
 
         with patch.object(rf, "_rows", side_effect=rows), patch.object(rf, "get_config", return_value={}):
-            sizes, *_ = rf._sizes(None, "w", "c", "s", set())
+            sizes, *_ = rf._sizes(None, "w", "c", "s", {"ecom.shipments"})
             n1 = len(seen)
-            rf._sizes(None, "w", "c", "s", set())
+            rf._sizes(None, "w", "c", "s", {"ecom.shipments"})
         self.assertEqual(sizes["ECOM.SHIPMENTS"], 116097268473)
         self.assertFalse(any(q.startswith("DESCRIBE DETAIL `dbx_silver`") for q in seen))   # MV: no DETAIL
         self.assertEqual(len(seen) - n1, 2)        # second load: only the two lookups, sizes from cache
+
+    def test_no_tables_loaded_in_period_means_no_size(self):
+        from unittest.mock import patch
+        import routes.finops as rf
+        import finops as fo
+        with patch.object(rf, "_rows", return_value=[{"full_table": "ECOM.SHIPMENTS", "table_name": "SHIPMENTS"}]):
+            sizes, note, _, _ = rf._sizes(None, "w", "c", "s", set())
+        self.assertEqual(sizes, {})
+        self.assertIn("no tables loaded", note)
+        s = {"totals": {}, "by_table": [], "by_table_all": []}
+        fo.attach_size(s, sizes, note)
+        self.assertIsNone(s["totals"]["data_gb"])

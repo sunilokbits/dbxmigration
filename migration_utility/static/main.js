@@ -836,7 +836,6 @@ async function testConn(silent){
       G('connStatus').innerHTML='<div class="alert a-ok"><span class="a-ico">✓</span> Connected to Databricks</div>';
       let h=`<div class="alert a-info" style="margin-bottom:12px;"><span class="a-ico">🌐</span><span><strong>Host:</strong> ${_escHtml(host)}</span></div>`;
       (d.clusters||[]).forEach(c=>{const sc=c.state==='RUNNING'?'tag-run':c.state==='TERMINATED'?'tag-stop':'tag-pend';h+=`<div class="cl-card"><div class="cl-name">${_escHtml(c.cluster_name)} <span class="tag ${sc}">${_escHtml(c.state)}</span></div><div class="cl-meta"><span>ID: ${_escHtml(c.cluster_id)}</span><span>DBR ${_escHtml(c.spark_version||'N/A')}</span></div></div>`;});
-      if(!(d.clusters||[]).length)h+='<div class="alert a-warn"><span class="a-ico">⚠</span> No clusters found.</div>';
       G('connInfo').innerHTML=h;if(!silent)toast('Connected to Databricks!','tok');G('wf2').className='wf-step done';
     }else{G('connStatus').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${_escHtml(d.error)}</div>`;G('connInfo').innerHTML=`<pre style="font-size:11px;color:var(--t3);padding:10px;">${_escHtml(JSON.stringify(d,null,2))}</pre>`;if(!silent)toast('Connection failed: '+d.error,'terr');}
   }catch(e){G('connStatus').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${_escHtml(e.message)}</div>`;if(!silent)toast('Error: '+e.message,'terr');}

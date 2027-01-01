@@ -266,11 +266,17 @@ def healer_runs():
     try:
         days = max(0, min(int(request.args.get("days") or 7), 60))
         limit = max(25, min(int(request.args.get("limit") or 150), 500))
+        start_ms = int(request.args.get("start_ms") or 0) or None      # custom range (browser-local day bounds)
+        end_ms = int(request.args.get("end_ms") or 0) or None
     except ValueError:
-        return jsonify({"success": False, "error": "invalid days/limit"}), 400
+        return jsonify({"success": False, "error": "invalid days/limit/range"}), 400
+    if start_ms and end_ms and end_ms < start_ms:
+        return jsonify({"success": False, "error": "The end date is before the start date."}), 400
+    if start_ms:
+        limit = max(limit, 500)          # a custom range can span many runs
     try:
         c = _jd_client()
-        runs = [jd.slim_run(r, c.host) for r in c.list_runs(days=days, limit=limit)]
+        runs = [jd.slim_run(r, c.host) for r in c.list_runs(days=days, limit=limit, start_ms=start_ms, end_ms=end_ms)]
         mig = request.args.get("migration_only") in ("1", "true")
         scoped = jd.filter_runs(runs, "all", request.args.get("q", ""), mig)
         return jsonify({"success": True, "summary": jd.summarize_runs(scoped),

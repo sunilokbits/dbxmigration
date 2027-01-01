@@ -99,7 +99,10 @@ class FakeClient:
     def __init__(self, *a):
         pass
 
-    def list_runs(self, days=7, limit=150, job_id=None):
+    last_call: dict = {}
+
+    def list_runs(self, days=7, limit=150, job_id=None, start_ms=None, end_ms=None):
+        FakeClient.last_call = {"days": days, "limit": limit, "start_ms": start_ms, "end_ms": end_ms}
         return [_run(1), _run(2, rs="FAILED")]
 
     def diagnose(self, run_id):
@@ -123,6 +126,15 @@ class TestRoutes(unittest.TestCase):
         self.assertEqual([r["run_id"] for r in d["runs"]], [2])
         self.assertEqual(d["summary"]["total"], 2)
         self.assertEqual(self.client.get("/api/v1/healer/runs?status=bogus").status_code, 400)
+
+    def test_custom_range(self, *_):
+        d = self.client.get("/api/v1/healer/runs?status=all&start_ms=1000&end_ms=5000").get_json()
+        self.assertTrue(d["success"])
+        self.assertEqual(FakeClient.last_call["start_ms"], 1000)
+        self.assertEqual(FakeClient.last_call["end_ms"], 5000)
+        self.assertGreaterEqual(FakeClient.last_call["limit"], 500)
+        self.assertEqual(self.client.get("/api/v1/healer/runs?start_ms=5000&end_ms=1000").status_code, 400)
+        self.assertEqual(self.client.get("/api/v1/healer/runs?start_ms=abc").status_code, 400)
 
     def test_diagnosis_and_repair(self, *_):
         self.assertTrue(self.client.get("/api/v1/healer/runs/5/diagnosis").get_json()["success"])

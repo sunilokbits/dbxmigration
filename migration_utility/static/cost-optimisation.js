@@ -32,11 +32,21 @@
     $('foPaneMig').style.display=t==='mig'?'':'none';
     $('foPaneOpt').style.display=t==='opt'?'':'none';
     if($('foMigTools'))[].forEach.call($('foMigTools').querySelectorAll('[data-mig-only]'),function(el){el.style.display=t==='mig'?'':'none';});
+    if($('foMigTools'))[].forEach.call($('foMigTools').querySelectorAll('[data-opt-only]'),function(el){el.style.display=t==='opt'?'':'none';});
     $('foTabMig').classList.toggle('on',t==='mig');$('foTabOpt').classList.toggle('on',t==='opt');
     $('foTabMig').setAttribute('aria-selected',t==='mig');$('foTabOpt').setAttribute('aria-selected',t==='opt');
     if($('foCrumb'))$('foCrumb').textContent=t==='opt'?'Cost Optimisation':'Migration Costs';
     hookRange('foRangeChanged');hookRange('foCustomChanged');
     if(t==='opt'&&!state.loading&&(!state.data||state.perKey!==JSON.stringify(period())))window.coLoad();
+  };
+
+  /* ── Excel ────────────────────────────────────────────────────────── */
+  window.coExportExcel=function(){
+    var per=period();
+    if(!per){banner('warn','Pick both dates for the custom range.');return;}
+    var q=new URLSearchParams(Object.assign({dbu_price:price()},per,state.fresh?{fresh:state.fresh}:{})).toString();
+    var a=document.createElement('a');a.href='/api/v1/finops/optimisation/export.xlsx?'+q;a.rel='noopener';
+    document.body.appendChild(a);a.click();a.remove();
   };
 
   /* ── load ─────────────────────────────────────────────────────────── */

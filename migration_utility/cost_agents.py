@@ -672,3 +672,61 @@ def run_all(rows: list[dict], clusters: list[dict], warehouses: list[dict], util
                        "savings_month": rec["savings_month"], "anomalies": len(mon["anomalies"]),
                        "month_end": fc.get("month_end_cost"), "wow_pct": rca.get("pct"),
                        "period_cost": per["cost"], "period_dbus": per["dbus"]}}
+
+
+# ── Excel export ────────────────────────────────────────────────────────────
+def optimisation_sheets(o: dict) -> list[dict]:
+    """Cost Optimisation result -> sheets for xlsx_export.build_workbook."""
+    per, tot, ag = o.get("period") or {}, o.get("totals") or {}, o.get("agents") or {}
+    mon, opt, fc = ag.get("monitor") or {}, ag.get("optimizer") or {}, ag.get("forecast") or {}
+    rca, rec = ag.get("rca") or {}, ag.get("recommend") or {}
+    summary = [
+        ["Period", per.get("label")], ["From", per.get("start")], ["To", per.get("end")], ["Days", per.get("days")],
+        ["Spend in period ($)", per.get("cost")], ["DBUs in period", per.get("dbus")],
+        ["Average per day ($)", per.get("per_day")],
+        ["Last 30 days spend ($)", tot.get("cost_30d")], ["Last 30 days DBUs", tot.get("dbus_30d")],
+        ["Potential savings per month ($)", tot.get("savings_month")],
+        ["Anomalous days (last 2 weeks)", tot.get("anomalies")],
+        ["Month-end forecast ($)", tot.get("month_end")], ["Week-over-week change (%)", tot.get("wow_pct")],
+        ["Cost source", o.get("source")], ["DBU price used ($/DBU)", o.get("dbu_price")],
+        ["Generated (UTC)", o.get("generated_at")],
+    ] + [["Note", n] for n in (o.get("notes") or [])]
+    agents = [[name, (a or {}).get("status"), (a or {}).get("headline")]
+              for name, a in (("Cost Monitor", mon), ("Resource Optimizer", opt), ("Forecast Agent", fc),
+                              ("RCA Agent", rca), ("Recommendation Agent", rec))]
+
+    def split(key):
+        return [[x.get("name"), x.get("cost"), x.get("dbus"), x.get("share")] for x in per.get(key) or []]
+
+    brk = ["Name", "Cost ($)", "DBUs", "Share (%)"]
+    return [
+        {"name": "Summary", "headers": ["Metric", "Value"], "rows": summary},
+        {"name": "Agents", "headers": ["Agent", "Status", "Finding"], "rows": agents},
+        {"name": "By product", "headers": brk, "rows": split("by_product"), "money": ["Cost ($)"]},
+        {"name": "By workload", "headers": brk, "rows": split("by_workload"), "money": ["Cost ($)"]},
+        {"name": "By SKU", "headers": brk, "rows": split("by_sku"), "money": ["Cost ($)"]},
+        {"name": "Daily spend", "headers": ["Date", "Cost ($)"],
+         "rows": [[d.get("date"), d.get("cost")] for d in per.get("daily") or []], "money": ["Cost ($)"]},
+        {"name": "Recommendations",
+         "headers": ["Priority", "Action", "Detail", "Agent", "Savings / month ($)", "Effort", "Impact", "Steps"],
+         "rows": [[r.get("priority"), r.get("title"), r.get("detail"), r.get("agent"), r.get("savings_month"),
+                   r.get("effort"), r.get("impact"), " | ".join(r.get("steps") or [])]
+                  for r in rec.get("recommendations") or rec.get("items") or []],
+         "money": ["Savings / month ($)"]},
+        {"name": "Optimisations",
+         "headers": ["Type", "Resource", "Severity", "Issue", "Fix", "Cost 30d ($)", "Savings / month ($)", "Evidence"],
+         "rows": [[f.get("resource_type"), f.get("resource"), f.get("severity"), f.get("issue"), f.get("fix"),
+                   f.get("cost_30d"), f.get("savings_month"), f.get("evidence")] for f in opt.get("findings") or []],
+         "money": ["Cost 30d ($)", "Savings / month ($)"]},
+        {"name": "Anomalies", "headers": ["Date", "Cost ($)", "Expected ($)", "Excess ($)", "Above expected (%)", "z-score"],
+         "rows": [[a.get("date"), a.get("cost"), a.get("expected"), a.get("excess"), a.get("pct"), a.get("z")]
+                  for a in mon.get("anomalies") or []],
+         "money": ["Cost ($)", "Expected ($)", "Excess ($)"]},
+        {"name": "Forecast", "headers": ["Metric", "Value"],
+         "rows": [["Month", fc.get("month")], ["Month to date ($)", fc.get("mtd_cost")],
+                  ["Month-end forecast ($)", fc.get("month_end_cost")], ["Low ($)", fc.get("low")],
+                  ["High ($)", fc.get("high")], ["Last month ($)", fc.get("last_month_cost")],
+                  ["Next month", fc.get("next_month")], ["Next month forecast ($)", fc.get("next_month_cost")],
+                  ["Headline", fc.get("headline")]]},
+        {"name": "RCA", "headers": ["Explanation"], "rows": [[line] for line in rca.get("explanation") or []]},
+    ]

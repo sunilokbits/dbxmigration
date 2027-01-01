@@ -197,7 +197,9 @@ def _sizes(uc, wh, cat, sch, listed_names: set, fresh_after: float = 0.0) -> tup
     except Exception:
         default_lm = {}
     listed = listed_names
-    todo = [j for j in jobs if not listed or fo._tkey(j.get("full_table")) in listed][:200]
+    if not listed:      # nothing loaded in the period -> no migrated size (never fall back to every table)
+        return {}, "no tables loaded in this period", "Silver", None
+    todo = [j for j in jobs if fo._tkey(j.get("full_table")) in listed][:200]
     short = lambda j: (j.get("table_name") or str(j.get("full_table") or "").split(".")[-1]).strip()
     errs: list = []
     located = True
@@ -315,9 +317,12 @@ def build_summary(period, mode: str, assumptions: dict, fresh_after: float = 0.0
         f_batch = ex.submit(_batch_rows, uc, wh, cat, sch, period)
         f_ai = ex.submit(_ai_summary, uc, wh, cat, sch, period, assumptions)
         summary = f_main.result()
-        listed = {fo._tkey(x.get("name")) for x in (summary.get("by_table_all") or summary.get("by_table") or [])}
-        f_size = ex.submit(_sizes, uc, wh, cat, sch, listed, fresh_after)
         vol, cols, vnote = f_vol.result()
+        # Size only tables that actually ran / loaded in the selected period.
+        listed = {fo._tkey(x.get("name")) for x in (summary.get("by_table_all") or summary.get("by_table") or [])}
+        listed |= {fo._tkey(v.get("full_table")) for v in (vol or []) if v.get("full_table")}
+        listed.discard("")
+        f_size = ex.submit(_sizes, uc, wh, cat, sch, listed, fresh_after)
         fo.attach_volume(summary, vol, cols, vnote)
         sizes, snote, slayer, slayers = f_size.result()
         fo.attach_size(summary, sizes, snote, layer=slayer, layers=slayers)
@@ -778,6 +783,52 @@ def finops_optimisation():
     except Exception as e:
         logger.warning("Cost optimisation failed: %s", str(e)[:300])
         return _json({"success": False, "error": str(e)[:300]}, 500)
+
+
+@finops_bp.route("/finops/optimisation/export.xlsx", methods=["GET"])
+@login_required
+def finops_optimisation_export():
+    """The Cost Optimisation tab (same period and DBU price) as an Excel workbook."""
+    import cost_agents as ca
+    import xlsx_export
+    try:
+        period = fo.without_windows(fo.parse_period(request.args))
+    except ValueError as e:
+        return _json({"success": False, "error": str(e)}, 400)
+    try:
+        o = build_optimisation(_fresh(request.args), _dbu_price(request.args), period)
+        data = xlsx_export.build_workbook(ca.optimisation_sheets(o))
+    except Exception as e:
+        logger.warning("Cost optimisation export failed: %s", str(e)[:300])
+        return _json({"success": False, "error": str(e)[:300]}, 500)
+    per = o.get("period") or {}
+    tag = f"{per.get('start')}_to_{per.get('end')}" if per.get("start") else "period"
+    resp = send_file(io.BytesIO(data), as_attachment=True,
+                     download_name=f"cost_optimisation_{tag}_{time.strftime('%Y%m%d')}.xlsx",
+                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@finops_bp.route("/export/xlsx", methods=["POST"])
+@login_required
+def export_xlsx():
+    """Generic page export: {filename, sheets: [{name, headers, rows}]} -> .xlsx (the page sends what it shows)."""
+    import xlsx_export
+    d = request.get_json(silent=True) or {}
+    sheets = d.get("sheets")
+    if not isinstance(sheets, list) or not sheets:
+        return _json({"success": False, "error": "Nothing to export."}, 400)
+    try:
+        data = xlsx_export.build_workbook([x for x in sheets if isinstance(x, dict)])
+    except Exception as e:
+        logger.warning("Excel export failed: %s", str(e)[:300])
+        return _json({"success": False, "error": "Could not build the Excel file."}, 500)
+    resp = send_file(io.BytesIO(data), as_attachment=True,
+                     download_name=xlsx_export.safe_filename(d.get("filename"), "export_" + time.strftime("%Y%m%d_%H%M")),
+                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @finops_bp.route("/finops/optimisation/report", methods=["POST"])

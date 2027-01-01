@@ -35,11 +35,41 @@
     if(on)state.timer=setInterval(function(){if($('jdCard')&&$('jdCard').offsetParent)window.jdLoad(true);},30000);
   };
 
+  function iso(d){return d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2);}
+  window.jdRangeChanged=function(){
+    var custom=($('jdDays')||{}).value==='custom';
+    if($('jdCustom'))$('jdCustom').style.display=custom?'inline-flex':'none';
+    if(custom&&$('jdFrom')&&!$('jdFrom').value){
+      var t=new Date();$('jdTo').value=iso(t);t.setDate(t.getDate()-6);$('jdFrom').value=iso(t);
+    }
+    window.jdLoad();
+  };
+  /* Custom range as browser-local day bounds in epoch ms; null when the dates are incomplete. */
+  function jdRange(){
+    var f=($('jdFrom')||{}).value,t=($('jdTo')||{}).value;
+    if(!f||!t)return null;
+    var a=new Date(f+'T00:00:00'),b=new Date(t+'T23:59:59.999');
+    if(isNaN(a)||isNaN(b))return null;
+    return {start_ms:a.getTime(),end_ms:b.getTime(),from:f,to:t};
+  }
+  window.jdRangeText=function(){
+    var v=($('jdDays')||{}).value||'7';
+    if(v==='custom'){var r=jdRange();return r?r.from+' to '+r.to:'custom range';}
+    return v==='1'?'last 24 hours':'last '+v+' days';
+  };
+
   window.jdLoad=function(quiet){
     if(!$('jdRuns'))return;
     var my=++state.seq;
-    var q=new URLSearchParams({status:state.status,days:($('jdDays')||{}).value||'7',
-      q:($('jdSearch')||{}).value||'',migration_only:($('jdMigOnly')||{}).checked?'1':'0'});
+    var dv=($('jdDays')||{}).value||'7',params={status:state.status,
+      q:($('jdSearch')||{}).value||'',migration_only:($('jdMigOnly')||{}).checked?'1':'0'};
+    if(dv==='custom'){
+      var rg=jdRange();
+      if(!rg){$('jdRuns').innerHTML='<div class="jd-empty">Pick both a start and an end date.</div>';return;}
+      if(rg.end_ms<rg.start_ms){$('jdRuns').innerHTML='<div class="jd-empty">The end date is before the start date.</div>';return;}
+      params.start_ms=rg.start_ms;params.end_ms=rg.end_ms;params.days='0';
+    }else params.days=dv;
+    var q=new URLSearchParams(params);
     if(!quiet)$('jdRuns').innerHTML='<div class="jd-empty">Loading runs…</div>';
     fetch('/api/v1/healer/runs?'+q.toString(),{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
       if(my!==state.seq)return;

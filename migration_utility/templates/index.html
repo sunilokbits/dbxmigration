@@ -6,7 +6,7 @@
 <title>SQL → Databricks Migration Studio</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/main.css?v=71">
+<link rel="stylesheet" href="/static/main.css?v=72">
 <link rel="stylesheet" href="/static/supplementary.css?v=50">
 <link rel="stylesheet" href="/static/analytics.css?v=4">
 <style>
@@ -124,12 +124,13 @@
 <script>
 /* Readiness-gate guard: decide BEFORE first paint whether the dashboard
    must stay hidden behind the full-screen check (see preflight.js).
-   Skipped entirely once a recent run passed cleanly — normal instant load. */
+   Only the first visit in a browser is gated — every later load is instant. */
 (function(){
   try{
     var s = JSON.parse(localStorage.getItem('ms_preflight_v1')||'{}');
-    var freshPass = s.result==='pass' && s.ts && (Date.now()-s.ts) < 24*3600*1000;
-    if(!freshPass){ document.documentElement.setAttribute('data-pf-pending','1'); }
+    // Only the very first visit in this browser is gated. Later loads open instantly and
+    // preflight.js re-checks quietly in the background, interrupting only on NEW failures.
+    if(!s.ts){ document.documentElement.setAttribute('data-pf-pending','1'); }
   }catch(e){}
   // Safety net: never hide the app for more than 12s if preflight.js fails to load/run.
   setTimeout(function(){ document.documentElement.removeAttribute('data-pf-pending'); }, 12000);
@@ -543,6 +544,7 @@
                 <input id="valCatalog" name="mig-val-catalog" class="form-inp" placeholder="catalog(s), e.g. silver, gold" autocomplete="off" spellcheck="false">
                 <input id="valSchema" name="mig-val-schema" class="form-inp" placeholder="schema(s), e.g. hr, finance" autocomplete="off" spellcheck="false">
               </div>
+              <div class="val-multi-hint">Several targets? Separate with commas — every schema is searched in every catalog (up to 25 pairs); the first pair is the notebook default.</div>
               <div class="val-opts-chk">
                 <label title="Read-only Unity Catalog metadata lookup on the SQL warehouse"><input type="checkbox" id="valChkCatalog" checked> Check tables in UC</label>
                 <label title="Read-only objects only: source query in a rolled-back transaction + converted notebook on a one-time serverless run; compares row count, columns and numeric SUMs"><input type="checkbox" id="valChkExec"> Run &amp; compare</label>
@@ -701,6 +703,7 @@
             <div class="card-title">System Health</div>
             <span class="heal-pulse" id="hlPulse"></span>
             <span id="hlOverall" class="heal-overall">Unknown</span>
+            <button class="btn btn-ghost btn-xs ms-xl-btn" onclick="msExportPage('pane-healer','System Health Check',this)" title="Download this page as an Excel file (health checks, job diagnostics, failure forecast)" style="margin-left:8px;">&#11015; Download Excel</button>
           </div>
           <div id="hlChecks" style="display:flex;flex-direction:column;gap:6px;">
             <div class="empty" style="padding:20px;"><div class="empty-ico">🩺</div><div class="empty-t">Click "Run Health Check" to diagnose all subsystems</div></div>
@@ -766,12 +769,18 @@
               <button data-st="running" onclick="jdSetStatus('running')"><i class="jd-dot running"></i>Running <span id="jdCntRunning"></span></button>
               <button data-st="canceled" onclick="jdSetStatus('canceled')"><i class="jd-dot canceled"></i>Canceled <span id="jdCntCanceled"></span></button>
             </div>
-            <select id="jdDays" class="form-inp jd-sel" onchange="jdLoad()" aria-label="Time range">
+            <select id="jdDays" class="form-inp jd-sel" onchange="jdRangeChanged()" aria-label="Time range">
               <option value="1">Last 24 hours</option>
               <option value="7" selected>Last 7 days</option>
               <option value="30">Last 30 days</option>
               <option value="60">Last 60 days</option>
+              <option value="custom">Custom range…</option>
             </select>
+            <span id="jdCustom" class="jd-custom" style="display:none;">
+              <input id="jdFrom" type="date" class="form-inp jd-sel" aria-label="From date" onchange="jdLoad()">
+              <span style="font-size:11px;color:var(--t4);">to</span>
+              <input id="jdTo" type="date" class="form-inp jd-sel" aria-label="To date" onchange="jdLoad()">
+            </span>
             <input id="jdSearch" class="form-inp jd-search" placeholder="Search job, table or run ID…" aria-label="Search runs" oninput="jdSearchChanged()">
             <label class="jd-toggle"><input type="checkbox" id="jdMigOnly" checked onchange="jdLoad()"> Migration jobs only</label>
           </div>
@@ -2623,6 +2632,7 @@
             <span class="jm-live-dot" id="jmLiveDot"></span>
             <span id="jmUpdated">Loading…</span>
             <label class="jm-auto" title="Refresh every 15 seconds while this page is open"><input type="checkbox" id="jmAutoRefresh" onchange="jmToggleAuto(this.checked)"> Auto-refresh</label>
+            <button class="btn btn-ghost btn-xs ms-xl-btn" onclick="msExportPage('pane-wf-jobs','Job Manager',this)" title="Download this page as an Excel file (every job matching the current filters, plus audit history)">&#11015; Download Excel</button>
             <button class="btn btn-ghost btn-xs" onclick="jmRefreshAll()" title="Refresh everything">
               <svg viewBox="0 0 24 24" style="width:12px;height:12px;"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 11-2.12-9.36L23 10"/></svg> Refresh
             </button>
@@ -2797,6 +2807,7 @@
             <span style="margin:0 4px;">/</span>
             <span style="color:var(--t1);font-weight:600;">Reports & Analytics</span>
           </div>
+          <button class="btn btn-ghost btn-xs ms-xl-btn" onclick="msExportPage('pane-wf-reports','Reports and Analytics',this)" title="Download this page as an Excel file" style="margin-left:auto;">&#11015; Download Excel</button>
         </div>
 
         <!-- Filters Bar -->
@@ -2985,6 +2996,7 @@
             <span style="margin:0 4px;">/</span>
             <span style="color:var(--t1);font-weight:600;">Migration Progress Tracker</span>
           </div>
+          <button class="btn btn-ghost btn-xs ms-xl-btn" onclick="msExportPage('pane-wf-progress','Migration Progress',this)" title="Download this page as an Excel file" style="margin-left:auto;">&#11015; Download Excel</button>
         </div>
 
         <!-- Overall Progress Card -->
@@ -3291,6 +3303,7 @@
             <span style="margin:0 4px;">/</span>
             <span style="color:var(--t1);font-weight:600;">Job Scheduler</span>
           </div>
+          <button class="btn btn-ghost btn-xs ms-xl-btn" onclick="msExportPage('pane-wf-scheduler','Job Scheduler',this)" title="Download this page as an Excel file" style="margin-left:auto;">&#11015; Download Excel</button>
         </div>
 
         <!-- KPI Cards -->
@@ -3923,6 +3936,7 @@
       </div>
       <button class="btn btn-ghost btn-sm" onclick="foRefreshActive()" title="Reload cost data for the selected period">&#8635; Refresh</button>
       <button class="btn btn-ghost btn-sm" id="foExportBtn" data-mig-only onclick="foExportExcel()" title="Download this period's costs (summary, batches, every table, stages, daily spend) as an Excel file">&#11015; Download Excel</button>
+      <button class="btn btn-ghost btn-sm" id="coExportBtn" data-opt-only style="display:none;" onclick="coExportExcel()" title="Download the Cost Optimisation view (spend by product, workload, SKU, daily, recommendations, optimisations, anomalies, forecast) as an Excel file">&#11015; Download Excel</button>
       <button class="btn btn-primary btn-sm" data-mig-only onclick="foAskGenie()">Ask Genie about costs</button>
     </div>
   </div>
@@ -4907,7 +4921,7 @@
      ════════════════════════════════════════════════════════════════════════════ -->
 <script src="/api/v1/sources/registry.js"></script>
 <script src="/static/sources.js?v=1"></script>
-<script src="/static/main.js?v=12282026b"></script>
+<script src="/static/main.js?v=01012027b"></script>
 <script src="/static/discovery.js?v=36"></script>
 <script src="/static/discovery-deps.js?v=1"></script>
 
@@ -4954,11 +4968,12 @@
 <script src="/static/supplementary.js?v=51"></script>
 <script src="/static/validate.js?v=11"></script>
 <script src="/static/finops.js?v=7"></script>
-<script src="/static/cost-optimisation.js?v=6"></script>
-<script src="/static/job-diagnostics.js?v=4"></script>
+<script src="/static/cost-optimisation.js?v=7"></script>
+<script src="/static/job-diagnostics.js?v=5"></script>
 <script src="/static/failure-forecast.js?v=1"></script>
 <script src="/static/health-panels.js?v=1"></script>
-<script src="/static/preflight.js?v=1"></script>
+<script src="/static/preflight.js?v=2"></script>
+<script src="/static/page-export.js?v=1"></script>
 <script src="/static/genie-mcp.js?v=2"></script>
 
 <!-- ═══════════ GENIE SETTINGS TOGGLE ═══════════ -->

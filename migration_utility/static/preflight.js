@@ -1,20 +1,27 @@
 /* ════════════════════════════════════════════════════════════════════
-   PRE-FLIGHT READINESS CHECK — first-run gate (Databricks-themed)
-   • First load (or first time in >24h, or last run had issues): a
-     full-screen, opaque takeover blocks the dashboard entirely — no
-     overlap/bleed-through — until every check has been evaluated.
-   • If everything passes cleanly, the gate auto-dismisses and the
-     dashboard fades in. From then on, refreshes within 24h skip the
-     gate completely (dashboard loads normally, instantly).
-   • Re-runnable anytime from Settings → Readiness Check, which opens
-     a lighter "modal" variant on top of the already-visible dashboard.
+   PRE-FLIGHT READINESS CHECK (Databricks-themed)
+   • First visit in a browser: a full-screen gate runs every check.
+   • Every later load opens instantly. At most every PF_RECHECK_MS the
+     checks re-run quietly in the background:
+       – same result as last time (or already acknowledged) → nothing shown;
+       – NEW failures → the panel opens (modal, not a gate);
+       – new warnings only → a small toast.
+     Continue / Skip acknowledge the current set of issues, so the same
+     known warning never re-opens the panel on refresh.
+   • Re-runnable anytime from Settings → Readiness Check.
    ════════════════════════════════════════════════════════════════════ */
 (function(){
 const PF_KEY = 'ms_preflight_v1';
+const PF_RECHECK_MS = 6*3600*1000;       // quiet background re-check interval
 function _pfEsc(s){ return s==null?'':String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 
 function pfState(){ try{return JSON.parse(localStorage.getItem(PF_KEY)||'{}')}catch(e){return {}} }
 function pfSave(s){ try{localStorage.setItem(PF_KEY, JSON.stringify(s))}catch(e){} }
+/* Identity of a result: which checks are not passing, and how. Same signature = nothing new. */
+function pfSig(checks){
+  return (checks||[]).filter(c=>c.status&&c.status!=='pass').map(c=>(c.name||'')+':'+c.status).sort().join('|');
+}
+function pfAck(){ const s=pfState(); if(s.sig!=null){ s.ack=s.sig; pfSave(s); } }
 
 /* The <head> guard script (index.html) already decided — before first
    paint — whether the dashboard should stay hidden, and stamped that
@@ -162,7 +169,9 @@ async function pfRun(isGate){
     }
     pfSetBadge(d.summary);
     const allClear = d.summary.ready && d.summary.warn===0 && d.summary.fail===0;
-    const s=pfState(); s.ts=Date.now(); s.result = allClear ? 'pass' : 'issues'; delete s.skipped; pfSave(s);
+    const s=pfState(); s.ts=Date.now(); s.result = allClear ? 'pass' : 'issues'; s.sig=pfSig(d.checks);
+    if(allClear) s.ack=s.sig;
+    delete s.skipped; pfSave(s);
     const enter=document.getElementById('pfEnter');
     enter.style.display='';
     if(allClear){
@@ -188,10 +197,11 @@ function openPfOverlay(isGate){
 }
 function closePfOverlay(){
   document.getElementById('pfOverlay').classList.remove('show');
+  pfAck();                 // the user has seen these issues — don't re-open for the same ones
   pfReleaseGate();
 }
 function pfSkip(){
-  const s=pfState(); s.ts=Date.now(); s.skipped=Date.now(); pfSave(s);
+  const s=pfState(); s.ts=Date.now(); s.skipped=Date.now(); if(s.sig!=null) s.ack=s.sig; pfSave(s);
   closePfOverlay();
   if(typeof showToast==='function') showToast('Readiness check skipped — run it anytime from Settings','info');
 }
@@ -225,18 +235,41 @@ function pfEnsureDom(){
   ov.addEventListener('click',e=>{ if(e.target===ov){ /* click outside = no accidental skip */ } });
 }
 
+/* ── Quiet background re-check (no UI unless something NEW is wrong) ── */
+async function pfQuiet(){
+  if(pfRunning) return;
+  try{
+    const r=await fetch('/api/v1/preflight/run',{cache:'no-store'});
+    const d=await r.json();
+    if(!d||!d.success||!d.summary) return;          // can't tell — stay quiet, retry next load
+    const s=pfState(), sig=pfSig(d.checks), known=(s.ack!=null?s.ack:s.sig)||'';
+    const allClear=d.summary.ready && !d.summary.warn && !d.summary.fail;
+    s.ts=Date.now(); s.result=allClear?'pass':'issues'; s.sig=sig; if(allClear) s.ack=sig; pfSave(s);
+    if(allClear || sig===known) return;
+    const knownSet=new Set(known.split('|').filter(Boolean));
+    const fresh=(d.checks||[]).filter(c=>c.status&&c.status!=='pass'&&!knownSet.has((c.name||'')+':'+c.status));
+    if(fresh.some(c=>c.status==='fail')){ pfEnsureDom(); pfRun(false); return; }   // new failure: show details
+    if(fresh.length && typeof showToast==='function')
+      showToast('Readiness check: '+fresh.length+' new warning'+(fresh.length>1?'s':'')+' ('+
+        fresh.slice(0,2).map(c=>c.name).join(', ')+') — open Settings → Readiness Check for details','warn');
+    { const t=pfState(); t.ack=sig; pfSave(t); }   // warnings: tell once, then treat as known
+  }catch(e){ /* offline / transient — stay quiet */ }
+}
+
 /* ── Public API ── */
 window.openPreflight = function(){ pfEnsureDom(); pfRun(false); };   // manual re-run from Settings — modal mode
 window.closePfOverlay = closePfOverlay;
 window.pfRun = pfRun;
 window.pfSkip = pfSkip;
 
-/* ── Auto-run as a blocking gate whenever the <head> guard left the
-   dashboard hidden (first load, stale >24h, or last run had issues) ── */
+/* ── First visit: blocking gate (the <head> guard left the dashboard hidden).
+   Later loads: instant; a quiet re-check at most every PF_RECHECK_MS. ── */
 if(typeof document!=='undefined'){
   const boot=()=>{
-    if(pfIsPending()){ pfEnsureDom(); pfRun(true); }
-    else { pfReleaseGate(); }   // defensive — nothing to release, but keeps state consistent
+    if(pfIsPending()){ pfEnsureDom(); pfRun(true); return; }
+    pfReleaseGate();
+    const s=pfState();
+    if(!s.ts || Date.now()-s.ts >= PF_RECHECK_MS) setTimeout(pfQuiet, 4000);   // after the page has settled
   };
   if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',boot);
   else boot();
