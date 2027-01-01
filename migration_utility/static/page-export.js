@@ -116,22 +116,73 @@
       }
     },
     'pane-healer':function(sheets){
+      var jd=jdSheets(),ff=ffSheets();
+      for(var i=sheets.length-1;i>=0;i--){
+        if((jd.length&&/^Job Diagnostics/.test(sheets[i].name))||(ff.length&&/^Failure Forecast/.test(sheets[i].name)))sheets.splice(i,1);
+      }
       var rows=[].map.call(document.querySelectorAll('#hlChecks .hl-check-row'),function(r){
         var dot=r.querySelector('.hl-check-dot');
         return [txt(r.querySelector('.hl-check-name')),dot?(dot.className.replace('hl-check-dot','').trim()):'',txt(r.querySelector('.hl-check-detail'))];
       });
       if(rows.length)sheets.unshift({name:'System health',headers:['Check','Status','Detail'],
         rows:[['Overall',txt($('hlOverall')),'']].concat(rows)});
-      if(typeof window.jdRangeText==='function')
-        sheets.push({name:'Export info',headers:['Item','Value'],rows:[['Job Diagnostics range',window.jdRangeText()],['Exported',new Date().toString()]]});
+      [].push.apply(sheets,jd.concat(ff));          // full panel data instead of the on-screen tables
     }
   };
 
-  window.msExportPage=function(paneId,title,btn){
-    var sheets=collect(paneId);
-    try{if(EXTRA[paneId])EXTRA[paneId](sheets);}catch(e){}
-    sheets=sheets.filter(function(s){return s&&(s.rows.length||s.headers.length);});
-    if(!sheets.length){if(typeof showToast==='function')showToast('Nothing to export yet — wait for the page to load.','info');return;}
+  function fmtTs(ms){if(!ms)return '';var d=new Date(Number(ms));return isNaN(d)?'':d.toLocaleString();}
+  function secs(ms){return ms==null?null:Math.round(Number(ms)/100)/10;}
+
+  /* Job Diagnostics: every run in the current range / filters, from the loaded data (not the screen). */
+  function jdSheets(){
+    if(typeof window.jdExportData!=='function')return [];
+    var d=window.jdExportData(),s=d.summary||{};
+    var rng=typeof window.jdRangeText==='function'?window.jdRangeText():'';
+    return [
+      {name:'JD summary',headers:['Metric','Value'],rows:[['Range',rng],['Status filter',d.status],['Runs',s.total],
+        ['Succeeded',s.success],['Failed',s.failed],['Running',(s.running||0)+(s.pending||0)],['Canceled',s.canceled],
+        ['Success rate (%)',s.success_rate],['Avg duration (s)',secs(s.avg_duration_ms)],['Exported',new Date().toLocaleString()]]},
+      {name:'JD runs',headers:['Status','Job / run name','Run ID','Job ID','Started','Ended','Duration (s)','Trigger','Attempt',
+        'Result state','Message','Migration job','Run URL'],
+       rows:(d.runs||[]).map(function(r){return [r.status,r.run_name,r.run_id,r.job_id,fmtTs(r.start_time),fmtTs(r.end_time),
+         secs(r.duration_ms),r.trigger,r.attempt,r.result_state,r.state_message,r.migration?'yes':'no',r.url];})}
+    ];
+  }
+
+  /* Failure Forecast: every job's risk and reasons, the daily control chart, hotspots and contention. */
+  function ffSheets(){
+    if(typeof window.ffExportData!=='function')return [];
+    var d=window.ffExportData();
+    if(!d)return [];
+    var s=d.summary||{},cc=d.control_chart||{},ct=d.contention||{};
+    var win=$('ffDays')?(($('ffDays').value==='custom')?(($('ffFrom')||{}).value+' to '+(($('ffTo')||{}).value)):'last '+$('ffDays').value+' days'):'';
+    var pct=function(v){return v==null?null:Math.round(Number(v)*1000)/10;};
+    return [
+      {name:'FF summary',headers:['Metric','Value'],rows:[['Learning window',win],['Jobs learned',s.jobs],['High risk',s.high],
+        ['Watch (medium)',s.medium],['Healthy (low)',s.low],['Runs analysed',s.runs],['Expected failures next',s.expected_failures_next],
+        ['Workspace failure rate (%)',pct(s.workspace_fail_rate)],['Anomalous days',s.anomaly_days],
+        ['Generated',fmtTs(d.generated_at)]]},
+      {name:'FF jobs',headers:['Job','Risk (%)','Level','Confidence','Runs','Finished','Failures','Failure rate (%)','Streak',
+        'Flapping','Duration z','Overrun ×','Growth per run (%)','Median (s)','Next duration (s)','Top error','Last status',
+        'Last run','Last run ID','Last failed run ID','Why (signals)','Job ID','Run URL'],
+       rows:(d.jobs||[]).map(function(j){return [j.name||j.job,j.risk,j.level,j.confidence,j.runs,j.finished,j.failures,
+         pct(j.fail_rate),j.streak,j.flapping,j.duration_z,j.overrun_x,j.growth_pct,j.median_s,j.projected_s,j.top_error,
+         j.last_status,fmtTs(j.last_start),j.last_run_id,j.last_failed_run_id,
+         (j.reasons||[]).map(function(r){return r.text;}).join(' | '),j.job_id,j.last_url];})},
+      {name:'FF daily failure rate',headers:['Day','Runs','Failed','Rate (%)','Centre (%)','Upper limit (%)','Anomaly'],
+       rows:(cc.points||[]).map(function(p){return [p.day,p.runs,p.failed,pct(p.rate),pct(p.centre),pct(p.ucl),p.anomaly?'yes':''];})},
+      {name:'FF hour hotspots',headers:['Hour','Runs','Failed','Rate (%)','z-score'],
+       rows:(d.hotspots||[]).map(function(h){return [h.hour,h.runs,h.failed,pct(h.rate),h.z];})},
+      {name:'FF contention',headers:['Metric','Value'],rows:[['Detected',ct.detected?'yes':'no'],
+        ['Failure rate when busy (%)',pct(ct.high_rate)],['Failure rate when quiet (%)',pct(ct.low_rate)],
+        ['Busy threshold (concurrent runs)',ct.threshold],['Busy runs',ct.high_runs],['Quiet runs',ct.low_runs],
+        ['Max concurrency',ct.max_concurrency]]}
+    ];
+  }
+
+  function download(sheets,title,btn){
+    sheets=(sheets||[]).filter(function(s){return s&&(s.rows.length||s.headers.length);});
+    if(!sheets.length){if(typeof showToast==='function')showToast('Nothing to export yet — wait for the data to load.','info');return;}
     var fname=String(title||'export').toLowerCase().replace(/[^a-z0-9]+/g,'_')+'_'+stamp()+'.xlsx';
     var label=btn?btn.innerHTML:'';
     if(btn){btn.disabled=true;btn.innerHTML='Preparing…';}
@@ -146,8 +197,19 @@
     }).catch(function(e){
       if(typeof showToast==='function')showToast('Excel export failed: '+(e.message||e),'error');
     }).then(function(){if(btn){btn.disabled=false;btn.innerHTML=label;}});
+  }
+
+  window.msExportPage=function(paneId,title,btn){
+    var sheets=collect(paneId);
+    try{if(EXTRA[paneId])EXTRA[paneId](sheets);}catch(e){}
+    download(sheets,title,btn);
+  };
+  /* One panel on System Health Check. */
+  window.msExportPanel=function(which,btn){
+    if(which==='jd')download(jdSheets(),'Job Diagnostics',btn);
+    else if(which==='ff')download(ffSheets(),'Failure Forecast',btn);
   };
 
   /* exposed for tests */
-  window._msExport={tableSheet:tableSheet,objSheet:objSheet,collect:collect};
+  window._msExport={tableSheet:tableSheet,objSheet:objSheet,collect:collect,jdSheets:jdSheets,ffSheets:ffSheets};
 })();

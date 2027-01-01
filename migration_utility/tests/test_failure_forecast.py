@@ -103,7 +103,11 @@ USER = {"email": "u@example.invalid", "role": "Admin", "display_name": "U"}
 class FakeClient:
     host = "https://h"
 
-    def list_runs(self, days=7, limit=150, job_id=None):
+    last_call: dict = {}
+
+    def list_runs(self, days=7, limit=150, job_id=None, start_ms=None, end_ms=None):
+        FakeClient.last_call = {"days": days, "start_ms": start_ms, "end_ms": end_ms, "limit": limit}
+
         def raw(i, rs):
             return {"run_id": i, "job_id": 1, "run_name": "Migration Studio - Azure SQL - x.T",
                     "state": {"life_cycle_state": "TERMINATED", "result_state": rs},
@@ -132,6 +136,18 @@ class TestRoutes(unittest.TestCase):
         self.assertTrue(d["success"], d)
         self.assertGreaterEqual(d["jobs"][0]["risk"], 50)
         self.assertNotEqual(d["jobs"][0]["level"], "low")
+
+    def test_forecast_custom_range(self, *_):
+        a, b = NOW - 20 * DAY, NOW
+        d = self.client.get(f"/api/v1/healer/forecast?start_ms={a}&end_ms={b}").get_json()
+        self.assertTrue(d["success"], d)
+        self.assertEqual((FakeClient.last_call["start_ms"], FakeClient.last_call["end_ms"]), (a, b))
+        self.assertEqual(d["range"], {"start_ms": a, "end_ms": b})
+        self.assertEqual(d["days"], 20)
+        bad = self.client.get(f"/api/v1/healer/forecast?start_ms={b}&end_ms={a}")
+        self.assertEqual(bad.status_code, 400)
+        self.assertIn("before the start", bad.get_json()["error"])
+        self.assertEqual(self.client.get(f"/api/v1/healer/forecast?start_ms={a}").status_code, 400)
 
     def test_agent_plans_investigates_and_briefs(self, *_):
         import model_gateway as mg

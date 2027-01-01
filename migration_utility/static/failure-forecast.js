@@ -6,6 +6,7 @@
   var $=function(id){return document.getElementById(id);};
   var esc=function(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});};
   var state={level:'all',data:null,seq:0,open:{}};
+  window.ffExportData=function(){return state.data;};
   var MKEY='ff.aiModel';
   var LV={high:'High risk',medium:'Watch',low:'Healthy'};
   var SIG={failure_rate:'Failure trend',streak:'Failure streak',flapping:'Flapping',duration_anomaly:'Duration outlier',
@@ -25,10 +26,33 @@
     renderJobs();
   };
 
+  function iso(d){return d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2);}
+  window.ffRangeChanged=function(){
+    var custom=($('ffDays')||{}).value==='custom';
+    if($('ffCustom'))$('ffCustom').style.display=custom?'inline-flex':'none';
+    if(custom&&$('ffFrom')&&!$('ffFrom').value){
+      var t=new Date();$('ffTo').value=iso(t);t.setDate(t.getDate()-29);$('ffFrom').value=iso(t);
+    }
+    window.ffLoad();
+  };
+  /* Window params for the API: {days} or {start_ms,end_ms} (browser-local day bounds); a string = error. */
+  function ffWindow(){
+    var v=($('ffDays')||{}).value||'30';
+    if(v!=='custom')return {days:v};
+    var f=($('ffFrom')||{}).value,t=($('ffTo')||{}).value;
+    if(!f||!t)return 'Pick both a start and an end date.';
+    var a=new Date(f+'T00:00:00').getTime(),b=new Date(t+'T23:59:59.999').getTime();
+    if(isNaN(a)||isNaN(b))return 'Pick both a start and an end date.';
+    if(b<a)return 'The end date is before the start date.';
+    return {days:'30',start_ms:String(a),end_ms:String(b)};
+  }
+
   window.ffLoad=function(fresh){
     if(!$('ffJobs'))return;
     var my=++state.seq;
-    var q=new URLSearchParams({days:($('ffDays')||{}).value||'30',migration_only:($('ffMigOnly')||{}).checked?'1':'0',tz:String(tz())});
+    var w=ffWindow();
+    if(typeof w==='string'){$('ffJobs').innerHTML='<div class="jd-empty">'+esc(w)+'</div>';$('ffKpis').innerHTML='';$('ffSide').innerHTML='';return;}
+    var q=new URLSearchParams(Object.assign({migration_only:($('ffMigOnly')||{}).checked?'1':'0',tz:String(tz())},w));
     if(fresh)q.set('fresh','1');
     $('ffJobs').innerHTML='<div class="jd-empty">Learning from run history…</div>';
     fetch('/api/v1/healer/forecast?'+q.toString(),{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
@@ -151,7 +175,8 @@
     $('ffSteps').innerHTML='<div class="ff-step run">Planning which jobs to investigate…</div>';
     if(!question)$('ffBrief').innerHTML='';
     fetch('/api/v1/healer/forecast/ai-agent',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({model:model,days:($('ffDays')||{}).value||'30',migration_only:($('ffMigOnly')||{}).checked?'1':'0',tz:String(tz()),question:question||''})})
+      body:JSON.stringify(Object.assign({model:model,migration_only:($('ffMigOnly')||{}).checked?'1':'0',tz:String(tz()),question:question||''},
+        typeof ffWindow()==='string'?{days:'30'}:ffWindow()))})
       .then(function(r){return r.json();}).then(function(d){
         $('ffSteps').innerHTML=(d.steps||[]).map(function(s){return '<div class="ff-step done">✓ '+esc(s.text)+'</div>';}).join('');
         if(!d.success){$('ffSteps').innerHTML+='<div class="ff-step err">'+esc(d.error||'The agent could not finish')+'</div>';return;}

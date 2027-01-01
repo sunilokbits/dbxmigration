@@ -759,6 +759,7 @@
             </div>
             <div style="margin-left:auto;display:flex;gap:6px;align-items:center;">
               <label class="jd-toggle" title="Refresh the list every 30 seconds"><input type="checkbox" id="jdAuto" onchange="jdAutoRefresh(this.checked)"> Auto-refresh</label>
+              <button class="btn btn-ghost btn-xs ms-xl-btn" onclick="msExportPanel('jd',this)" title="Download every run in the selected range and filters (status, job, start / end, duration, trigger, message, link) as an Excel file">&#11015; Download Excel</button>
             </div>
           </div>
           <div class="jd-toolbar">
@@ -798,14 +799,21 @@
               <div class="jd-sub">Which jobs are likely to fail next — statistical anomaly detection on run history (failure trend, duration outliers, slow-down drift, recurring errors, contention) plus an AI reliability agent</div>
             </div>
             <div style="margin-left:auto;display:flex;gap:6px;align-items:center;">
+              <button class="btn btn-ghost btn-xs ms-xl-btn" onclick="msExportPanel('ff',this)" title="Download the forecast (every job's risk and reasons, daily failure-rate chart, hour hotspots, contention) as an Excel file">&#11015; Download Excel</button>
             </div>
           </div>
           <div class="jd-toolbar">
-            <select id="ffDays" class="form-inp jd-sel" onchange="ffLoad()" aria-label="History window">
+            <select id="ffDays" class="form-inp jd-sel" onchange="ffRangeChanged()" aria-label="History window">
               <option value="14">Learn from last 14 days</option>
               <option value="30" selected>Learn from last 30 days</option>
               <option value="60">Learn from last 60 days</option>
+              <option value="custom">Learn from custom range…</option>
             </select>
+            <span id="ffCustom" class="jd-custom" style="display:none;">
+              <input id="ffFrom" type="date" class="form-inp jd-sel" aria-label="Learn from date" onchange="ffLoad()">
+              <span style="font-size:11px;color:var(--t4);">to</span>
+              <input id="ffTo" type="date" class="form-inp jd-sel" aria-label="Learn to date" onchange="ffLoad()">
+            </span>
             <div class="jd-seg" id="ffLevelSeg" role="tablist" aria-label="Risk level">
               <button class="on" data-lv="all" onclick="ffSetLevel('all')">All</button>
               <button data-lv="high" onclick="ffSetLevel('high')"><i class="jd-dot failed"></i>High <span id="ffCntHigh"></span></button>
@@ -4969,11 +4977,11 @@
 <script src="/static/validate.js?v=11"></script>
 <script src="/static/finops.js?v=7"></script>
 <script src="/static/cost-optimisation.js?v=7"></script>
-<script src="/static/job-diagnostics.js?v=5"></script>
-<script src="/static/failure-forecast.js?v=1"></script>
+<script src="/static/job-diagnostics.js?v=6"></script>
+<script src="/static/failure-forecast.js?v=3"></script>
 <script src="/static/health-panels.js?v=1"></script>
 <script src="/static/preflight.js?v=2"></script>
-<script src="/static/page-export.js?v=1"></script>
+<script src="/static/page-export.js?v=2"></script>
 <script src="/static/genie-mcp.js?v=2"></script>
 
 <!-- ═══════════ GENIE SETTINGS TOGGLE ═══════════ -->

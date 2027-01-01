@@ -6,6 +6,7 @@
   var $=function(id){return document.getElementById(id);};
   var esc=function(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});};
   var state={status:'all',runs:[],summary:null,sel:null,timer:null,seq:0,searchT:null};
+  window.jdExportData=function(){return {runs:state.runs||[],summary:state.summary||{},status:state.status};};
   var LABEL={failed:'Failed',success:'Succeeded',running:'Running',canceled:'Canceled',skipped:'Skipped',pending:'Pending'};
 
   function note(msg,kind){if(typeof window.toast==='function')window.toast(msg,kind||'tinfo',4000);}

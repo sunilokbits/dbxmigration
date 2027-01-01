@@ -391,18 +391,28 @@ def healer_run_ai_diagnosis(run_id):
 _FC_CACHE: dict = {}
 
 
-def _forecast(days: int, migration_only: bool, tz: int, fresh: bool = False):
+def _forecast(days: int, migration_only: bool, tz: int, fresh: bool = False, rng: tuple | None = None):
+    """rng = (start_ms, end_ms) for a custom learning window (browser-local day bounds)."""
     import failure_forecast as ff
-    key = (days, migration_only, tz)
+    key = (days, migration_only, tz, rng)
     hit = _FC_CACHE.get(key)
     if hit and not fresh and time.time() - hit[0] < 60:
         return hit[1]
     c = _jd_client()
-    runs = [jd.slim_run(r, c.host) for r in c.list_runs(days=days, limit=500)]
+    if rng:
+        raw = c.list_runs(days=0, limit=1000, start_ms=rng[0], end_ms=rng[1])
+    else:
+        raw = c.list_runs(days=days, limit=500)
+    runs = [jd.slim_run(r, c.host) for r in raw]
     if migration_only:
         runs = [r for r in runs if r["migration"]]
-    fc = ff.forecast(runs, tz)
+    # A window that ended in the past is scored as of its end (recency weights), not as of today.
+    now_ms = min(rng[1], int(time.time() * 1000)) if rng else None
+    fc = ff.forecast(runs, tz, now_ms) if now_ms else ff.forecast(runs, tz)
     fc["days"], fc["migration_only"] = days, migration_only
+    if rng:
+        fc["days"] = max(1, round((rng[1] - rng[0]) / 86_400_000))
+        fc["range"] = {"start_ms": rng[0], "end_ms": rng[1]}
     _FC_CACHE.clear()
     _FC_CACHE[key] = (time.time(), fc)
     return fc
@@ -415,16 +425,32 @@ def _fc_args(src):
     return days, mig, tz
 
 
+def _fc_range(src):
+    """Custom learning window (start_ms, end_ms) or None. Raises ValueError when invalid."""
+    a, b = int(src.get("start_ms") or 0), int(src.get("end_ms") or 0)
+    if not a and not b:
+        return None
+    if not a or not b:
+        raise ValueError("Pick both a start and an end date.")
+    if b < a:
+        raise ValueError("The end date is before the start date.")
+    if b - a < 86_400_000 - 1000:
+        raise ValueError("Pick a range of at least one day.")
+    return a, b
+
+
 @healer_bp.route("/healer/forecast", methods=["GET"])
 @login_required
 def healer_forecast():
     """Statistical failure forecast: ?days=30&migration_only=1&tz=<minutes east of UTC>&fresh=1"""
     try:
         days, mig, tz = _fc_args(request.args)
-    except ValueError:
-        return jsonify({"success": False, "error": "invalid days/tz"}), 400
+        rng = _fc_range(request.args)
+    except ValueError as e:
+        msg = str(e) if "date" in str(e) or "range" in str(e) else "invalid days/tz/range"
+        return jsonify({"success": False, "error": msg}), 400
     try:
-        return jsonify({"success": True, **_forecast(days, mig, tz, request.args.get("fresh") == "1")})
+        return jsonify({"success": True, **_forecast(days, mig, tz, request.args.get("fresh") == "1", rng)})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)[:300]}), 500
 
@@ -448,9 +474,10 @@ def healer_forecast_agent():
     body = request.get_json(silent=True) or {}
     try:
         days, mig, tz = _fc_args(body)
-        fc = _forecast(days, mig, tz)
-    except ValueError:
-        return jsonify({"success": False, "error": "invalid days/tz"}), 400
+        fc = _forecast(days, mig, tz, rng=_fc_range(body))
+    except ValueError as e:
+        msg = str(e) if "date" in str(e) or "range" in str(e) else "invalid days/tz/range"
+        return jsonify({"success": False, "error": msg}), 400
     except Exception as e:
         return jsonify({"success": False, "error": str(e)[:300]}), 500
     if not fc["jobs"]:
