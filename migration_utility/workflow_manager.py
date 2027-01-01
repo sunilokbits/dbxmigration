@@ -3848,6 +3848,23 @@ _METHOD_NAME_TAGS = {"rest_api": "REST API", "file": "File Drop", "streaming": "
                      "lakeflow_connect": "Lakeflow", "adls_landing": "ADLS", "jdbc": "JDBC"}
 
 
+def _jdbc_cluster_for(connector: str):
+    """Job cluster for Oracle / Teradata JDBC tasks (None for other sources).
+    Settings may override the node type / runtime (jdbc_cluster_node_type,
+    jdbc_cluster_spark_version); the default node type follows the workspace cloud."""
+    if connector not in ("oracle", "teradata"):
+        return None
+    import rdbms_client
+    try:
+        from config_cache import get_config
+        cfg = get_config() or {}
+    except Exception:
+        cfg = {}
+    return rdbms_client.job_cluster_spec(host=cfg.get("databricks_host", "") or "",
+                                         node_type=cfg.get("jdbc_cluster_node_type", "") or "",
+                                         spark_version=cfg.get("jdbc_cluster_spark_version", "") or "")
+
+
 def _source_label(source_config: dict) -> str:
     from source_registry import ENTERPRISE, get as _src_get
     sc = source_config or {}
@@ -3921,6 +3938,8 @@ def _ensure_table_job(connector, group: dict, params: dict, ws: str) -> dict:
     label = _source_label(group.get("source_config"))
     full_table = group.get("full_table", "")
     pipeline_id = None
+    from source_registry import connector_type as _ct
+    _src_connector = _ct(group.get("source_config") or {})
     if mode == "dlt":
         bronze_cat = params.get("bronze_catalog", "")
         if not bronze_cat:
@@ -3951,7 +3970,8 @@ def _ensure_table_job(connector, group: dict, params: dict, ws: str) -> dict:
         workspace_path=ws, mode=mode, stage_jobs=stage_jobs, meta_catalog=params["catalog"],
         meta_schema=params["schema"], landing_path=params["landing_path"], pipeline_id=pipeline_id,
         bronze_catalog=params.get("bronze_catalog", ""), silver_catalog=params.get("silver_catalog", ""),
-        target_schema=params.get("target_schema") or params.get("schema", ""))
+        target_schema=params.get("target_schema") or params.get("schema", ""),
+        source_connector=_src_connector, jdbc_cluster=_jdbc_cluster_for(_src_connector))
     jr = ensure_table_job(connector, settings)
     if not jr.get("success"):
         return {"success": False, "error": f"Could not create the table's job: {jr.get('error')}"}

@@ -63,7 +63,8 @@ class TestSecretsSettingsRoutes(unittest.TestCase):
         oauth = [k for k in (source_registry.oauth_client_secret_key(s) for s in source_registry.ENTERPRISE) if k]
         self.assertEqual(oauth, ["source-servicenow-client-secret", "source-ms-dynamics-crm-client-secret"])
         self.assertNotIn("source-servicenow-client-id", keys)
-        self.assertEqual(len(keys), 10 + len(source_registry.ENTERPRISE) + len(oauth))
+        # 12 fixed keys: 2 app secrets + 10 built-in source passwords (incl. Oracle, Teradata)
+        self.assertEqual(len(keys), 12 + len(source_registry.ENTERPRISE) + len(oauth))
         self.assertNotIn("value", str(data))
 
     @patch("routes.auth.get_current_user", return_value={"email": "admin@test.com", "role": "Admin", "display_name": "A"})

@@ -365,6 +365,8 @@ def _source_connection(source_config, password):
     # "connector" is stamped by the app (source_registry); older pipelines
     # don't have it and keep using source_type exactly as before.
     src_type = source_config.get("connector") or source_config.get("source_type", "sqlserver")
+    if src_type in ("oracle", "teradata"):
+        return _jdbc_source_connection(src_type, source_config, password)
     if src_type not in ("snowflake", "sqlserver", "azuresql", "synapse"):
         raise ValueError(
             f"Source '{{source_config.get('source_type')}}' (connector '{{src_type}}') is not a database "
@@ -402,6 +404,47 @@ def _source_connection(source_config, password):
     return ("sqlserver", options,
             lambda sch, tbl: f"[{{sch}}].[{{tbl}}]",
             lambda col: f"[{{col}}]")
+
+def _oracle_session_init():
+    """Fixed NLS formats, so watermark strings like 2024-01-31 10:00:00 compare the
+    same with DATE / TIMESTAMP columns on every Oracle database."""
+    _alter = lambda p, f: "EXECUTE IMMEDIATE 'ALTER SESSION SET " + p + " = " + "''" + f + "''" + " '; "
+    return ("BEGIN " + _alter("NLS_DATE_FORMAT", "YYYY-MM-DD HH24:MI:SS")
+            + _alter("NLS_TIMESTAMP_FORMAT", "YYYY-MM-DD HH24:MI:SS.FF") + "END;")
+
+def _jdbc_source_connection(src_type, source_config, password):
+    """Oracle / Teradata through Spark's generic JDBC reader. Serverless compute
+    doesn't allow format("jdbc") or Maven JARs, so the app runs Extract and
+    Reconciliation for these sources on a classic job cluster with the vendor
+    driver installed (ojdbc8 / terajdbc)."""
+    server = (source_config.get("server", "") or "").strip()
+    database = (source_config.get("database", "") or "").strip()
+    user = source_config.get("username", "")
+    if src_type == "oracle":
+        if server.startswith("("):
+            url = f"jdbc:oracle:thin:@{{server}}"
+        elif "/" in server:
+            url = f"jdbc:oracle:thin:@//{{server}}"
+        else:
+            host, _, port = server.partition(":")
+            url = f"jdbc:oracle:thin:@//{{host}}:{{port or '1521'}}/{{database}}"
+        options = {{"url": url, "driver": "oracle.jdbc.OracleDriver", "user": user, "password": password,
+                   "fetchsize": "10000",
+                   # an Oracle DATE carries a time of day: read it as a timestamp
+                   "oracle.jdbc.mapDateToTimestamp": "true",
+                   "sessionInitStatement": _oracle_session_init()}}
+    else:
+        host, _, port = server.partition(":")
+        url = f"jdbc:teradata://{{host}}/DBS_PORT={{port or '1025'}},CHARSET=UTF8"
+        if database:
+            url += f",DATABASE={{database}}"
+        if source_config.get("logmech"):
+            url += f",LOGMECH={{source_config['logmech']}}"
+        options = {{"url": url, "driver": "com.teradata.jdbc.TeraDriver", "user": user, "password": password,
+                   "fetchsize": "10000"}}
+    print(f"🔧 Source: {{src_type.title()}} via JDBC {{url}}")
+    _q = lambda n: '"' + str(n).replace('"', '""') + '"'
+    return ("jdbc", options, lambda sch, tbl: _q(sch) + "." + _q(tbl), _q)
 
 def _read_source_with(fmt, options, sql_query=None, table=None):
     """Exactly one of sql_query (a plain SELECT, no wrapping parens/alias) or
@@ -871,7 +914,7 @@ try:
         # Native serverless-supported connector + source-dialect quoting,
         # shared with Reconciliation via _Meta_CommonFunctions.
         _SRC_FORMAT, _SRC_OPTIONS, _qtbl, _qcol = _source_connection(source_config, PASSWORD)
-        test_df = _read_source(sql_query="SELECT 1 AS ok")
+        test_df = _read_source(sql_query="SELECT 1 AS ok FROM DUAL" if _CONNECTOR == "oracle" else "SELECT 1 AS ok")
         test_df.collect()
     print("✅ Source connection verified")
 except Exception as e:
@@ -2463,7 +2506,7 @@ print(f"📋 Bronze: {{BRONZE_TABLE}}")
 _SRC_TYPE  = source_config.get("source_type", "sqlserver")
 _CONNECTOR = source_config.get("connector") or _SRC_TYPE
 IS_FILE_SOURCE = (_CONNECTOR == "adls")
-if not IS_FILE_SOURCE and _CONNECTOR not in ("snowflake", "sqlserver", "azuresql", "synapse"):
+if not IS_FILE_SOURCE and _CONNECTOR not in ("snowflake", "sqlserver", "azuresql", "synapse", "oracle", "teradata"):
     print(f"⏭️ Aggregate reconciliation needs a database or file source — {{_SRC_TYPE}} uses '{{_CONNECTOR}}'")
     dbutils.notebook.exit(json.dumps({{"status": "SKIPPED",
                                       "reason": f"Not applicable to {{_SRC_TYPE}} ({{_CONNECTOR}} connector)"}}))
@@ -2494,19 +2537,34 @@ try:
         numeric_cols = [(f.name, f.dataType.simpleString()) for f in _src_files_df.schema.fields
                         if isinstance(f.dataType, NumericType)]
     else:
-        # INFORMATION_SCHEMA.COLUMNS exists on both databases; only the type names differ.
-        if _CONNECTOR == "snowflake":
-            numeric_types_sql = ("('NUMBER','DECIMAL','NUMERIC','INT','INTEGER','BIGINT','SMALLINT','TINYINT',"
-                                 "'BYTEINT','FLOAT','FLOAT4','FLOAT8','DOUBLE','DOUBLE PRECISION','REAL')")
-        else:
-            numeric_types_sql = "('int','bigint','smallint','tinyint','float','real','decimal','numeric','money','smallmoney')"
+        # INFORMATION_SCHEMA.COLUMNS on SQL Server / Snowflake (only the type names
+        # differ); Oracle keeps columns in ALL_TAB_COLUMNS, Teradata in DBC.ColumnsV.
         _sch_lit = str(TABLE_SCHEMA).replace("'", "''")
         _tbl_lit = str(TABLE_NAME).replace("'", "''")
-        col_query = (
-            "SELECT COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS "
-            f"WHERE TABLE_SCHEMA = '{{_sch_lit}}' AND TABLE_NAME = '{{_tbl_lit}}' AND DATA_TYPE IN {{numeric_types_sql}}"
-        )
-        numeric_cols = [(r["COLUMN_NAME"], r["DATA_TYPE"]) for r in _read_source(col_query).collect()]
+        if _CONNECTOR == "oracle":
+            col_query = (
+                "SELECT COLUMN_NAME, DATA_TYPE FROM ALL_TAB_COLUMNS "
+                f"WHERE OWNER = '{{_sch_lit}}' AND TABLE_NAME = '{{_tbl_lit}}' "
+                "AND DATA_TYPE IN ('NUMBER','FLOAT','BINARY_FLOAT','BINARY_DOUBLE','INTEGER') ORDER BY COLUMN_ID"
+            )
+        elif _CONNECTOR == "teradata":
+            col_query = (
+                "SELECT TRIM(ColumnName) AS COLUMN_NAME, TRIM(ColumnType) AS DATA_TYPE FROM DBC.ColumnsV "
+                f"WHERE DatabaseName = '{{_sch_lit}}' AND TableName = '{{_tbl_lit}}' "
+                "AND ColumnType IN ('I','I1','I2','I8','F','D','N')"
+            )
+        else:
+            if _CONNECTOR == "snowflake":
+                numeric_types_sql = ("('NUMBER','DECIMAL','NUMERIC','INT','INTEGER','BIGINT','SMALLINT','TINYINT',"
+                                     "'BYTEINT','FLOAT','FLOAT4','FLOAT8','DOUBLE','DOUBLE PRECISION','REAL')")
+            else:
+                numeric_types_sql = "('int','bigint','smallint','tinyint','float','real','decimal','numeric','money','smallmoney')"
+            col_query = (
+                "SELECT COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS "
+                f"WHERE TABLE_SCHEMA = '{{_sch_lit}}' AND TABLE_NAME = '{{_tbl_lit}}' AND DATA_TYPE IN {{numeric_types_sql}}"
+            )
+        # by position: connectors differ in how they case returned column names
+        numeric_cols = [(r[0], r[1]) for r in _read_source(col_query).collect()]
     print(f"🔢 Found {{len(numeric_cols)}} numeric columns:")
     for cn, ct in numeric_cols:
         print(f"   • {{cn}} ({{ct}})")
@@ -2533,7 +2591,8 @@ try:
         # One query: COUNT(*) plus SUM of each numeric column, in numeric_cols order.
         agg_exprs = [f"COUNT(*) AS {{_qcol('__row_count')}}"]
         for cn, _ in numeric_cols:
-            agg_exprs.append(f"SUM(CAST({{_qcol(cn)}} AS FLOAT)) AS {{_qcol('sum_' + cn)}}")
+            # short positional alias: Oracle before 12.2 caps identifiers at 30 characters
+            agg_exprs.append(f"SUM(CAST({{_qcol(cn)}} AS FLOAT)) AS {{_qcol('s' + str(len(agg_exprs)))}}")
         src_query = f"SELECT {{', '.join(agg_exprs)}} FROM {{_qtbl(TABLE_SCHEMA, TABLE_NAME)}}"
         # Read by position, not alias: connectors differ in how they case
         # returned column names (Snowflake returned no "__row_count" column).

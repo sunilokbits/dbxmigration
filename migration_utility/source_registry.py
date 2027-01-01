@@ -5,7 +5,7 @@ Every screen, route, secret and notebook resolves a source through this module
 instead of comparing source_type strings ad hoc. Two layers:
 
   * source_type -- WHAT the system is (e.g. "sap_ecc", "servicenow").
-  * connector   -- HOW the app talks to it. The seven built-in types are
+  * connector   -- HOW the app talks to it. The built-in types are
     their own connector, so their behaviour is unchanged; enterprise
     systems map onto a connector through their ingestion method:
 
@@ -29,9 +29,10 @@ METHODS = {
     "lakeflow_connect": {"label": "Lakeflow Connect",           "connector": "lakeflow", "extract": True},
 }
 
-# Database engines a "jdbc" enterprise source can run on. Limited to the SQL
-# Server family: their connection fields and Extract path already exist.
-JDBC_ENGINES = {"sqlserver": "SQL Server", "azuresql": "Azure SQL"}
+# Database engines a "jdbc" enterprise source can run on: the ones whose
+# connection fields, discovery and Extract path exist (rdbms_client for
+# Oracle / Teradata).
+JDBC_ENGINES = {"sqlserver": "SQL Server", "azuresql": "Azure SQL", "oracle": "Oracle", "teradata": "Teradata"}
 
 FILE_FORMATS = ("parquet", "delta", "csv", "json")
 
@@ -51,6 +52,8 @@ BUILTIN = {
     "synapse":    {"label": "Azure Synapse", "icon": "🟪", "category": "database", "secret_key": "source-synapse-password"},
     "snowflake":  {"label": "Snowflake",     "icon": "❄️", "category": "database", "secret_key": "source-snowflake-password"},
     "redshift":   {"label": "Redshift",      "icon": "🟥", "category": "database", "secret_key": "source-redshift-password"},
+    "oracle":     {"label": "Oracle",        "icon": "🔴", "category": "database", "secret_key": "source-oracle-password"},
+    "teradata":   {"label": "Teradata",      "icon": "🟧", "category": "database", "secret_key": "source-teradata-password"},
     "sharepoint": {"label": "SharePoint",    "icon": "📄", "category": "files",    "secret_key": "source-sharepoint-password",
                    # REST per list. OAuth = Microsoft Graph (accepts Entra client secrets, unlike
                    # SharePoint's own _api for app-only); No Auth = an OData v3 feed in SharePoint's format.

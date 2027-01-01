@@ -933,6 +933,58 @@ def _scan_live_redshift(source_config: dict, password: str, schema_filter: str =
     return analyses
 
 
+def _scan_live_rdbms(source_config: dict, password: str, schema_filter: str = "") -> list:
+    """Discover objects from a live Oracle / Teradata database (rdbms_client):
+    procedures, functions, package members (Oracle), macros (Teradata), views and
+    tables with columns, row counts, catalogue dependencies (Oracle) and foreign keys."""
+    import rdbms_client
+    from source_registry import connector_type
+    st = connector_type(source_config)
+    conn = rdbms_client.connect_cfg(dict(source_config, source_type=st), password, timeout=60)
+    default_db = (source_config.get('database') or '') if st == 'teradata' else ''
+    try:
+        objects = rdbms_client.code_objects(st, conn, schema_filter, default_db)
+        try:
+            tables = rdbms_client.list_tables(st, conn, schema_filter, default_db)
+        except Exception as e:
+            logger.warning("%s table list failed: %s", st, str(e)[:200])
+            tables = []
+        try:
+            cols = rdbms_client.table_columns(st, conn, schema_filter=schema_filter, default_db=default_db)
+        except Exception as e:
+            logger.info("%s column lookup skipped: %s", st, str(e)[:200])
+            cols = {}
+        try:
+            live_deps = rdbms_client.dependencies(st, conn, schema_filter)
+        except Exception as e:
+            logger.info("%s dependency lookup skipped: %s", st, str(e)[:200])
+            live_deps = {}
+        fks = rdbms_client.foreign_keys(st, conn, schema_filter, default_db)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    analyses = []
+    for obj_type, name, code in objects:
+        a = analyse_sql_object(name, obj_type, code)
+        if live_deps:
+            # package members share the package's catalogue dependencies
+            parts = name.split('.')
+            a['live_dependencies'] = live_deps.get(name.lower()) or live_deps.get('.'.join(parts[:2]).lower(), [])
+        analyses.append(a)
+    for t in tables:
+        qn = t['full_name']
+        tcols = [(c['column'], c['data_type'], 'YES' if c['is_nullable'] else 'NO', '', False)
+                 for c in cols.get(qn.lower(), [])]
+        a = analyse_table_object(qn, _ddl_from_columns(qn, tcols),
+                                 column_count=len(tcols) or t['col_count'], row_count=t['row_estimate'])
+        a['fk_references'] = sorted(fks.get(qn.lower(), ()))
+        analyses.append(a)
+    return analyses
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 #  SCAN: LIVE SHAREPOINT (lists & document libraries as tables)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1039,6 +1091,10 @@ def scan_live_source(source_config: dict, schema_filter: str = "") -> list:
     # ── Redshift path ──
     if src_type == 'redshift':
         return _scan_live_redshift(source_config, _pw, schema_filter=schema_filter)
+
+    # ── Oracle / Teradata path ──
+    if src_type in ('oracle', 'teradata'):
+        return _scan_live_rdbms(source_config, _pw, schema_filter=schema_filter)
 
     # ── SharePoint path ──
     if src_type == 'sharepoint':

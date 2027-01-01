@@ -212,6 +212,39 @@ def profile_table_live(source_config: dict, table: str, schema: str = "dbo",
         from security import stored_source_password_for
         _pw = stored_source_password_for(source_config.get("server", ""), source_type=raw_type)
 
+    # ── Oracle / Teradata path: catalogue columns + exact COUNT(*) ──
+    if src_type in ("oracle", "teradata"):
+        import rdbms_client
+        _cfg = dict(source_config, source_type=src_type)
+        if not schema or schema == "dbo":      # "dbo" is the SQL Server default the screens send
+            schema = ((source_config.get("database") or "") if src_type == "teradata"
+                      else (source_config.get("username") or "").upper())
+        conn = rdbms_client.connect_cfg(_cfg, _pw)
+        try:
+            cols = rdbms_client.table_columns(src_type, conn, schema=schema, table=table)
+            if not cols and src_type == "oracle":      # unquoted Oracle names are stored in upper case
+                schema, table = schema.upper(), table.upper()
+                cols = rdbms_client.table_columns(src_type, conn, schema=schema, table=table)
+            columns = [{
+                "name": c["column"], "data_type": c["data_type"], "nullable": c["is_nullable"],
+                "max_length": c["max_length"], "precision": c["precision"], "scale": c["scale"],
+                "ordinal": c["ordinal"], "null_pct": 0, "distinct_count": 0,
+                "sample_values": [], "pii_flags": [], "dq_rules": [],
+            } for c in next(iter(cols.values()), [])]
+            row_count = 0
+            try:
+                row_count = rdbms_client.row_count(src_type, conn, schema, table)
+            except Exception:
+                pass
+        finally:
+            conn.close()
+        return {
+            "table": table, "schema": schema, "row_count": row_count,
+            "column_count": len(columns), "columns": columns,
+            "profile_time_sec": round(time.time() - t0, 2),
+            "source_type": src_type,
+        }
+
     # ── Snowflake path: basic column profiling via INFORMATION_SCHEMA ──
     if src_type == "snowflake":
         import snowflake_connector
@@ -604,6 +637,20 @@ def list_profilable_tables(source_config: dict = None, mode: str = "demo", schem
             from security import stored_source_password_for
             _pw = stored_source_password_for(source_config.get("server", ""), source_type=raw_type)
         schema_filter = schema_filter.replace("'", "''") if schema_filter else ""
+
+        # ── Oracle / Teradata path ──
+        if src_type in ("oracle", "teradata"):
+            import rdbms_client
+            conn = rdbms_client.connect_cfg(dict(source_config, source_type=src_type), _pw)
+            try:
+                tables = rdbms_client.list_tables(
+                    src_type, conn, schema_filter.replace("''", "'"),
+                    (source_config.get("database") or "") if src_type == "teradata" else "")
+            finally:
+                conn.close()
+            return [{"name": t["table"], "full_name": t["full_name"], "schema": t["schema"],
+                     "row_count": t["row_estimate"], "column_count": t["col_count"], "description": ""}
+                    for t in tables]
 
         # ── Snowflake path ──
         if src_type == "snowflake":

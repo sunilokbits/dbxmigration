@@ -223,15 +223,23 @@ def build_table_pipeline_spec(*, name, group_id, workspace_path, meta_catalog, m
     }
 
 
+JDBC_CLUSTER_KEY = "jdbc_source"
+
+
 def build_table_job_settings(*, name, group_id, full_table, workspace_path, mode, stage_jobs,
                              meta_catalog, meta_schema, landing_path, pipeline_id=None,
                              serverless_env=True, bronze_catalog="", silver_catalog="",
-                             target_schema="") -> dict:
+                             target_schema="", source_connector="", jdbc_cluster=None) -> dict:
     """Task graph for one table.
 
     SDP:      extract -> bronze_silver (pipeline task) -> reconciliation, dq_metrics, cleanup
     standard: extract -> bronze -> silver; reconciliation after bronze; cleanup after silver
     stage_jobs maps pipeline-group stage -> wf_job_metadata job_id.
+
+    source_connector "oracle" / "teradata": Extract and Reconciliation read the source
+    with Spark's generic JDBC reader, which serverless compute doesn't allow (nor Maven
+    JARs). Those two tasks run on a classic job cluster (jdbc_cluster, a new_cluster
+    spec) with the vendor JDBC driver; the other tasks stay serverless.
     """
     ws = workspace_path.rstrip("/")
     jp = lambda p: "{{job.parameters." + p + "}}"
@@ -277,6 +285,15 @@ def build_table_job_settings(*, name, group_id, full_table, workspace_path, mode
         depends=loaded, timeout=1800))
     tasks.append(nb_task("cleanup", "06_Meta_Cleanup", {"job_id": extract_id}, depends=final, timeout=900))
 
+    jdbc_source = (source_connector or "").lower() in ("oracle", "teradata")
+    if jdbc_source:
+        import rdbms_client
+        for t in tasks:
+            if t["task_key"] in ("extract", "reconciliation"):
+                t.pop("environment_key", None)
+                t["job_cluster_key"] = JDBC_CLUSTER_KEY
+                t["libraries"] = [rdbms_client.maven_library(source_connector)]
+
     settings = {
         "name": name,
         "description": (f"Migration Studio pipeline for {full_table}: extract, Bronze/Silver load, "
@@ -292,6 +309,14 @@ def build_table_job_settings(*, name, group_id, full_table, workspace_path, mode
         "parameters": [{"name": p, "default": ""} for p in TABLE_JOB_PARAMETERS],
         "tasks": tasks,
     }
+    if jdbc_source:
+        import rdbms_client
+        settings["job_clusters"] = [{"job_cluster_key": JDBC_CLUSTER_KEY,
+                                     "new_cluster": jdbc_cluster or rdbms_client.job_cluster_spec()}]
+        settings["description"] = settings["description"].replace(
+            "each task on its own serverless compute.",
+            f"extract and reconciliation on a classic job cluster with the {rdbms_client.LABEL[source_connector.lower()]} "
+            "JDBC driver, the other tasks on serverless compute.")
     if serverless_env:
         settings["environments"] = _SERVERLESS_ENV
     return settings

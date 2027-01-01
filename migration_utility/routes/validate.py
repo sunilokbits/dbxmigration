@@ -181,8 +181,11 @@ def _profile_source(name: str, object_type: str, static: dict, params: dict):
         return _profile_snowflake_source(src, name, object_type, static, params)
     if stype == "redshift":
         return _profile_redshift_source(src, name, object_type, static, params)
+    if stype in ("oracle", "teradata"):
+        return _profile_rdbms_source(src, stype, name, object_type, static, params)
     if stype not in _SQLSERVER_FAMILY:
-        return None, (f"Source comparison needs a SQL Server / Azure SQL / Synapse, Snowflake or Redshift source "
+        return None, (f"Source comparison needs a SQL Server / Azure SQL / Synapse, Snowflake, Redshift, "
+                      f"Oracle or Teradata source "
                       f"in Settings (current: {src.get('source_type') or 'none'}); only the Databricks side was run.")
     stmt, args = nv.source_exec_statement(name, object_type, static, params)
     if stmt is None:
@@ -328,6 +331,127 @@ def _profile_redshift_source(src: dict, name: str, object_type: str, static: dic
             pass
 
 
+def _rdbms_schema(src: dict, stype: str) -> str:
+    """Schema for unqualified object names: the saved schema, else Teradata's default
+    database / the Oracle login's own schema."""
+    sch = (src.get("schema") or "").strip()
+    if sch:
+        return sch
+    if stype == "teradata":
+        return (src.get("database") or "").strip()
+    return (src.get("username") or "").strip().upper()
+
+
+def _profile_rdbms_source(src: dict, stype: str, name: str, object_type: str, static: dict, params: dict):
+    """Oracle / Teradata side of Run & compare. Only read-only objects get here (the caller
+    checks static['read_only']); autocommit is off and the work is always rolled back, with a
+    statement timeout. Views and table functions are read with the database's own row limit
+    (FETCH FIRST / TOP); when that cap is hit, COUNT and SUMs are computed by the source."""
+    import rdbms_client
+    stmt, args = nv.source_exec_statement(name, object_type, static, params, dialect=stype,
+                                          schema=_rdbms_schema(src, stype))
+    if stmt is None:
+        return None, args
+    from config_cache import get_source_password
+    password = get_source_password(source_type=src.get("source_type", ""))
+    conn = rdbms_client.connect_cfg(dict(src, source_type=stype), password, timeout=20,
+                                    query_timeout=_SOURCE_QUERY_TIMEOUT)
+    otype = (object_type or "").lower()
+    try:
+        cur = conn.cursor()
+        if stype == "teradata":
+            cur.execute("{fn teradata_nativesql}{fn teradata_autocommit_off}")
+        is_select = stmt.lstrip().upper().startswith("SELECT")
+        run_sql = rdbms_client.limit_rows(stype, stmt, _SOURCE_ROW_CAP + 1) if is_select and \
+            (otype == "view" or static.get("returns_table")) else stmt
+        out_vars, bind = [], []
+        for a in args:
+            if stype == "oracle" and a in (nv.OUT_CURSOR, nv.OUT_SCALAR):
+                import oracledb
+                v = cur.var(oracledb.DB_TYPE_CURSOR if a == nv.OUT_CURSOR else str)
+                out_vars.append((a, v))
+                bind.append(v)
+            else:
+                bind.append(a)
+        sql = rdbms_client.bind_style(stype, run_sql)
+        cur.execute(sql, bind) if bind else cur.execute(sql)
+
+        cols, rows = [], []
+        if stype == "oracle":
+            ref = [v for k, v in out_vars if k == nv.OUT_CURSOR]
+            src_cur = None
+            if cur.description:
+                src_cur = cur
+            elif ref:
+                src_cur = ref[0].getvalue()
+            else:
+                try:
+                    implicit = cur.getimplicitresults()
+                except Exception:
+                    implicit = []
+                src_cur = implicit[-1] if implicit else None
+            if src_cur is not None and getattr(src_cur, "description", None):
+                cols = [d[0] for d in src_cur.description]
+                rows = src_cur.fetchmany(_SOURCE_ROW_CAP + 1)
+            else:
+                scal = [v for k, v in out_vars if k == nv.OUT_SCALAR]
+                if len(scal) == 1:
+                    return nv.profile_rows(["result"], [(scal[0].getvalue(),)], False, scalar=True), ""
+        else:
+            # CALL returns OUT parameters first, then dynamic result sets: compare the last one.
+            while True:
+                if cur.description:
+                    cols = [d[0] for d in cur.description]
+                    rows = cur.fetchmany(_SOURCE_ROW_CAP + 1)
+                try:
+                    if not cur.nextset():
+                        break
+                except Exception:
+                    break
+        if not cols:
+            return None, "Source object returned no result set."
+        rows = [tuple(r) for r in rows]
+        capped = len(rows) > _SOURCE_ROW_CAP
+        rows = rows[:_SOURCE_ROW_CAP]
+        scalar = (otype == "udf" and not static.get("returns_table")) or \
+            (otype in ("stored_procedure", "procedure") and len(cols) == 1 and len(rows) == 1
+             and not static.get("returns_table"))
+        if capped and is_select:
+            try:
+                exact = _rdbms_aggregate_profile(cur, stype, stmt, [b for b in bind], cols, rows)
+                if exact:
+                    return exact, ""
+            except Exception as e:
+                logger.info("Source aggregate profile failed for %s: %s", name, str(e)[:200])
+        return nv.profile_rows(cols, rows, capped, scalar=scalar), ""
+    finally:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _rdbms_aggregate_profile(cur, stype: str, stmt: str, args: list, cols: list, rows: list):
+    """Exact COUNT(*) and SUMs of the numeric columns (as seen in the fetched rows) of a
+    SELECT, computed on the source. Oracle takes no AS before a subquery alias."""
+    import rdbms_client
+    nums = [c for i, c in enumerate(cols)
+            if any(isinstance(r[i], (int, float)) or type(r[i]).__name__ == "Decimal" for r in rows)
+            and not any(isinstance(r[i], bool) for r in rows)]
+    q = rdbms_client.quote_ident
+    agg = "SELECT COUNT(*)" + "".join(f", SUM(CAST(x.{q(c)} AS FLOAT))" for c in nums) + \
+          f" FROM ({stmt}) {'x' if stype == 'oracle' else 'AS x'}"
+    sql = rdbms_client.bind_style(stype, agg)
+    cur.execute(sql, args) if args else cur.execute(sql)
+    row = cur.fetchone()
+    sums = {c: (0.0 if row[i + 1] is None else float(row[i + 1])) for i, c in enumerate(nums)}
+    return {"row_count": int(row[0]), "columns": list(cols), "sums": sums, "capped": False, "exact": True}
+
+
 _NUMERIC_SQL = re.compile(r"^(tinyint|smallint|int|bigint|decimal|numeric|money|smallmoney|float|real)\b", re.I)
 
 
@@ -391,14 +515,17 @@ def _sample_eq_params(static: dict, src_sql: str, names: list[str]) -> dict:
     """{param: {"value", "reason"}} for equality parameters, sampled read-only from the
     configured SQL Server-family source (most frequent non-NULL value of the column the
     parameter is compared with). Anything that fails is simply left for the user."""
-    if not names or (static.get("dialect") or "tsql") != "tsql":
+    dialect = static.get("dialect") or "tsql"
+    if not names or dialect not in ("tsql", "oracle", "teradata"):
         return {}
     try:
         cfg = get_config() or {}
         src = cfg.get("source") if isinstance(cfg.get("source"), dict) else {}
         from source_registry import connector_type
         stype = connector_type(src) if src else ""
-        if stype not in _SQLSERVER_FAMILY:
+        if stype in ("oracle", "teradata"):
+            return _sample_eq_params_rdbms(src, stype, static, src_sql, names) if dialect == stype else {}
+        if stype not in _SQLSERVER_FAMILY or dialect != "tsql":
             return {}
         probes = nv.eq_param_probes(static, src_sql, names)
         years = [n for n in names if n not in probes and re.search(r"year", n, re.I)]
@@ -453,6 +580,48 @@ def _sample_eq_params(static: dict, src_sql: str, names: list[str]) -> dict:
                 if name in out:
                     break
     finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return out
+
+
+def _sample_eq_params_rdbms(src: dict, stype: str, static: dict, src_sql: str, names: list[str]) -> dict:
+    """Oracle / Teradata version of _sample_eq_params: most frequent value of the compared
+    column, read-only (FETCH FIRST 1 ROWS ONLY / TOP 1). Failures are left for the user."""
+    probes = nv.eq_param_probes(static, src_sql, names, dialect=stype)
+    if not probes:
+        return {}
+    try:
+        import rdbms_client
+        from config_cache import get_source_password
+        conn = rdbms_client.connect_cfg(dict(src, source_type=stype),
+                                        get_source_password(source_type=src.get("source_type", "")),
+                                        timeout=20, query_timeout=_SOURCE_QUERY_TIMEOUT)
+    except Exception as e:
+        logger.info("Parameter sampling skipped: %s", str(e)[:200])
+        return {}
+    out = {}
+    try:
+        cur = conn.cursor()
+        for name, cands in probes.items():
+            for sql, label in cands[:4]:
+                try:
+                    cur.execute(sql)
+                    row = cur.fetchone()
+                except Exception:
+                    continue
+                if row and row[0] is not None:
+                    v = row[0]
+                    v = v.isoformat() if hasattr(v, "isoformat") else str(v)
+                    out[name] = {"value": v, "reason": f"real value sampled from {label} (most frequent)"}
+                    break
+    finally:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         try:
             conn.close()
         except Exception:

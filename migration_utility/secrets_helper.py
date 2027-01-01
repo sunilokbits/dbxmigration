@@ -123,6 +123,8 @@ _SOURCE_PASSWORD_SECRET_KEYS = {
     "snowflake":  "source-snowflake-password",
     "bigquery":   "source-bigquery-password",
     "redshift":   "source-redshift-password",
+    "oracle":     "source-oracle-password",
+    "teradata":   "source-teradata-password",
     "synapse":    "source-synapse-password",
     "sharepoint": "source-sharepoint-password",
     "api":        "source-api-password",

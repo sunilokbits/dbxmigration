@@ -13,6 +13,18 @@ from security import stored_databricks_token_for, stored_source_password_for
 import persistence as db
 
 logger = get_logger(__name__)
+
+
+def _unsupported_source(source_type: str):
+    """Direct migration reads with pyodbc / T-SQL: SQL Server family only. Oracle and
+    Teradata load through Pipeline Studio (JDBC extract jobs) instead."""
+    if (source_type or "").lower() in ("oracle", "teradata"):
+        return jsonify({"success": False, "error": (
+            f"Direct migration supports SQL Server / Azure SQL / Synapse only. Load {source_type.title()} "
+            "tables with Pipeline Studio (JDBC extract jobs).")}), 400
+    return None
+
+
 migrate_bp = Blueprint("migrate", __name__, url_prefix="/api/v1")
 
 
@@ -22,6 +34,9 @@ def migrate_list_tables():
     try:
         d = request.get_json()
         source_type = d.get("source_type", "sqlserver")
+        _bad = _unsupported_source(source_type)
+        if _bad:
+            return _bad
         server = d.get("server", "").strip()
         database = d.get("database", "").strip()
         username = d.get("username", "").strip()
@@ -44,6 +59,9 @@ def migrate_describe_table():
     try:
         d = request.get_json()
         source_type = d.get("source_type", "sqlserver")
+        _bad = _unsupported_source(source_type)
+        if _bad:
+            return _bad
         server = d.get("server", "").strip()
         database = d.get("database", "").strip()
         username = d.get("username", "").strip()
@@ -83,6 +101,9 @@ def migrate_start():
     try:
         d = request.get_json()
         source_type = d.get("source_type", "sqlserver")
+        _bad = _unsupported_source(source_type)
+        if _bad:
+            return _bad
         server = d.get("server", "").strip()
         database = d.get("database", "").strip()
         username = d.get("username", "").strip()

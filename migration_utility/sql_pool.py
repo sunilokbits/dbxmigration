@@ -81,6 +81,12 @@ def get_connection(source_type: str, server: str, database: str,
     """
     import time as _time
 
+    # Oracle / Teradata have their own drivers (rdbms_client). Reaching here means a
+    # SQL Server-only feature (T-SQL catalogue queries) was asked of them.
+    if (source_type or "").lower() in ("oracle", "teradata"):
+        raise ValueError(f"This feature issues SQL Server (T-SQL) queries and is not supported for "
+                         f"{source_type.title()} sources yet.")
+
     # Route to pymssql when pyodbc/libodbc is unavailable (non-Docker runtime)
     if _ensure_pyodbc() is None:
         return _connect_pymssql(source_type, server, database, username, password, timeout,

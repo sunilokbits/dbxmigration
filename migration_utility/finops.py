@@ -694,7 +694,7 @@ def build_calibration(rows: list[dict], ai_rows: list[dict] | None = None) -> di
 # ── Workload estimator + ROI (pure) ───────────────────────────────────────────
 
 SOURCE_PROFILES = {
-    "database": {"label": "Database via JDBC (SQL Server, Azure SQL, Synapse, Oracle, Snowflake, Redshift)", "factor": 1.0},
+    "database": {"label": "Database via JDBC (SQL Server, Azure SQL, Synapse, Oracle, Teradata, Snowflake, Redshift)", "factor": 1.0},
     "lakeflow": {"label": "Lakeflow Connect (managed connector)", "factor": 1.0},
     "files": {"label": "Files (ADLS / Volume / SharePoint)", "factor": 2.0},
     "sap": {"label": "SAP via ADLS landing", "factor": 1.5},

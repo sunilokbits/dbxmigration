@@ -144,6 +144,16 @@ def source_test_connection():
             result = rs_test(server=server, username=username, password=password, database=database)
             return jsonify(result)
 
+        # ── Oracle / Teradata path ──
+        if source_type in ("oracle", "teradata"):
+            import rdbms_client
+            if not server or not username:
+                return jsonify({"success": False, "error": f"server and username are required for {rdbms_client.LABEL[source_type]}"}), 400
+            if source_type == "oracle" and not database and "/" not in server and not server.startswith("("):
+                return jsonify({"success": False, "error": "Service name (Database field) is required for Oracle"}), 400
+            return jsonify(rdbms_client.test_connection(source_type, server, username, password, database=database,
+                                                        logmech=(data.get("logmech") or "").strip()))
+
         # ── REST sources with a registry profile (ServiceNow, MS Dynamics CRM, SharePoint) ──
         from source_registry import rest_profile
         if source_type in ("api", "sharepoint") and rest_profile(raw_type):
@@ -297,6 +307,16 @@ def source_load_objects():
                 return jsonify(result)
             else:
                 return jsonify(result), 500
+
+        # ── Oracle / Teradata path ──
+        if source_type in ("oracle", "teradata"):
+            import rdbms_client
+            if not server or not username:
+                return jsonify({"success": False, "error": f"server and username are required for {rdbms_client.LABEL[source_type]}"}), 400
+            result = rdbms_client.load_objects(source_type, server, username, password, database=database,
+                                               schema_filter=(data.get("schema_filter") or "").strip(),
+                                               logmech=(data.get("logmech") or "").strip())
+            return jsonify(result) if result.get("success") else (jsonify(result), 500)
 
         # ── REST sources with a registry profile (ServiceNow, MS Dynamics CRM, SharePoint) ──
         from source_registry import rest_profile

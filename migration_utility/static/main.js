@@ -311,6 +311,8 @@ const IDD_OPTS = {
   sqlmi:    {label:'SQL Managed Instance'},
   snowflake:{label:'Snowflake'},
   redshift: {label:'Redshift'},
+  oracle:   {label:'Oracle'},
+  teradata: {label:'Teradata'},
   sharepoint:{label:'SharePoint'},
   api:      {label:'REST API'}
 };
@@ -319,6 +321,12 @@ function toggleIDD(){}
 function pickSrcType(){}
 
 /* ── Source-type aware helpers ── */
+/* Database field optional: Teradata (default database) and Oracle when the server
+   already carries the service (host:port/service or a TNS descriptor). */
+const _DB_OPTIONAL = (v, server) => {
+  const u=(typeof srcUi==='function')?srcUi(v):v;
+  return u==='teradata' || (u==='oracle' && /\/|^\(/.test((server||'').trim()));
+};
 const _NON_SQL_SRC = v => {
   const u=(typeof srcUi==='function')?srcUi(v):v;
   return u==='sharepoint'||u==='api'||u==='adls'||u==='lakeflow';
@@ -335,9 +343,20 @@ function _applySrcLabels(prefix, v){
   else if(v==='api'){ srv='API Base URL'; pass='Secret / Token'; }
   else if(v==='adls'){ srv='Landing Folder (abfss://… or /Volumes/…)'; }
   else if(v==='lakeflow'){ srv='Unity Catalog Connection'; }
+  else if(v==='oracle'){ srv='Host[:port] (or host:port/service)'; }
+  else if(v==='teradata'){ srv='Host[:port]'; }
   _setLbl(prefix+'ServerLabel', srv+' <span class="cfg-req">*</span>');
   _setLbl(prefix+'UserLabel', user);
   _setLbl(prefix+'PassLabel', pass);
+  /* Oracle: the Database field is the service name; Teradata: an optional default database */
+  const dbRow=G(prefix+'DbRow'), dbLbl=dbRow&&dbRow.querySelector('label');
+  if(dbLbl) dbLbl.innerHTML = v==='oracle' ? 'Service Name <span class="cfg-req">*</span>'
+    : v==='teradata' ? 'Default Database <span style="font-weight:400;color:var(--t4);">(optional)</span>'
+    : 'Database <span class="cfg-req">*</span>';
+  const srvIn=G(prefix+'Server'), dbIn=G(prefix+'Db');
+  const ph={oracle:['dbhost.example.com:1521','ORCLPDB1'], teradata:['tdhost.example.com','SALES_DB']}[v];
+  if(srvIn){ if(!srvIn.dataset.ph0) srvIn.dataset.ph0=srvIn.placeholder||''; srvIn.placeholder=ph?ph[0]:srvIn.dataset.ph0; }
+  if(dbIn){ if(!dbIn.dataset.ph0) dbIn.dataset.ph0=dbIn.placeholder||''; dbIn.placeholder=ph?ph[1]:dbIn.dataset.ph0; }
 }
 
 /* ── Snowflake-aware field toggling ── */
@@ -414,7 +433,7 @@ async function testSourceConn(){
   }else if(nonSql){
     if(!server){toast((srcTypeSel==='sharepoint'?'SharePoint Site URL':'API Base URL')+' is required.','terr');return;}
     if(srcTypeSel==='sharepoint'&&(!(G('srcTenantId')||{}).value?.trim()||!user)){toast('Tenant ID and Client ID are required for SharePoint.','terr');return;}
-  }else if(!server||!db||!user){toast('Server, database and username are required.','terr');return;}
+  }else if(!server||(!db&&!_DB_OPTIONAL(srcTypeSel,server))||!user){toast('Server, database and username are required.','terr');return;}
   const origHTML=btn.innerHTML;
   btn.disabled=true;btn.innerHTML='<div class="spin"></div>';
   const msg=G('srcConnMsg');
@@ -2023,7 +2042,7 @@ async function wfTestConnection(){
     if(!c.server){toast('Enter the source URL','terr');return;}
     if(c.source_type==='sharepoint'&&c.api_auth_type!=='none'&&(!c.tenant_id||!c.username)){toast('Enter Tenant ID and Client ID for SharePoint','terr');return;}
   }
-  else if(!c.server||!c.database||!c.username){toast('Enter server, database and username','terr');return;}
+  else if(!c.server||(!c.database&&!_DB_OPTIONAL(c.source_type,c.server))||!c.username){toast('Enter server, database and username','terr');return;}
   const btn=G('btnWfTest');btn.disabled=true;btn.textContent='Testing…';
   const st=G('wfSrcStatus');
   st.innerHTML='<span style="color:var(--amber);">⏳ Testing…</span>';
@@ -2068,7 +2087,7 @@ async function wfFetchTables(){
     if(!c.server){toast('Enter the source URL','terr');return;}
     if(c.source_type==='sharepoint'&&c.api_auth_type!=='none'&&(!c.tenant_id||!c.username)){toast('Enter Tenant ID and Client ID for SharePoint','terr');return;}
   }
-  else{if(!c.server||!c.database||!c.username){toast('Enter server, database and username','terr');return;}}
+  else{if(!c.server||(!c.database&&!_DB_OPTIONAL(c.source_type,c.server))||!c.username){toast('Enter server, database and username','terr');return;}}
   const schemaFilter=(G('wfSrcSchemaSelect')||{}).value||'';
   if(schemaFilter) c.schema_filter=schemaFilter;
   const btn=G('btnWfFetch');btn.disabled=true;btn.textContent='Discovering…';
@@ -4347,6 +4366,8 @@ window.cfgUpdateStatus=function(){
   else if(_stCfg==='snowflake') _srcOk=filled('cfgSrcAccount');
   else if(_stCfg==='sharepoint')_srcOk=filled('cfgSrcServer')&&(((G('cfgSrcApiAuthType')||{}).value==='none')||(filled('cfgSrcSpTenantId')&&filled('cfgSrcUser')));
   else if(_stCfg==='api')       _srcOk=filled('cfgSrcServer');
+  else if(_stCfg==='teradata')  _srcOk=filled('cfgSrcServer');
+  else if(_stCfg==='oracle')    _srcOk=filled('cfgSrcServer')&&(filled('cfgSrcDb')||/\/|^\(/.test((G('cfgSrcServer')||{}).value||''));
   else                          _srcOk=filled('cfgSrcServer')&&filled('cfgSrcDb');
   dot('cfgStatSrc',_srcOk);
   dot('cfgStatStorage',filled('cfgStorageAcct')&&filled('cfgContainer'));
@@ -4540,7 +4561,7 @@ async function cfgTestSourceConn(){
     if(at==='basic'&&!user){toast('Fill in a username for Basic Auth','terr');return;}
     if(at!=='none'&&at!=='oauth2'&&!pwd){toast('Fill in the secret for '+at+' auth','terr');return;}
   } else {
-    if(!server||!db||!user){toast('Fill in server, database and username','terr');return;}
+    if(!server||(!db&&!_DB_OPTIONAL(srcType,server))||!user){toast('Fill in server, database and username','terr');return;}
   }
   badge.textContent='Testing…';badge.style.background='#f59e0b';badge.style.color='#fff';
   const controller=new AbortController();

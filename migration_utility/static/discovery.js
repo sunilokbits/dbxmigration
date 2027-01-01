@@ -60,7 +60,7 @@ const _discUi = st => (typeof srcUi==='function') ? srcUi(st) : st;
    sql_pool.get_connection() currently uses pyodbc, so only ODBC-compatible
    sources are supported for live scans today. SharePoint and REST API are
    scanned via their own REST connectors. */
-const _DISC_LIVE_SUPPORTED = new Set(['azuresql','sqlserver','synapse','snowflake','redshift','sharepoint','api']);
+const _DISC_LIVE_SUPPORTED = new Set(['azuresql','sqlserver','synapse','snowflake','redshift','oracle','teradata','sharepoint','api']);
 /* Non-SQL sources — they don't need a database name, just a URL */
 const _DISC_NON_SQL = new Set(['sharepoint','api']);
 
@@ -76,14 +76,15 @@ function _discUpdateSourceBadge(){
   }
   const cfg = _discReadSourceConfig();
   const _ui = _discUi(cfg.source_type);
-  const label = ((typeof srcInfo==='function' && srcInfo(cfg.source_type)) || {}).label || ({azuresql:'Azure SQL',sqlserver:'SQL Server',synapse:'Synapse',mysql:'MySQL',postgresql:'PostgreSQL',oracle:'Oracle',snowflake:'Snowflake',sharepoint:'SharePoint',api:'REST API'})[cfg.source_type] || cfg.source_type;
-  const _needsDb = !(_ui==='snowflake'||_DISC_NON_SQL.has(_ui));
+  const label = ((typeof srcInfo==='function' && srcInfo(cfg.source_type)) || {}).label || ({azuresql:'Azure SQL',sqlserver:'SQL Server',synapse:'Synapse',mysql:'MySQL',postgresql:'PostgreSQL',oracle:'Oracle',teradata:'Teradata',snowflake:'Snowflake',sharepoint:'SharePoint',api:'REST API'})[cfg.source_type] || cfg.source_type;
+  /* Teradata's default database is optional; an Oracle server may carry host:port/service */
+  const _needsDb = !(_ui==='snowflake'||_ui==='teradata'||_DISC_NON_SQL.has(_ui)||(_ui==='oracle'&&/\/|^\(/.test(cfg.server||'')));
   const _srvRaw = cfg.source_type==='snowflake' ? (cfg.account||'') : (cfg.server||'');
   const srv = _srvRaw ? (_srvRaw.length>32?_srvRaw.slice(0,32)+'…':_srvRaw) : '<not set>';
   const db  = _needsDb ? (cfg.database || '<no db>') : '—';
   const ok  = _DISC_LIVE_SUPPORTED.has(_ui) && (_ui==='snowflake' ? cfg.account : cfg.server) && (!_needsDb || cfg.database);
   const warn = !_DISC_LIVE_SUPPORTED.has(_ui)
-    ? ' ⚠ live scan supports Azure SQL / SQL Server / Synapse / Snowflake / SharePoint / API'
+    ? ' ⚠ live scan supports Azure SQL / SQL Server / Synapse / Snowflake / Redshift / Oracle / Teradata / SharePoint / API'
     : (cfg.source_type==='snowflake' ? (!cfg.account ? ' ⚠ set Account in Settings' : '')
       : (_DISC_NON_SQL.has(_ui) ? (!cfg.server ? ' ⚠ set the URL in Settings' : '')
       : (!cfg.server || !cfg.database ? ' ⚠ set Server & Database in Settings' : '')));
@@ -152,7 +153,7 @@ async function discRunScan(){
       btn.disabled = false;
       btn.innerHTML = '<svg viewBox="0 0 24 24" style="width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:2.5;"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg> Run Discovery Scan';
       G('discStatus').textContent = 'Unsupported'; G('discStatus').className = 'disc-status fail';
-      _discToast('Live Discovery scan analyses database and API objects (Azure SQL, SQL Server, Synapse, Snowflake, Redshift, SharePoint, REST APIs). Your Settings source "'+cfg.source_type+'" is file- or connector-based: use Pipeline Studio to list and ingest its objects, or switch to Static Demo Objects to preview.', 'err');
+      _discToast('Live Discovery scan analyses database and API objects (Azure SQL, SQL Server, Synapse, Snowflake, Redshift, Oracle, Teradata, SharePoint, REST APIs). Your Settings source "'+cfg.source_type+'" is file- or connector-based: use Pipeline Studio to list and ingest its objects, or switch to Static Demo Objects to preview.', 'err');
       return;
     }
     const _isNonSql = _DISC_NON_SQL.has(_discUi(cfg.source_type));

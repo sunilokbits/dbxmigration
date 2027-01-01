@@ -51,14 +51,59 @@ HINTS = {
                  r"\bPERFORM\b", r"::\s*(?:int|text|numeric|date|timestamp)\b", r"\bSERIAL\b", r"\bILIKE\b"],
     "oracle": [r"\bSYSDATE\b", r"\bROWNUM\b", r"\bFROM\s+DUAL\b", r"%TYPE\b|%ROWTYPE\b", r"\bRAISE_APPLICATION_ERROR\b",
                r"\bDBMS_\w+", r"\bNVL2?\s*\(", r"\bVARCHAR2\b", r"\bELSIF\b", r"\(\+\)", r"\bCONNECT\s+BY\b",
-               r"\b(?:IS|AS)\s*\n\s*\w+\s+\w+(?:\(\d+\))?\s*(?::=|;)"],
+               r"\b(?:IS|AS)\s*\n\s*\w+\s+\w+(?:\(\d+\))?\s*(?::=|;)", r"\bPACKAGE\s+BODY\b",
+               r"\.NEXTVAL\b|\.CURRVAL\b", r"\bBULK\s+COLLECT\b", r"\bPRAGMA\b", r"\bSYS_REFCURSOR\b"],
     "mysql": [r"`\w+`", r"\bDELIMITER\b", r"\bIFNULL\s*\(", r"\bLIMIT\s+\d+\s*,\s*\d+", r"\bENGINE\s*=",
               r"\bGROUP_CONCAT\s*\(", r"\bDATE_FORMAT\s*\([^)]*%", r"\bSTR_TO_DATE\s*\(", r"\bAUTO_INCREMENT\b"],
     "teradata": [r"(?im)^\s*SEL\s", r"\bVOLATILE\s+TABLE\b", r"\bZEROIFNULL\s*\(", r"\bNULLIFZERO\s*\(",
-                 r"\bCASESPECIFIC\b", r"\bPRIMARY\s+INDEX\b", r"\(FORMAT\s+'"],
+                 r"\bCASESPECIFIC\b", r"\bPRIMARY\s+INDEX\b", r"\(FORMAT\s+'", r"(?im)^\s*\.(?:LOGON|IF|QUIT|EXPORT|IMPORT|SET|GOTO|LABEL)\b",
+                 r"\bCOLLECT\s+STAT(?:ISTICS)?\b", r"\bMULTISET\b", r"\bCREATE\s+MACRO\b", r"\bSAMPLE\s+\d"],
     "bigquery": [r"`[\w-]+\.\w+\.\w+`", r"\bSAFE_DIVIDE\s*\(", r"\bINT64\b|\bFLOAT64\b", r"\bSTRUCT\s*<",
                  r"\bSAFE_CAST\s*\(", r"\bDATE_SUB\s*\([^)]*INTERVAL\b", r"\bQUALIFY\b.*\bBigQuery\b"],
 }
+
+
+_BTEQ_CMD = re.compile(r"(?im)^[ \t]*\.(LOGON|LOGOFF|QUIT|EXIT|IF|SET|GOTO|LABEL|EXPORT|IMPORT|RUN|OS|REPEAT|"
+                       r"REMARK|SEVERITY|ERRORLEVEL|MAXERROR|WIDTH|TITLEDASHES|SEPARATOR|RETRY|SHOW|HANG)\b[^\n]*\n?")
+_TD_SHORT = ((re.compile(r"(?im)^(\s*)SEL(\s)"), r"\1SELECT\2"),
+             (re.compile(r"(?im)^(\s*)DEL(\s+FROM\b)"), r"\1DELETE\2"),
+             (re.compile(r"(?im)^(\s*)INS(\s+INTO\b)"), r"\1INSERT\2"),
+             (re.compile(r"(?im)^(\s*)UPD(\s)"), r"\1UPDATE\2"))
+
+
+def prepare_teradata(sql: str) -> tuple[str, list[str]]:
+    """(sql, notes): BTEQ dot commands removed (they are client commands, not SQL) and
+    the SEL / DEL / INS / UPD abbreviations expanded, so the SQL parser can read a
+    BTEQ script. Notes say what was dropped and what it needs in the notebook."""
+    notes = []
+    cmds = [m.group(0).strip() for m in _BTEQ_CMD.finditer(sql or "")]
+    out = _BTEQ_CMD.sub("", sql or "")
+    for rx, rep in _TD_SHORT:
+        out = rx.sub(rep, out)
+    # CREATE MACRO m (p type) AS ( stmt; stmt; );  ->  procedure shape; :p -> p
+    mm = re.search(r"(?is)\b(?:CREATE|REPLACE)\s+MACRO\s+([\w.\"$#]+)\s*(\((?:[^()]|\([^()]*\))*\))?\s*AS\s*\(", out)
+    if mm:
+        depth, i = 1, mm.end()
+        while i < len(out) and depth:
+            depth += {"(": 1, ")": -1}.get(out[i], 0)
+            i += 1
+        body = out[mm.end():i - 1].strip()
+        params = mm.group(2) or "()"
+        pnames = re.findall(r"(?:^|,)\s*\(?\s*(\w+)\s+\w", params.strip()[1:-1]) if params != "()" else []
+        for pn in pnames:
+            body = re.sub(r":" + re.escape(pn) + r"\b", pn, body, flags=re.I)
+        rest = re.sub(r"^\s*;", "", out[i:])
+        out = (out[:mm.start()] + f"CREATE PROCEDURE {mm.group(1)} {params}\nBEGIN\n{body}\nEND;" + rest)
+        notes.append("Teradata macro converted like a procedure (EXEC name(...) -> run the notebook with widgets).")
+    if cmds:
+        kinds = sorted({c.split()[0].upper() for c in cmds})
+        notes.append(f"Dropped {len(cmds)} BTEQ command(s) ({', '.join(kinds)}).")
+        if any(c.upper().startswith(".IF") for c in cmds):
+            notes.append("BTEQ .IF ERRORCODE checks: a failing statement now raises and fails the task "
+                         "(wrap it in try/except if the script continued on error).")
+        if any(c.upper().startswith((".EXPORT", ".IMPORT")) for c in cmds):
+            notes.append("BTEQ .EXPORT / .IMPORT: read / write the files with a DataFrame (TODO(manual)).")
+    return out, notes
 
 
 def from_source_type(source_type: str) -> str:
@@ -139,6 +184,10 @@ LEFTOVERS = {
         (re.compile(r"'[^']*\b(?:HH24|MI:SS|MON-YYYY|RRRR|YYYY-MM-DD)\b[^']*'"), "Oracle date format model (Spark uses yyyy-MM-dd HH:mm:ss)"),
         (re.compile(r"\bRAISE_APPLICATION_ERROR\b|\bDBMS_\w+", re.I), "PL/SQL package call"),
         (re.compile(r"\bMINUS\b", re.I), "MINUS (use EXCEPT)"),
+        (re.compile(r"\b\w+\.(?:NEXTVAL|CURRVAL)\b", re.I), "sequence NEXTVAL / CURRVAL (use an IDENTITY column or row_number() + max)"),
+        (re.compile(r"\bBULK\s+COLLECT\b|\bFORALL\b", re.I), "BULK COLLECT / FORALL (use a set-based DataFrame operation)"),
+        (re.compile(r"\bEXECUTE\s+IMMEDIATE\b", re.I), "EXECUTE IMMEDIATE (build the SQL string and call spark.sql)"),
+        (re.compile(r"%(?:ROW)?TYPE\b", re.I), "%TYPE / %ROWTYPE declaration"),
     ],
     "mysql": [
         (re.compile(r"\bLIMIT\s+\d+\s*,\s*\d+", re.I), "LIMIT offset, n (use LIMIT n OFFSET offset)"),
@@ -155,6 +204,13 @@ LEFTOVERS = {
         (re.compile(r"\bCASESPECIFIC\b|\bPRIMARY\s+INDEX\b", re.I), "Teradata table attribute"),
         (re.compile(r"\(FORMAT\s+'", re.I), "FORMAT phrase (use date_format)"),
         (re.compile(r"\bNULLIFZERO\s*\(", re.I), "NULLIFZERO (use NULLIF(x, 0))"),
+        (re.compile(r"\bZEROIFNULL\s*\(", re.I), "ZEROIFNULL (use coalesce(x, 0))"),
+        (re.compile(r"(?im)^\s*\.(?:LOGON|LOGOFF|IF|QUIT|EXPORT|IMPORT|SET|GOTO|LABEL|RUN|OS)\b"), "BTEQ dot command (drop or use Python control flow)"),
+        (re.compile(r"\bCOLLECT\s+STAT(?:ISTICS)?\b", re.I), "COLLECT STATISTICS (use ANALYZE TABLE or drop)"),
+        (re.compile(r"\bMULTISET\b|\bNO\s+FALLBACK\b|\bNO\s+(?:BEFORE|AFTER)\s+JOURNAL\b", re.I), "Teradata table option"),
+        (re.compile(r"\bSAMPLE\s+\d", re.I), "SAMPLE n (use TABLESAMPLE / LIMIT)"),
+        (re.compile(r"\bHASH(?:ROW|BUCKET|AMP)\s*\(", re.I), "HASHROW / HASHBUCKET / HASHAMP (Teradata distribution)"),
+        (re.compile(r"\b(?:OREPLACE|OTRANSLATE)\s*\(", re.I), "OREPLACE / OTRANSLATE (use replace / translate)"),
     ],
     "bigquery": [
         (re.compile(r"`[\w-]+\.\w+\.\w+`"), "BigQuery project.dataset.table name"),
@@ -201,6 +257,14 @@ SEMANTIC_RULES = [
      "SAFE_DIVIDE returns NULL on division by zero; plain / raises DIVIDE_BY_ZERO under ANSI mode. Use try_divide."),
     (("oracle",), r"=\s*''|''\s*=", r"=\s*''|''\s*=|==\s*\"\"", None, "warn",
      "Oracle treats '' as NULL, so = '' never matches; Databricks compares empty strings. Check the condition."),
+    (("oracle",), r"\bROWNUM\s*<=?\s*\d+[\s\S]*\bORDER\s+BY\b", r"\.orderBy\(|\bORDER\s+BY\b", r"row_number\s*\(|\bF\.row_number\b",
+     "warn",
+     "ROWNUM is assigned before ORDER BY in the same query block, so WHERE ROWNUM <= n ... ORDER BY picks n "
+     "arbitrary rows and then sorts them; ORDER BY ... LIMIT n picks the top n. Check which one the source means."),
+    (("teradata",), r"\bCREATE\s+SET\s+TABLE\b|\bCREATE\s+TABLE\b(?![\s\S]*\bMULTISET\b)[\s\S]*\bPRIMARY\s+INDEX\b",
+     r"\.(?:saveAsTable|insertInto)\(|\bINSERT\s+INTO\b", r"dropDuplicates|\bDISTINCT\b|\bMERGE\b", "warn",
+     "A Teradata SET table silently rejects duplicate rows; a Delta table keeps them. Deduplicate on insert "
+     "(dropDuplicates / MERGE) if the load can produce duplicates."),
     (("mysql",), r"\bIFNULL\s*\(|\bDATE_FORMAT\s*\(", r"%[YmdHisM]", None, "warn",
      "MySQL date format codes (%Y-%m-%d) are not Spark patterns (yyyy-MM-dd)."),
 ]
@@ -280,6 +344,18 @@ AI_RULES = {
   integer / integer truncates in PostgreSQL -> cast to int or use div; ILIKE is valid.""",
     "oracle": """ORACLE SOURCE (PL/SQL)
 - Parameters `name [IN|OUT|IN OUT] type [DEFAULT v | := v]`; declarations sit between IS/AS and BEGIN.
+- Packages: a package member (owner.package.member) converts to one notebook; package-level
+  variables / constants become module-level Python values; calls to sibling members -> Python
+  functions in the same notebook or %run of their notebook. SYS_REFCURSOR OUT / DBMS_SQL.RETURN_RESULT
+  -> result_df (the returned rows). %TYPE / %ROWTYPE -> the column's Spark type / a Row.
+- Sequences: seq.NEXTVAL -> an IDENTITY column (GENERATED ALWAYS AS IDENTITY) on the target, or
+  row_number() over an ordering + the current max id; seq.CURRVAL -> the last value assigned.
+- BULK COLLECT / FORALL -> one DataFrame operation; EXECUTE IMMEDIATE -> spark.sql(built string);
+  PRAGMA AUTONOMOUS_TRANSACTION -> drop (note it); MERGE is valid (MERGE INTO a Delta table);
+  exceptions WHEN NO_DATA_FOUND -> check .first() is None; WHEN OTHERS -> try/except.
+- CONNECT BY PRIOR / START WITH / LEVEL / SYS_CONNECT_BY_PATH -> an iterative self-join loop in
+  PySpark (or WITH RECURSIVE where the runtime supports it); ROWNUM <= n -> LIMIT n; ROWNUM in a
+  filter with ORDER BY in a subquery -> row_number() OVER (ORDER BY ...) <= n.
 - PL/SQL: SELECT ... INTO v -> v = spark.sql(...).first()[0]; v := expr; IF / ELSIF; cursors and
   FOR loops -> set-based; RAISE_APPLICATION_ERROR -> raise ValueError; DBMS_OUTPUT -> drop;
   COMMIT/ROLLBACK -> drop (Delta writes are atomic).
@@ -294,9 +370,19 @@ AI_RULES = {
   DATE_FORMAT/STR_TO_DATE % codes -> Spark patterns (%Y-%m-%d -> yyyy-MM-dd); NOW() -> current_timestamp();
   LIMIT o, n -> LIMIT n OFFSET o; ON DUPLICATE KEY UPDATE -> MERGE; DATEDIFF(a, b) = days a - b.""",
     "teradata": """TERADATA SOURCE
-- SEL -> SELECT; VOLATILE TABLE -> temp view; QUALIFY is valid; ZEROIFNULL(x) -> coalesce(x, 0);
-  NULLIFZERO(x) -> NULLIF(x, 0); FORMAT phrases -> date_format; ADD_MONTHS exists;
-  date - date = days -> datediff(a, b); integer / integer truncates -> cast to int.""",
+- SEL -> SELECT; DEL -> DELETE; INS -> INSERT; UPD -> UPDATE; QUALIFY is valid in Databricks SQL.
+- VOLATILE / GLOBAL TEMPORARY tables -> createOrReplaceTempView; CREATE MULTISET/SET TABLE ...
+  PRIMARY INDEX / NO FALLBACK / NO JOURNAL -> plain Delta table (SET tables reject duplicate rows:
+  keep that with dropDuplicates() if the logic relies on it); COLLECT STATISTICS -> drop.
+- Macros (CREATE MACRO name (p type) AS (...); EXEC name(...)) -> a notebook with widgets, like a
+  procedure; :p inside a macro is the parameter.
+- BTEQ scripts: .LOGON/.LOGOFF/.QUIT/.SET -> drop; .IF ERRORCODE <> 0 THEN .GOTO/.QUIT n -> Python
+  try/except around the preceding statement (raise to fail the task); .EXPORT/.IMPORT -> DataFrame
+  write/read; .LABEL -> structure the Python flow.
+- Functions: ZEROIFNULL(x) -> coalesce(x, 0); NULLIFZERO(x) -> NULLIF(x, 0); FORMAT phrases ->
+  date_format; ADD_MONTHS exists; date - date = days -> datediff(a, b); x MOD y -> x % y; ** -> power;
+  OREPLACE -> replace; INDEX(s, t) -> instr(s, t); CHARACTERS(s) -> length(s); SAMPLE n -> LIMIT n
+  (TABLESAMPLE for a random share); TOP n -> LIMIT n; integer / integer truncates -> cast to int.""",
     "bigquery": """BIGQUERY SOURCE
 - `project.dataset.table` -> {catalog}.{schema}.table; SAFE_DIVIDE -> try_divide; SAFE_CAST -> try_cast;
   INT64/FLOAT64/NUMERIC -> BIGINT/DOUBLE/DECIMAL; DATE_SUB(d, INTERVAL n DAY) -> date_sub(d, n);
@@ -320,9 +406,11 @@ REVIEW_FACTS = {
             "LEN ignores trailing spaces; ISNULL(a,b) = coalesce.",
     "redshift": "GETDATE() is a timestamp; DATEDIFF counts boundaries; int/int truncates; $1.. are parameters.",
     "postgres": "int/int truncates; RETURN QUERY returns rows; $1.. are parameters.",
-    "oracle": "'' is NULL; DECODE matches NULL to NULL; SYSDATE includes time; TRUNC(date) drops the time.",
+    "oracle": "'' is NULL; DECODE matches NULL to NULL; SYSDATE includes time; TRUNC(date) drops the time; "
+              "a DATE column carries a time of day; ROWNUM is assigned before ORDER BY.",
     "mysql": "IFNULL = coalesce; DATEDIFF(a,b) is days a - b; % format codes differ from Spark patterns.",
-    "teradata": "date - date = days; int/int truncates; ZEROIFNULL = coalesce(x, 0).",
+    "teradata": "date - date = days; int/int truncates; ZEROIFNULL = coalesce(x, 0); SET tables drop duplicate rows; "
+                "comparisons are case-insensitive unless CASESPECIFIC.",
     "bigquery": "SAFE_DIVIDE returns NULL on zero; DATE_DIFF counts boundaries.",
 }
 
@@ -413,6 +501,36 @@ def apply_semantics(tree, dialect: str):
                 r = _sub(node, tpl.format(a=a, b=b))
                 if r is not None:
                     tree = r
+
+    # Oracle WHERE ... AND ROWNUM <= n (no ORDER BY in the same block) -> LIMIT n. With an
+    # ORDER BY, ROWNUM picks rows before sorting: left as-is for a manual decision.
+    if dialect == "oracle":
+        for sel in list(tree.find_all(exp.Select)):
+            where = sel.args.get("where")
+            if where is None or sel.args.get("order") or sel.args.get("limit"):
+                continue
+            conj = list(where.this.flatten()) if isinstance(where.this, exp.And) else [where.this]
+            keep, limit = [], None
+            for c in conj:
+                col, num, op = None, None, type(c)
+                if isinstance(c, (exp.LTE, exp.LT, exp.GTE, exp.GT)):
+                    l, r = c.this, c.expression
+                    if isinstance(l, exp.Column) and l.name.upper() == "ROWNUM" and isinstance(r, exp.Literal):
+                        col, num = l, r
+                    elif isinstance(r, exp.Column) and r.name.upper() == "ROWNUM" and isinstance(l, exp.Literal):
+                        col, num = r, l
+                        op = {exp.GTE: exp.LTE, exp.GT: exp.LT, exp.LTE: exp.GTE, exp.LT: exp.GT}[op]
+                if col is not None and limit is None and op in (exp.LTE, exp.LT) and num.is_int:
+                    limit = int(num.this) - (1 if op is exp.LT else 0)
+                    continue
+                keep.append(c)
+            if limit is None:
+                continue
+            if keep:
+                sel.set("where", exp.Where(this=exp.and_(*keep)))
+            else:
+                sel.set("where", None)
+            sel.set("limit", exp.Limit(expression=exp.Literal.number(max(limit, 0))))
 
     # T-SQL LEN ignores trailing spaces
     if dialect == "tsql":

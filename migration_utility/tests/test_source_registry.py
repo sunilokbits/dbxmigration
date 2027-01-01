@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import source_registry as reg
 
-BUILTINS = ("azuresql", "sqlserver", "synapse", "snowflake", "redshift", "sharepoint", "api")
+BUILTINS = ("azuresql", "sqlserver", "synapse", "snowflake", "redshift", "oracle", "teradata", "sharepoint", "api")
 
 
 class TestCatalogue(unittest.TestCase):
@@ -47,7 +47,7 @@ class TestConnectorMapping(unittest.TestCase):
         self.assertEqual(reg.connector_type({}), "sqlserver")
 
     def test_unknown_never_falls_through_to_sql_server(self):
-        self.assertEqual(reg.connector_type({"source_type": "oracle"}), "unknown")
+        self.assertEqual(reg.connector_type({"source_type": "db2"}), "unknown")
 
     def test_enterprise_methods_map_to_connectors(self):
         cases = {"sap_ecc": "adls", "sap_tms": "adls", "sap_ehs": "adls", "servicenow": "lakeflow",
@@ -64,7 +64,8 @@ class TestConnectorMapping(unittest.TestCase):
         self.assertEqual(reg.connector_type({"source_type": "adobe", "ingestion_method": "rest_api"}), "api")
         self.assertEqual(reg.connector_type({"source_type": "adobe", "ingestion_method": "bogus"}), "adls")
         self.assertEqual(reg.connector_type({"source_type": "arkieva", "engine": "azuresql"}), "azuresql")
-        self.assertEqual(reg.connector_type({"source_type": "arkieva", "engine": "oracle"}), "sqlserver")
+        self.assertEqual(reg.connector_type({"source_type": "arkieva", "engine": "db2"}), "sqlserver")
+        self.assertEqual(reg.connector_type({"source_type": "arkieva", "engine": "oracle"}), "oracle")
 
     def test_readiness(self):
         self.assertTrue(reg.can_extract({"source_type": "sqlserver"})[0])
@@ -342,7 +343,7 @@ class TestRoutes(unittest.TestCase):
     def test_unknown_type_is_rejected_not_sent_to_sql_server(self):
         with mock.patch("sql_pool.get_connection") as gc:
             r = self.client.post("/api/v1/source/test-connection",
-                                 json={"source_type": "oracle", "server": "h", "database": "d", "username": "u"})
+                                 json={"source_type": "db2", "server": "h", "database": "d", "username": "u"})
         self.assertEqual(r.status_code, 400)
         gc.assert_not_called()
 

@@ -261,6 +261,8 @@ def _parse_header(clean: str, otype: str, dialect: str = "snowflake") -> dict | 
             pos = after
         elif re.match(r"SETOF\b", clean[rpos:], re.I):
             returns_table = True
+    if kind == "FUNCTION" and dialect == "oracle" and re.search(r"\bPIPELINED\b", clean[pos:pos + 600], re.I):
+        returns_table = True                  # Oracle pipelined table function: SELECT * FROM TABLE(f(...))
     body = None
     dq = re.search(r"\$(\w*)\$(.*)\$\1\$", clean[pos:], re.S)
     if dq:
@@ -293,7 +295,7 @@ def _parse_header(clean: str, otype: str, dialect: str = "snowflake") -> dict | 
                       lambda m: params[int(m.group(1)) - 1]["name"] if int(m.group(1)) <= len(params) else m.group(0),
                       body)
     return {"name": _clean_ident(head.group(2).replace("`", "")), "params": params, "body": body,
-            "output_columns": out_cols, "returns_table": returns_table}
+            "output_columns": out_cols, "returns_table": returns_table, "kind": kind}
 
 
 def _parse_snowflake_header(clean: str, otype: str) -> dict | None:
@@ -371,6 +373,7 @@ def _parse_procedural(clean: str, otype: str, dialect: str) -> dict:
         res["output_columns"] = hdr["output_columns"]
     res["returns_table"] = bool(hdr and hdr["returns_table"]) or otype == "view"
     res["has_header"] = bool(hdr)
+    res["source_kind"] = (hdr or {}).get("kind", "")
     res["dialect"] = dialect
     return res
 
@@ -1721,6 +1724,103 @@ def _pg_exec_statement(object_name: str, otype: str, static_result: dict, param_
     return None, f"Unsupported object type '{otype}'."
 
 
+# Placeholder values in the args of an Oracle / Teradata statement for OUT parameters:
+# the caller binds an output variable (Oracle) or nothing (Teradata names the parameter).
+OUT_CURSOR = "__out_refcursor__"
+OUT_SCALAR = "__out_scalar__"
+_ORA_IDENT = re.compile(r"^[A-Za-z_][\w$#]*$")
+
+
+def _oracle_exec_statement(object_name: str, otype: str, static_result: dict, param_values: dict, schema: str = ""):
+    """Oracle: SELECT from a view / pipelined function, SELECT f(...) FROM DUAL for a scalar
+    function, an anonymous block calling a procedure (results from a SYS_REFCURSOR OUT
+    parameter or DBMS_SQL.RETURN_RESULT). Named notation so parameters left empty keep their
+    DEFAULT. '?' placeholders (rdbms_client.bind_style turns them into :1, :2, ...)."""
+    parts = [p for p in _clean_ident(static_result.get("source_object") or object_name).split(".") if p]
+    if len(parts) == 1 and schema:
+        parts = [schema] + parts
+    parts = parts[-3:]                        # owner.package.member
+    if not all(_ORA_IDENT.match(p) for p in parts):
+        return None, f"Unsupported object name '{object_name}'."
+    fq = ".".join(parts)                      # unquoted: Oracle folds to the upper-case catalogue name
+    if otype == "view":
+        return f"SELECT * FROM {fq}", []
+    vals = {k.lstrip("@:").lower(): v for k, v in (param_values or {}).items()}
+    args, named = [], []
+    for prm in static_result.get("params", []):
+        pname = prm["name"]
+        if not _ORA_IDENT.match(pname):
+            return None, f"Unsupported parameter name '{pname}'."
+        v = vals.get(pname.lower())
+        ptype = (prm.get("type") or "").upper()
+        if prm.get("output") and "REFCURSOR" in ptype.replace("_", "").replace(" ", ""):
+            named.append(f"{pname} => ?")
+            args.append(OUT_CURSOR)
+            continue
+        if prm.get("output") and v in (None, ""):
+            named.append(f"{pname} => ?")
+            args.append(OUT_SCALAR)
+            continue
+        if v is None or str(v).strip() == "":
+            if prm.get("default") is not None:
+                continue                      # named notation: the DEFAULT applies
+            return None, f"Enter a value for {pname} to run the source side."
+        named.append(f"{pname} => ?")
+        args.append(v)
+    call = f"{fq}({', '.join(named)})" if named else fq
+    if otype == "stored_procedure":
+        return f"BEGIN {call}; END;", args
+    if otype == "udf":
+        if OUT_CURSOR in args or OUT_SCALAR in args:
+            return None, "Functions with OUT parameters can't be called from SQL; only the Databricks side was run."
+        if static_result.get("returns_table"):
+            return f"SELECT * FROM TABLE({call})", args
+        return f"SELECT {call} AS result FROM DUAL", args
+    return None, f"Unsupported object type '{otype}'."
+
+
+def _teradata_exec_statement(object_name: str, otype: str, static_result: dict, param_values: dict,
+                             schema: str = ""):
+    """Teradata: SELECT from a view, CALL a procedure (OUT parameters named, dynamic result
+    sets returned), EXEC a macro, SELECT a scalar / table function. '?' placeholders (qmark)."""
+    parts = [p for p in _clean_ident(static_result.get("source_object") or object_name).split(".") if p]
+    if len(parts) == 1 and schema:
+        parts = [schema] + parts
+    parts = parts[-2:]
+    if not all(re.match(r"^[A-Za-z_$#][\w$#]*$", p) for p in parts):
+        return None, f"Unsupported object name '{object_name}'."
+    fq = ".".join('"' + p + '"' for p in parts)
+    if otype == "view":
+        return f"SELECT * FROM {fq}", []
+    vals = {k.lstrip("@:").lower(): v for k, v in (param_values or {}).items()}
+    macro = (static_result.get("source_kind") or "").upper() == "MACRO"
+    args, holes = [], []
+    for prm in static_result.get("params", []):
+        pname = prm["name"]
+        v = vals.get(pname.lower())
+        if prm.get("output") and v in (None, "") and not macro:
+            if not re.match(r"^[A-Za-z_]\w*$", pname):
+                return None, f"Unsupported parameter name '{pname}'."
+            holes.append(pname)               # Teradata CALL names an OUT parameter
+            continue
+        if v is None or str(v).strip() == "":
+            if macro and prm.get("default") is not None:
+                continue
+            return None, f"Enter a value for {pname} to run the source side."
+        holes.append(f"{pname} = ?" if macro else "?")
+        args.append(v)
+    call_args = ", ".join(holes)
+    if otype == "stored_procedure":
+        if macro:
+            return f"EXEC {fq}" + (f"({call_args})" if call_args else ""), args
+        return f"CALL {fq}({call_args})", args
+    if otype == "udf":
+        if static_result.get("returns_table"):
+            return f"SELECT * FROM TABLE({fq}({call_args})) AS t", args
+        return f'SELECT {fq}({call_args}) AS "result"', args
+    return None, f"Unsupported object type '{otype}'."
+
+
 def source_exec_statement(object_name: str, object_type: str, static_result: dict, param_values: dict,
                           dialect: str = "tsql", database: str = "", schema: str = ""):
     """(sql, args) that returns the source object's result set, or (None, reason)."""
@@ -1731,6 +1831,10 @@ def source_exec_statement(object_name: str, object_type: str, static_result: dic
         return _snowflake_exec_statement(object_name, otype, static_result, param_values, database, schema)
     if dialect in ("redshift", "postgres"):
         return _pg_exec_statement(object_name, otype, static_result, param_values, schema)
+    if dialect == "oracle":
+        return _oracle_exec_statement(object_name, otype, static_result, param_values, schema)
+    if dialect == "teradata":
+        return _teradata_exec_statement(object_name, otype, static_result, param_values, schema)
     if dialect != "tsql":
         return None, f"Running {DIALECT_LABEL.get(dialect, dialect)} objects on the source is not supported yet."
     q = ".".join(f"[{p}]" for p in _clean_ident(object_name).split("."))
@@ -1774,7 +1878,7 @@ _SQL_WORDS = {"and", "or", "not", "where", "on", "set", "select", "when", "then"
               "in", "exists", "declare", "return", "returns", "begin", "end", "if", "while"}
 
 
-def eq_param_probes(static_result: dict, source_sql: str, names: list[str]) -> dict:
+def eq_param_probes(static_result: dict, source_sql: str, names: list[str], dialect: str = "tsql") -> dict:
     """T-SQL read-only queries that sample a real value for parameters compared with
     `=` (WHERE CustomerId = @CustomerId, YEAR(d) = @Year), so Run & compare compares a
     slice that has rows instead of asking the user to type one.
@@ -1782,12 +1886,17 @@ def eq_param_probes(static_result: dict, source_sql: str, names: list[str]) -> d
     Returns {param: [(sql, label), ...]} — one candidate per source table that may hold
     the column; the most frequent non-NULL value is picked. Identifiers are validated
     (word characters only) and bracket-quoted; no value from the source text is ever
-    interpolated as a literal."""
+    interpolated as a literal.
+
+    dialect "oracle" / "teradata": parameters are bare names (or :name) in PL/SQL / SPL,
+    identifiers are left unquoted (both fold case like the catalogue) and the row limit is
+    FETCH FIRST / TOP (rdbms_client.probe_query)."""
     clean = _strip_sql_comments(source_sql or "")
-    tables = [t for t in static_result.get("source_tables", []) if re.match(r"^[\w.\[\]]+$", t or "")]
+    tables = [t for t in static_result.get("source_tables", []) if re.match(r"^[\w.\[\]\"]+$", t or "")]
+    plain = dialect in ("oracle", "teradata")
     out = {}
     for name in names:
-        p = r"@" + re.escape(name) + r"\b"
+        p = (r"(?<![\w$#.]):?" if plain else r"@") + re.escape(name) + r"\b"
         exprs = []
         for m in re.finditer(r"((?:YEAR|MONTH|DAY)\s*\(\s*[\w.\[\]]+\s*\)|[\w.\[\]]+)\s*=\s*" + p, clean, re.I):
             exprs.append(m.group(1))
@@ -1802,19 +1911,28 @@ def eq_param_probes(static_result: dict, source_sql: str, names: list[str]) -> d
             fn = (m.group("fn") or "").upper()
             if not col or col.lower() in _SQL_WORDS or col.startswith("@"):
                 continue
-            sel = f"{fn}([{col}])" if fn else f"[{col}]"
+            if plain and col.lower() == name.lower():
+                continue
+            if plain:
+                sel = f"EXTRACT({fn} FROM {col})" if fn else col
+            else:
+                sel = f"{fn}([{col}])" if fn else f"[{col}]"
             for t in tables:
-                parts = [x.strip("[]") for x in t.split(".") if x.strip("[]")]
+                parts = [x.strip('[]"') for x in t.split(".") if x.strip('[]"')]
                 if not parts or not all(re.match(r"^\w+$", x) for x in parts):
                     continue
-                fq = ".".join(f"[{x}]" for x in parts[-2:])
+                fq = ".".join(parts[-2:]) if plain else ".".join(f"[{x}]" for x in parts[-2:])
                 key = (sel, fq)
                 if key in seen:
                     continue
                 seen.add(key)
-                cands.append((f"SELECT TOP 1 {sel} AS v FROM {fq} WHERE [{col}] IS NOT NULL "
-                              f"GROUP BY {sel} ORDER BY COUNT(*) DESC",
-                              f"{'.'.join(parts[-2:])}.{col}" + (f" ({fn.lower()})" if fn else "")))
+                label = f"{'.'.join(parts[-2:])}.{col}" + (f" ({fn.lower()})" if fn else "")
+                if plain:
+                    import rdbms_client
+                    cands.append((rdbms_client.probe_query(dialect, sel, fq), label))
+                else:
+                    cands.append((f"SELECT TOP 1 {sel} AS v FROM {fq} WHERE [{col}] IS NOT NULL "
+                                  f"GROUP BY {sel} ORDER BY COUNT(*) DESC", label))
         if cands:
             out[name] = cands
     return out

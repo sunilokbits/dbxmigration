@@ -32,6 +32,14 @@ _SQL_TO_DBX_TYPE = {
     "time": "STRING", "uniqueidentifier": "STRING",
     "binary": "BINARY", "varbinary": "BINARY", "image": "BINARY",
     "xml": "STRING", "sql_variant": "STRING",
+    # Oracle
+    "varchar2": "STRING", "nvarchar2": "STRING", "clob": "STRING", "nclob": "STRING", "long": "STRING",
+    "number": "DECIMAL", "binary_float": "FLOAT", "binary_double": "DOUBLE", "raw": "BINARY",
+    "blob": "BINARY", "timestamp": "TIMESTAMP", "rowid": "STRING",
+    "oracle date": "TIMESTAMP",          # an Oracle DATE carries a time of day
+    # Teradata
+    "integer": "INT", "byteint": "TINYINT", "byte": "BINARY", "varbyte": "BINARY", "json": "STRING",
+    "timestamp with time zone": "TIMESTAMP", "time with time zone": "STRING",
 }
 
 
@@ -39,9 +47,9 @@ _SQL_TO_DBX_TYPE = {
 def _normalise_sql_type(data_type, char_max_len, precision, scale):
     """Convert a SQL Server INFORMATION_SCHEMA type to a short display string."""
     dt = data_type.lower()
-    if dt in ("decimal", "numeric") and precision is not None:
+    if dt in ("decimal", "numeric", "number") and precision is not None:
         return f"DECIMAL({precision},{scale or 0})"
-    if dt in ("varchar", "nvarchar", "char", "nchar"):
+    if dt in ("varchar", "nvarchar", "char", "nchar", "varchar2", "nvarchar2"):
         length = "MAX" if char_max_len in (None, -1) else str(char_max_len)
         return f"{data_type.upper()}({length})"
     return data_type.upper()
@@ -70,6 +78,28 @@ def _fetch_source_columns(source_cfg, schema_name):
             f"Schema comparison is not supported for {raw_type} sources — "
             "use Discovery or Pipeline Studio instead."
         )
+
+    if src_type in ("oracle", "teradata"):
+        import rdbms_client
+        conn = rdbms_client.connect_cfg(dict(source_cfg, source_type=src_type), password)
+        try:
+            cols = rdbms_client.table_columns(src_type, conn, schema_filter=schema_name)
+            if not cols and src_type == "oracle" and schema_name != schema_name.upper():
+                cols = rdbms_client.table_columns(src_type, conn, schema_filter=schema_name.upper())
+        finally:
+            conn.close()
+        result = {}
+        for clist in cols.values():
+            for c in clist:
+                base = c["data_type"].split("(")[0]
+                if src_type == "oracle" and base.upper() == "DATE":
+                    base = "ORACLE DATE"
+                result.setdefault(c["table"], []).append({
+                    "column": c["column"],
+                    "data_type": _normalise_sql_type(base, c["max_length"], c["precision"], c["scale"]),
+                    "is_nullable": c["is_nullable"],
+                })
+        return result
 
     if src_type == "snowflake":
         import snowflake_connector
@@ -237,7 +267,8 @@ def compare_schemas():
     from source_registry import connector_type as _ct
     _src_type = _ct(source_cfg)
     _has_src_conn = source_cfg.get("account") if _src_type == "snowflake" else source_cfg.get("server")
-    if not _has_src_conn or not source_cfg.get("database"):
+    # Teradata's default database is optional (the schema picked here is the database)
+    if not _has_src_conn or (not source_cfg.get("database") and _src_type != "teradata"):
         return jsonify({"tables": [], "error": "Source connection not configured. Go to Settings → Source Database and set your connection first."}), 400
     if not dbx_host or not dbx_token:
         return jsonify({"tables": [], "error": "Databricks host/token not configured. Go to Settings → Databricks Workspace and set your host & token first."}), 400

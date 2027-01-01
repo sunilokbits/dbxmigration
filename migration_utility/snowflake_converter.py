@@ -457,6 +457,21 @@ def _convert_procedure(name: str, info: dict, notes: list, dialect: str = "snowf
             notes.append("EXCEPTION block kept as a comment.")
             skip_until = r"(?is)^END$"
             continue
+        # Oracle: OPEN <ref cursor> FOR <select> returns that SELECT's rows to the caller
+        # (SYS_REFCURSOR OUT parameter / DBMS_SQL.RETURN_RESULT) -> result_df.
+        om = re.match(r"(?is)^OPEN\s+:?\w+\s+FOR\s+((?:SELECT|WITH)\b.*)$", s) if dialect == "oracle" else None
+        if om:
+            try:
+                q, used = sx.translate(om.group(1))
+                emit(f"result_df = {_sql_call(q, used, indent)}")
+                returned["value"] = True
+            except ValueError as err:
+                emit(f"result_df = None  # TODO(manual): OPEN ... FOR not translated ({err})")
+                out.extend(_comment_block(s, indent))
+            continue
+        if dialect == "oracle" and re.match(r"(?i)^DBMS_SQL\.RETURN_RESULT\b", s):
+            emit("# DBMS_SQL.RETURN_RESULT: the cursor's rows are result_df above")
+            continue
         bad = next((why for rx, why in _UNSUPPORTED if rx.search(s)), None)
         if bad:
             emit(f"# TODO(manual): {bad} — rewrite set-based")
@@ -600,6 +615,9 @@ def convert_sql_object(name: str, object_type: str, sql: str, dialect: str = "sn
     otype = (object_type or "").lower()
     if otype in ("function", "scalar_function", "table_function"):
         otype = "udf"
+    pre_notes: list[str] = []
+    if dialect == "teradata":
+        sql, pre_notes = sql_dialects.prepare_teradata(sql)
     clean = nv._strip_sql_comments(sql) if not re.search(r"\$\w*\$", sql or "") else (sql or "")
     hdr = nv._parse_header(clean, otype, dialect)
     lm = re.search(r"\bLANGUAGE\s+'?(\w+)", clean, re.I)
@@ -615,7 +633,7 @@ def convert_sql_object(name: str, object_type: str, sql: str, dialect: str = "sn
             lang = "PYTHON"
         info = {"name": name, "params": params, "body": body, "output_columns": [],
                 "returns_table": False, "language": lang}
-    notes: list[str] = []
+    notes: list[str] = list(pre_notes)
     if otype == "view":
         lines = _convert_view(name, info, notes, dialect)
     elif otype == "udf":

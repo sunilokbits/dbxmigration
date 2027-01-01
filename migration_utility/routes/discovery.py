@@ -73,6 +73,10 @@ def discovery_scan():
             elif src_type == "api":
                 if not source_config.get("server"):
                     return jsonify({"success": False, "error": "API Base URL required for API scan"}), 400
+            elif src_type in ("teradata", "oracle"):
+                # Teradata's default database is optional; Oracle may carry the service in the server DSN
+                if not source_config.get("server") or not source_config.get("username"):
+                    return jsonify({"success": False, "error": "server and username required for live scan"}), 400
             else:
                 required = ("server", "database", "username")
                 if not all(source_config.get(k) for k in required):
@@ -142,6 +146,13 @@ def discovery_schemas():
         elif src_type == "api":
             # REST APIs expose endpoints, not schemas
             schemas = ["default"]
+        elif src_type in ("oracle", "teradata"):
+            import rdbms_client
+            conn = rdbms_client.connect_cfg(dict(src_cfg, source_type=src_type), _pw)
+            try:
+                schemas = rdbms_client.list_schemas(src_type, conn)
+            finally:
+                conn.close()
         elif src_type == "snowflake":
             import snowflake_connector
             account = src_cfg.get("account", "") or src_cfg.get("server", "")
@@ -286,6 +297,9 @@ def discovery_profile_table(table):
             if src_cfg.get("source_type") == "snowflake":
                 if not src_cfg.get("account") or not src_cfg.get("database"):
                     return jsonify({"success": False, "error": "account and database required for Snowflake profile"}), 400
+            elif src_cfg.get("source_type") in ("oracle", "teradata"):
+                if not src_cfg.get("server"):
+                    return jsonify({"success": False, "error": "server required for live profile"}), 400
             else:
                 if not src_cfg.get("server") or not src_cfg.get("database"):
                     return jsonify({"success": False, "error": "server and database required for live profile"}), 400

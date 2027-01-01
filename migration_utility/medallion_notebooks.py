@@ -20,6 +20,59 @@ from datetime import datetime
 # ─────────────────────────────────────────────────────────────────────────────
 #  Helper: JDBC URL builder for Databricks
 # ─────────────────────────────────────────────────────────────────────────────
+def _rdbms_jdbc_block(source_type: str) -> str:
+    """Landing-zone JDBC setup for Oracle / Teradata (plain code, inserted as-is).
+    Databricks Runtime ships neither driver: the cluster needs the Maven library
+    shown in the comment, and serverless compute does not allow format("jdbc")."""
+    import rdbms_client
+    maven = rdbms_client.JDBC_MAVEN[source_type]
+    if source_type == "oracle":
+        url = (
+            'if SERVER.startswith("("):\n'
+            '    jdbc_url = "jdbc:oracle:thin:@" + SERVER\n'
+            'elif "/" in SERVER:\n'
+            '    jdbc_url = "jdbc:oracle:thin:@//" + SERVER\n'
+            'else:\n'
+            '    _host, _, _port = SERVER.partition(":")\n'
+            '    jdbc_url = f"jdbc:oracle:thin:@//{_host}:{_port or 1521}/{DATABASE}"\n'
+        )
+        props = ('    "driver":   "oracle.jdbc.OracleDriver",\n'
+                 '    "oracle.jdbc.mapDateToTimestamp": "true",\n')
+        probe = "(SELECT 1 AS ok FROM DUAL) t"
+    else:
+        url = (
+            '_host, _, _port = SERVER.partition(":")\n'
+            'jdbc_url = f"jdbc:teradata://{_host}/DBS_PORT={_port or 1025},CHARSET=UTF8"\n'
+            'if DATABASE:\n'
+            '    jdbc_url += f",DATABASE={DATABASE}"\n'
+        )
+        props = '    "driver":   "com.teradata.jdbc.TeraDriver",\n'
+        probe = "(SELECT 1 AS ok) AS t"
+    label = rdbms_client.LABEL[source_type]
+    return (
+        f'# -- {label} JDBC configuration --------------------------------------------\n'
+        f'# Needs classic compute with the {label} JDBC driver installed as a cluster\n'
+        f'# library (Maven: {maven}). Serverless compute does not allow format("jdbc").\n'
+        + url +
+        '\n'
+        'jdbc_props = {\n'
+        '    "user":     USERNAME,\n'
+        '    "password": PASSWORD,\n'
+        + props +
+        '    "fetchsize": "10000",\n'
+        '}\n'
+        '\n'
+        'try:\n'
+        f'    test_df = spark.read.jdbc(jdbc_url, "{probe}", properties=jdbc_props)\n'
+        '    test_df.collect()\n'
+        f'    print("\u2705 {label} JDBC connection verified successfully")\n'
+        'except Exception as e:\n'
+        f'    msg = f"\u274c {label} JDBC connection failed: {{e}}"\n'
+        '    print(msg)\n'
+        '    dbutils.notebook.exit(\'{"status": "FAILED", "stage": "connection", "error": "\' + str(e).replace(\'"\', "\'") + \'"}\')'
+    )
+
+
 def _jdbc_snippet(source_type: str) -> str:
     """Return a JDBC URL template string for the chosen source type."""
     if source_type == "snowflake":
@@ -97,6 +150,8 @@ def generate_landing_zone(
             '    print(msg)\n'
             '    dbutils.notebook.exit(\'{"status": "FAILED", "stage": "connection", "error": "\' + str(e).replace(\'"\', "\'") + \'"}\')'
         )
+    elif source_type in ("oracle", "teradata"):
+        _jdbc_config_block = _rdbms_jdbc_block(source_type)
     else:
         _jdbc_config_block = (
             '# \u2500\u2500 JDBC configuration \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n'
@@ -332,14 +387,16 @@ def _process_table(tbl):
     try:
         use_incremental = (LOAD_TYPE == "incremental" and inc_col)
         watermark = get_watermark(CATALOG, SCHEMA, full_name) if use_incremental else None
-        if SOURCE_TYPE == "snowflake":
+        _dq = SOURCE_TYPE in ("snowflake", "oracle", "teradata")
+        _AS = "" if SOURCE_TYPE == "oracle" else "AS "      # Oracle takes no AS before a subquery alias
+        if _dq:
             _q = lambda s, t: f'"{{s}}"."{{t}}"'
         else:
             _q = lambda s, t: f'[{{s}}].[{{t}}]'
         if use_incremental and watermark:
             tbl_ref = _q(src_schema, src_table)
-            if SOURCE_TYPE == "snowflake":
-                query = f"(SELECT * FROM {{tbl_ref}} WHERE \"{{inc_col}}\" > '{{watermark}}') AS q"
+            if _dq:
+                query = f"(SELECT * FROM {{tbl_ref}} WHERE \\"{{inc_col}}\\" > '{{watermark}}') {{_AS}}q"
             else:
                 query = f"(SELECT * FROM {{tbl_ref}} WHERE [{{inc_col}}] > '{{watermark}}') AS q"
         else:
@@ -347,13 +404,13 @@ def _process_table(tbl):
 
         if part_col:
             try:
-                _col_q = f'"{{part_col}}"' if SOURCE_TYPE == "snowflake" else f'[{{part_col}}]'
+                _col_q = f'"{{part_col}}"' if _dq else f'[{{part_col}}]'
                 _tbl_q = _q(src_schema, src_table)
                 bounds = (spark.read.format("jdbc").option("url", jdbc_url).options(**jdbc_props)
                           .option("dbtable",
-                                  f"(SELECT MIN({{_col_q}}) AS lo, MAX({{_col_q}}) AS hi FROM {{_tbl_q}}) AS b")
+                                  f"(SELECT MIN({{_col_q}}) AS lo, MAX({{_col_q}}) AS hi FROM {{_tbl_q}}) {{_AS}}b")
                           .load().collect()[0])
-                df = _read_jdbc_smart(query, part_col, bounds["lo"], bounds["hi"], LARGE_TABLE_PARTITIONS)
+                df = _read_jdbc_smart(query, part_col, bounds[0], bounds[1], LARGE_TABLE_PARTITIONS)
             except Exception:
                 df = _read_jdbc_smart(query)
         else:

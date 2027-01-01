@@ -374,22 +374,30 @@ def run_health_check(connector=None, host: str = "", token: str = "",
             from data_migrator import _build_conn_str
             from config_cache import get_source_password
             from keyvault_helper import is_masked
-            import pyodbc
             _pw = source_config.get("password", "")
             if not _pw or is_masked(_pw):
                 _pw = get_source_password()
-            conn_str = _build_conn_str(
-                source_config.get("source_type", "sqlserver"),
-                source_config["server"],
-                source_config.get("database", ""),
-                source_config.get("username", ""),
-                _pw,
-            )
-            conn = pyodbc.connect(conn_str, timeout=10)
-            cursor = conn.cursor()
-            cursor.execute("SELECT 1")
-            cursor.close()
-            conn.close()
+            _st = (source_config.get("source_type") or "").lower()
+            if _st in ("oracle", "teradata"):
+                import rdbms_client
+                r = rdbms_client.test_connection(_st, source_config["server"], source_config.get("username", ""),
+                                                 _pw, database=source_config.get("database", ""))
+                if not r.get("success"):
+                    raise RuntimeError(r.get("error", "connection failed"))
+            else:
+                import pyodbc
+                conn_str = _build_conn_str(
+                    source_config.get("source_type", "sqlserver"),
+                    source_config["server"],
+                    source_config.get("database", ""),
+                    source_config.get("username", ""),
+                    _pw,
+                )
+                conn = pyodbc.connect(conn_str, timeout=10)
+                cursor = conn.cursor()
+                cursor.execute("SELECT 1")
+                cursor.close()
+                conn.close()
             checks.append({
                 "name":   "Source Database",
                 "status": HealthStatus.HEALTHY.value,

@@ -34,6 +34,8 @@ ALLOWED_SECRET_KEYS = {
     "source-snowflake-password": "Snowflake source password",
     "source-bigquery-password": "BigQuery source password",
     "source-redshift-password": "Redshift source password",
+    "source-oracle-password": "Oracle source password",
+    "source-teradata-password": "Teradata source password",
     "source-synapse-password": "Synapse source password",
     "source-sharepoint-password": "SharePoint source password",
     "source-api-password": "Generic API source password",

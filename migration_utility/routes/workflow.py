@@ -180,6 +180,22 @@ def wf_list_tables():
             except Exception as e:
                 return jsonify({"success": False, "error": str(e)}), 500
 
+        # ── Oracle / Teradata path ──
+        if source_type in ("oracle", "teradata"):
+            import rdbms_client
+            if not server or not username:
+                return jsonify({"success": False, "error": "server and username required"}), 400
+            try:
+                conn = rdbms_client.connect_cfg(dict(d, source_type=source_type), password)
+                try:
+                    tables = rdbms_client.list_tables(source_type, conn, (d.get("schema_filter") or "").strip(),
+                                                      database if source_type == "teradata" else "")
+                finally:
+                    conn.close()
+                return jsonify({"success": True, "tables": tables, "total": len(tables)})
+            except Exception as e:
+                return jsonify({"success": False, "error": str(e)}), 500
+
         if not all([server, database, username]):
             return jsonify({"success": False, "error": "server, database and username required"}), 400
 

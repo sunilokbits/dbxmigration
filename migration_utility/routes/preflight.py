@@ -185,7 +185,7 @@ _REQUIRED_DEPS = [
 ]
 _OPTIONAL_DEPS = [
     ("pyodbc", False), ("pymssql", False), ("snowflake-connector-python", False),
-    ("redshift-connector", False), ("azure-identity", False),
+    ("redshift-connector", False), ("oracledb", False), ("teradatasql", False), ("azure-identity", False),
     ("azure-storage-file-datalake", False), ("azure-mgmt-resource", False),
 ]
 

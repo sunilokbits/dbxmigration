@@ -225,7 +225,8 @@ class TestSourceExec(unittest.TestCase):
                          ("SELECT public.f_margin(%s, %s) AS result", [10, 4]))
         self.assertEqual(nv.source_exec_statement("public.v", "view", {"params": []}, {}, dialect="redshift"),
                          ("SELECT * FROM public.v", []))
-        self.assertIsNone(nv.source_exec_statement("x.v", "view", {"params": []}, {}, dialect="oracle")[0])
+        # Oracle / Teradata are supported now (tests/test_oracle_teradata.py); others still say so
+        self.assertIsNone(nv.source_exec_statement("x.v", "view", {"params": []}, {}, dialect="mysql")[0])
 
 
 GOOD_SRC = _fixture("fn_complex_02_claims_analysis")
