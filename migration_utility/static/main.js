@@ -854,7 +854,12 @@ async function testConn(silent){
     if(d.success){
       G('connStatus').innerHTML='<div class="alert a-ok"><span class="a-ico">✓</span> Connected to Databricks</div>';
       let h=`<div class="alert a-info" style="margin-bottom:12px;"><span class="a-ico">🌐</span><span><strong>Host:</strong> ${_escHtml(host)}</span></div>`;
-      (d.clusters||[]).forEach(c=>{const sc=c.state==='RUNNING'?'tag-run':c.state==='TERMINATED'?'tag-stop':'tag-pend';h+=`<div class="cl-card"><div class="cl-name">${_escHtml(c.cluster_name)} <span class="tag ${sc}">${_escHtml(c.state)}</span></div><div class="cl-meta"><span>ID: ${_escHtml(c.cluster_id)}</span><span>DBR ${_escHtml(c.spark_version||'N/A')}</span></div></div>`;});
+      /* Terminated clusters (mostly finished per-table job clusters) are not shown */
+      const _cls=(d.clusters||[]).filter(c=>!/^TERMINAT/.test(String(c.state||'')));
+      const _hidden=(d.clusters||[]).length-_cls.length;
+      if(!_cls.length) h+=`<div style="font-size:11px;color:var(--t4);padding:4px 2px;">No active clusters.</div>`;
+      _cls.forEach(c=>{const sc=c.state==='RUNNING'?'tag-run':'tag-pend';h+=`<div class="cl-card"><div class="cl-name">${_escHtml(c.cluster_name)} <span class="tag ${sc}">${_escHtml(c.state)}</span></div><div class="cl-meta"><span>ID: ${_escHtml(c.cluster_id)}</span><span>DBR ${_escHtml(c.spark_version||'N/A')}</span></div></div>`;});
+      if(_hidden) h+=`<div style="font-size:10px;color:var(--t4);padding:6px 2px;">${_hidden} terminated cluster${_hidden>1?'s':''} hidden.</div>`;
       G('connInfo').innerHTML=h;if(!silent)toast('Connected to Databricks!','tok');G('wf2').className='wf-step done';
     }else{G('connStatus').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${_escHtml(d.error)}</div>`;G('connInfo').innerHTML=`<pre style="font-size:11px;color:var(--t3);padding:10px;">${_escHtml(JSON.stringify(d,null,2))}</pre>`;if(!silent)toast('Connection failed: '+d.error,'terr');}
   }catch(e){G('connStatus').innerHTML=`<div class="alert a-err"><span class="a-ico">✕</span>${_escHtml(e.message)}</div>`;if(!silent)toast('Error: '+e.message,'terr');}
