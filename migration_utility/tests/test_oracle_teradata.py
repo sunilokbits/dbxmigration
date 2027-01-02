@@ -873,3 +873,68 @@ class TestExtractNotebooksAndJobs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTableJobRerun(unittest.TestCase):
+    """Rerun of a per-table job must be ONE Databricks run (2027-01-02: it
+    started one partial run per stage, in parallel, without recon/DQ/cleanup)."""
+
+    KEYS = ["extract", "bronze_silver", "reconciliation", "dq_metrics", "cleanup"]
+
+    def test_tasks_for_stages(self):
+        import workflow_manager as wfm
+        all_st = ["extract", "dlt_bronze_silver"]
+        self.assertIsNone(wfm._tasks_for_stages(all_st, all_st, self.KEYS))
+        self.assertEqual(wfm._tasks_for_stages(["dlt_bronze_silver"], all_st, self.KEYS),
+                         ["bronze_silver", "reconciliation", "dq_metrics", "cleanup"])
+        self.assertEqual(wfm._tasks_for_stages(["extract"], all_st, self.KEYS), ["extract"])
+        std = ["extract", "landing_to_bronze", "bronze_to_silver"]
+        keys = ["extract", "bronze", "silver", "reconciliation", "cleanup"]
+        self.assertEqual(wfm._tasks_for_stages(["landing_to_bronze", "bronze_to_silver"], std, keys),
+                         ["bronze", "silver", "reconciliation", "cleanup"])
+
+    def _group(self, wfm, failed_stage):
+        gid = "g-rerun-test"
+        jobs = {}
+        for i, st in enumerate(["extract", "dlt_bronze_silver"], 1):
+            jid = f"{gid}-{st}"
+            jobs[jid] = {"job_id": jid, "job_name": jid, "stage": st, "order": i, "group_id": gid,
+                         "status": "failed" if st == failed_stage else "success", "enabled": True}
+        return gid, {"group_id": gid, "job_ids": list(jobs)}, jobs
+
+    def _rerun(self, failed_stage):
+        import workflow_manager as wfm
+        gid, grp, jobs = self._group(wfm, failed_stage)
+        calls = []
+
+        def fake_submit(group_id, **kw):
+            calls.append((group_id, kw.get("only_stages")))
+            return {"success": True, "run_id": 77, "local_run_ids": {"extract": "r1", "dlt_bronze_silver": "r2"}}
+        with mock.patch.dict(wfm.JOB_REGISTRY, jobs), \
+                mock.patch.object(wfm, "_get_group", return_value=grp), \
+                mock.patch.object(wfm, "run_pipeline_on_databricks", side_effect=fake_submit), \
+                mock.patch.object(wfm, "run_job", side_effect=AssertionError("per-stage run_job")):
+            res = wfm.rerun_from_failure(gid)
+        return gid, res, calls
+
+    def test_rerun_from_extract_is_one_full_run(self):
+        gid, res, calls = self._rerun("extract")
+        self.assertTrue(res["success"])
+        self.assertEqual(calls, [(gid, None)])          # whole job, once
+        self.assertEqual(res["dbr_run_id"], 77)
+
+    def test_rerun_from_load_stage_is_one_partial_run(self):
+        gid, res, calls = self._rerun("dlt_bronze_silver")
+        self.assertEqual(calls, [(gid, ["dlt_bronze_silver"])])
+
+    def test_run_pipeline_group_is_one_run(self):
+        import workflow_manager as wfm
+        gid, grp, jobs = self._group(wfm, "")
+        with mock.patch.dict(wfm.JOB_REGISTRY, jobs), \
+                mock.patch.object(wfm, "_get_group", return_value=grp), \
+                mock.patch.object(wfm, "run_pipeline_on_databricks",
+                                  return_value={"success": True, "run_id": 5, "local_run_ids": {"extract": "a"}}) as rp, \
+                mock.patch.object(wfm, "run_job", side_effect=AssertionError("per-stage run_job")):
+            res = wfm.run_pipeline_group(gid, force_full=True)
+        rp.assert_called_once_with(gid, load_type="full")
+        self.assertTrue(res["success"])

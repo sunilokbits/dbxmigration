@@ -3371,6 +3371,12 @@ def _execute_job_run(run_id: str, job_id: str):
 # ─────────────────────────────────────────────────────────────────────────────
 #  RUN ENTIRE PIPELINE GROUP
 # ─────────────────────────────────────────────────────────────────────────────
+def _is_table_job_group(grp: dict, jobs) -> bool:
+    """A pipeline group whose stages run as tasks of one per-table Databricks
+    job (what run_job() does for every job that belongs to a group)."""
+    return bool(grp and jobs and all(j.get("group_id") == grp.get("group_id") for j in jobs))
+
+
 def run_pipeline_group(group_id: str, force_full: bool = False) -> dict:
     """Run all jobs in a pipeline group sequentially (extract → bronze → silver).
 
@@ -3382,6 +3388,17 @@ def run_pipeline_group(group_id: str, force_full: bool = False) -> dict:
     grp = _get_group(group_id)
     if not grp:
         return {"success": False, "error": f"Pipeline group '{group_id}' not found"}
+
+    jobs = [JOB_REGISTRY.get(jid) for jid in grp.get("job_ids", []) if JOB_REGISTRY.get(jid)]
+    if _is_table_job_group(grp, jobs):
+        # The table's job already chains extract -> load -> checks: run it once.
+        r = run_pipeline_on_databricks(group_id, load_type="full" if force_full else "")
+        if not r.get("success"):
+            return {"success": False, "error": r.get("error") or r.get("message") or "Could not start the table job"}
+        local = r.get("local_run_ids") or {}
+        runs = [{"success": True, "run_id": rid, "run": JOB_RUNS.get(rid)} for rid in local.values()]
+        return {"success": True, "group_id": group_id, "runs": runs, "total_jobs": len(runs),
+                "dbr_run_id": r.get("run_id"), "table_job_id": r.get("table_job_id")}
 
     run_results = []
     for jid in grp.get("job_ids", []):
@@ -3436,11 +3453,28 @@ def rerun_from_failure(group_id: str) -> dict:
     if start_from is None:
         return {"success": False, "error": "No failed jobs found in this pipeline"}
 
+    rerun = [j for j in jobs if j["order"] >= start_from]
+    if _is_table_job_group(grp, rerun):
+        # One Databricks run of the table's job covering every stage from the
+        # failed one on (plus reconciliation / DQ / cleanup). Running each
+        # stage as its own run_job() started one partial run per stage, in
+        # parallel: the load ran before the extract had finished and the
+        # post-load tasks never ran.
+        stages = [j["stage"] for j in rerun]
+        r = run_pipeline_on_databricks(group_id, only_stages=None if len(rerun) == len(jobs) else stages)
+        if not r.get("success"):
+            return {"success": False, "error": r.get("error") or r.get("message") or "Could not start the table job"}
+        local = r.get("local_run_ids") or {}
+        run_results = [{"success": True, "run_id": local.get(st), "run": JOB_RUNS.get(local.get(st))}
+                       for st in stages if local.get(st)]
+        return {"success": True, "group_id": group_id, "rerun_from": start_from,
+                "runs": run_results, "total_reran": len(run_results),
+                "dbr_run_id": r.get("run_id"), "table_job_id": r.get("table_job_id")}
+
     run_results = []
-    for j in jobs:
-        if j["order"] >= start_from:
-            r = run_job(j["job_id"])
-            run_results.append(r)
+    for j in rerun:
+        r = run_job(j["job_id"])
+        run_results.append(r)
 
     return {
         "success":     True,
@@ -4005,7 +4039,25 @@ def _ensure_table_job(connector, group: dict, params: dict, ws: str) -> dict:
     if not jr.get("success"):
         return {"success": False, "error": f"Could not create the table's job: {jr.get('error')}"}
     return {"success": True, "job_id": jr["job_id"], "pipeline_id": pipeline_id, "mode": mode,
-            "stage_jobs": stage_jobs, "job_name": settings["name"]}
+            "stage_jobs": stage_jobs, "job_name": settings["name"],
+            "task_keys": [t["task_key"] for t in settings.get("tasks", [])]}
+
+
+def _tasks_for_stages(stages, all_stages, task_keys=None):
+    """Task keys for a run of some stages of a table job (None = whole job).
+
+    Stage tasks come from STAGE_TASK; when the run includes the table's last
+    load stage, the post-load tasks (reconciliation, dq_metrics, cleanup) run
+    too, so a rerun from a failed stage finishes the table like a full run."""
+    from pipeline_jobs import STAGE_TASK
+    stages = [st for st in all_stages if st in set(stages or [])]
+    if not stages or stages == list(all_stages):
+        return None
+    only = [STAGE_TASK[st] for st in stages if st in STAGE_TASK]
+    if all_stages and stages[-1] == list(all_stages)[-1] and task_keys:
+        stage_tasks = {STAGE_TASK.get(st) for st in all_stages}
+        only += [k for k in task_keys if k not in stage_tasks and k not in only]
+    return only or None
 
 
 def _submit_table_job(connector, group: dict, params: dict, ws: str, only_stages=None):
@@ -4023,7 +4075,7 @@ def _submit_table_job(connector, group: dict, params: dict, ws: str, only_stages
         "bronze_run_id":  run_ids.get("landing_to_bronze", ""),
         "silver_run_id":  run_ids.get("bronze_to_silver", ""),
     }
-    only = [STAGE_TASK[st] for st in stages] if only_stages else None
+    only = _tasks_for_stages(stages, list(tj["stage_jobs"]), tj.get("task_keys")) if only_stages else None
     result = connector.run_job_with_parameters(tj["job_id"], job_params, only=only)
     if result.get("success"):
         result.update({"table_job_id": tj["job_id"], "table_job_name": tj["job_name"],
