@@ -673,6 +673,33 @@ def jdbc_options(source_type: str, cfg: dict, password_placeholder: str = "<pass
     return opts
 
 
+# Metadata tables in Unity Catalog can carry the catalogManaged (catalog commits)
+# Delta feature, readable only on DBR 16.4+; 15.4 fails with
+# DELTA_UNSUPPORTED_FEATURES_FOR_READ. Default to 17.3 LTS, or the workspace's
+# newest LTS runtime when it can be listed.
+DEFAULT_JDBC_SPARK_VERSION = "17.3.x-scala2.13"
+MIN_JDBC_RUNTIME = (16, 4)
+
+
+def runtime_tuple(key: str):
+    m = re.match(r"^(\d+)\.(\d+)\.x-", key or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def pick_lts_spark_version(versions) -> str:
+    """Newest standard LTS runtime key from /api/2.0/clusters/spark-versions
+    (no ML / GPU / Photon / aarch64 variants), or "" when none qualifies."""
+    best, best_v = "", None
+    for v in versions or []:
+        key, name = (v or {}).get("key", ""), (v or {}).get("name", "")
+        if "LTS" not in name or not re.match(r"^\d+\.\d+\.x-scala[\d.]+$", key):
+            continue
+        t = runtime_tuple(key)
+        if t and t >= MIN_JDBC_RUNTIME and (best_v is None or t > best_v):
+            best, best_v = key, t
+    return best
+
+
 def job_cluster_spec(host: str = "", node_type: str = "", spark_version: str = "") -> dict:
     """Classic single-node job cluster for JDBC tasks. Serverless compute only
     allows the vendor connectors (sqlserver, snowflake, ...) and no Maven JARs,
@@ -680,7 +707,7 @@ def job_cluster_spec(host: str = "", node_type: str = "", spark_version: str = "
     h = (host or "").lower()
     default_node = ("Standard_D4ds_v5" if "azuredatabricks" in h else
                     "n2-standard-4" if "gcp.databricks" in h else "m5d.xlarge")
-    return {"spark_version": spark_version or "15.4.x-scala2.12",
+    return {"spark_version": spark_version or DEFAULT_JDBC_SPARK_VERSION,
             "node_type_id": node_type or default_node,
             "num_workers": 0,
             "data_security_mode": "SINGLE_USER",

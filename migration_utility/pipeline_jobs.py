@@ -291,8 +291,16 @@ def build_table_job_settings(*, name, group_id, full_table, workspace_path, mode
         for t in tasks:
             if t["task_key"] in ("extract", "reconciliation"):
                 t.pop("environment_key", None)
-                t["job_cluster_key"] = JDBC_CLUSTER_KEY
+                if (jdbc_cluster or {}).get("existing_cluster_id"):
+                    t["existing_cluster_id"] = jdbc_cluster["existing_cluster_id"]
+                else:
+                    t["job_cluster_key"] = JDBC_CLUSTER_KEY
                 t["libraries"] = [rdbms_client.maven_library(source_connector)]
+                # classic compute can fail to start on a busy core quota
+                # (AZURE_QUOTA_EXCEEDED_EXCEPTION): retry later instead of failing
+                t["max_retries"] = 2
+                t["min_retry_interval_millis"] = 300000
+                t["retry_on_timeout"] = False
 
     settings = {
         "name": name,
@@ -309,7 +317,13 @@ def build_table_job_settings(*, name, group_id, full_table, workspace_path, mode
         "parameters": [{"name": p, "default": ""} for p in TABLE_JOB_PARAMETERS],
         "tasks": tasks,
     }
-    if jdbc_source:
+    if jdbc_source and (jdbc_cluster or {}).get("existing_cluster_id"):
+        import rdbms_client
+        settings["description"] = settings["description"].replace(
+            "each task on its own serverless compute.",
+            f"extract and reconciliation on the shared cluster {jdbc_cluster['existing_cluster_id']} with the "
+            f"{rdbms_client.LABEL[source_connector.lower()]} JDBC driver, the other tasks on serverless compute.")
+    elif jdbc_source:
         import rdbms_client
         settings["job_clusters"] = [{"job_cluster_key": JDBC_CLUSTER_KEY,
                                      "new_cluster": jdbc_cluster or rdbms_client.job_cluster_spec()}]

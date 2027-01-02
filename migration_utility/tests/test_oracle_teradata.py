@@ -809,6 +809,55 @@ class TestExtractNotebooksAndJobs(unittest.TestCase):
         self.assertEqual((spec["node_type_id"], spec["spark_version"]), ("Standard_D4ds_v5", "16.4.x-scala2.12"))
         self.assertIsNone(wfm._jdbc_cluster_for("sqlserver"))
 
+    def test_jdbc_runtime_reads_catalog_managed_tables(self):
+        # RCA 2027-01-02: 15.4 LTS could not read the catalogManaged metadata tables
+        self.assertGreaterEqual(rc.runtime_tuple(rc.job_cluster_spec()["spark_version"]), (16, 4))
+        versions = [{"key": "15.4.x-scala2.12", "name": "15.4 LTS (includes Apache Spark 3.5.0, Scala 2.12)"},
+                    {"key": "17.3.x-scala2.13", "name": "17.3 LTS (includes Apache Spark 4.0.0, Scala 2.13)"},
+                    {"key": "17.3.x-cpu-ml-scala2.13", "name": "17.3 LTS ML"},
+                    {"key": "18.1.x-scala2.13", "name": "18.1 (includes Apache Spark 4.1.0, Scala 2.13)"},
+                    {"key": "17.3.x-photon-scala2.13", "name": "17.3 LTS Photon"}]
+        self.assertEqual(rc.pick_lts_spark_version(versions), "17.3.x-scala2.13")
+        self.assertEqual(rc.pick_lts_spark_version(versions[:1]), "")
+
+        import workflow_manager as wfm
+
+        class Dbx:
+            host = "https://adb-9.azuredatabricks.net"
+            calls = 0
+
+            def _call(self, method, path, **kw):
+                Dbx.calls += 1
+                return {"versions": versions + [{"key": "18.3.x-scala2.13", "name": "18.3 LTS (Spark 4.1)"}]}
+        wfm._LTS_CACHE.clear()
+        with mock.patch("config_cache.get_config", return_value={"databricks_host": Dbx.host}):
+            spec = wfm._jdbc_cluster_for("oracle", Dbx())
+            wfm._jdbc_cluster_for("oracle", Dbx())
+        self.assertEqual(spec["spark_version"], "18.3.x-scala2.13")
+        self.assertEqual(Dbx.calls, 1)          # cached per workspace
+        wfm._LTS_CACHE.clear()
+
+    def test_shared_cluster_and_retries_for_jdbc_tasks(self):
+        # RCA 2027-01-02: 50 job clusters x 4 cores hit a 10-core regional quota
+        import workflow_manager as wfm
+        from pipeline_jobs import build_table_job_settings
+        with mock.patch("config_cache.get_config", return_value={"jdbc_existing_cluster_id": " 0102-x-abc "}):
+            cl = wfm._jdbc_cluster_for("oracle")
+        self.assertEqual(cl, {"existing_cluster_id": "0102-x-abc"})
+        kw = dict(name="j", group_id="g", full_table="HR.EMP", workspace_path="/W", mode="standard",
+                  stage_jobs={"extract": 1, "landing_to_bronze": 2, "bronze_to_silver": 3},
+                  meta_catalog="c", meta_schema="s", landing_path="/Volumes/c/s/l")
+        s = build_table_job_settings(**kw, source_connector="oracle", jdbc_cluster=cl)
+        self.assertNotIn("job_clusters", s)
+        tasks = {t["task_key"]: t for t in s["tasks"]}
+        for k in ("extract", "reconciliation"):
+            self.assertEqual(tasks[k]["existing_cluster_id"], "0102-x-abc")
+            self.assertNotIn("job_cluster_key", tasks[k])
+            self.assertIn("ojdbc8", tasks[k]["libraries"][0]["maven"]["coordinates"])
+            self.assertEqual(tasks[k]["max_retries"], 2)
+        self.assertIn("shared cluster 0102-x-abc", s["description"])
+        self.assertNotIn("max_retries", tasks["bronze"])
+
     def test_medallion_landing_notebook(self):
         import medallion_notebooks as m
         for st, marker in (("oracle", "jdbc:oracle:thin:@"), ("teradata", "jdbc:teradata://")):

@@ -1410,6 +1410,14 @@
               <div><label class="lbl">Schema</label><input class="inp" id="cfgMetaSchema" placeholder="e.g. configtables"></div>
             </div>
           </div>
+          <div class="cfg-subcard" style="margin-top:12px;">
+            <div style="font-size:11px;font-weight:700;color:var(--t2);margin-bottom:8px;">Oracle / Teradata JDBC Compute</div>
+            <div style="font-size:10px;color:var(--t4);margin-bottom:6px;">Extract and reconciliation for Oracle / Teradata need classic compute with the JDBC driver. Leave empty for one job cluster per table (4 cores each, newest LTS runtime). With a low regional core quota, enter an all-purpose cluster ID so every table job shares it.</div>
+            <div class="cfg-grid">
+              <div><label class="lbl">Shared Cluster ID <span style="font-weight:400;color:var(--t4);">(optional)</span></label><input class="inp" id="cfgJdbcClusterId" placeholder="e.g. 0102-090042-abcd1234"></div>
+              <div><label class="lbl">Job Cluster Runtime <span style="font-weight:400;color:var(--t4);">(optional)</span></label><input class="inp" id="cfgJdbcSparkVersion" placeholder="newest LTS, e.g. 17.3.x-scala2.13"></div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -4931,7 +4939,7 @@
      ════════════════════════════════════════════════════════════════════════════ -->
 <script src="/api/v1/sources/registry.js"></script>
 <script src="/static/sources.js?v=1"></script>
-<script src="/static/main.js?v=01022027a"></script>
+<script src="/static/main.js?v=01022027b"></script>
 <script src="/static/discovery.js?v=37"></script>
 <script src="/static/discovery-deps.js?v=1"></script>
 

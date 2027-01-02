@@ -3848,10 +3848,35 @@ _METHOD_NAME_TAGS = {"rest_api": "REST API", "file": "File Drop", "streaming": "
                      "lakeflow_connect": "Lakeflow", "adls_landing": "ADLS", "jdbc": "JDBC"}
 
 
-def _jdbc_cluster_for(connector: str):
-    """Job cluster for Oracle / Teradata JDBC tasks (None for other sources).
-    Settings may override the node type / runtime (jdbc_cluster_node_type,
-    jdbc_cluster_spark_version); the default node type follows the workspace cloud."""
+_LTS_CACHE: dict = {}
+
+
+def _workspace_lts_runtime(dbx) -> str:
+    """Newest LTS runtime the workspace offers (cached per host), "" if unknown."""
+    if dbx is None or not hasattr(dbx, "_call"):
+        return ""
+    key = getattr(dbx, "host", "") or "default"
+    if key not in _LTS_CACHE:
+        import rdbms_client
+        try:
+            d = dbx._call("GET", "/api/2.0/clusters/spark-versions") or {}
+            _LTS_CACHE[key] = rdbms_client.pick_lts_spark_version(d.get("versions"))
+        except Exception:
+            _LTS_CACHE[key] = ""
+    return _LTS_CACHE[key]
+
+
+def _jdbc_cluster_for(connector: str, dbx=None):
+    """Compute for Oracle / Teradata JDBC tasks (None for other sources).
+
+    Settings:
+      jdbc_existing_cluster_id   run on this all-purpose cluster (shared by every
+                                 table job: one cluster's cores instead of one
+                                 job cluster per table — use with a low core quota)
+      jdbc_cluster_node_type     job-cluster node type (default follows the cloud)
+      jdbc_cluster_spark_version job-cluster runtime (default: newest LTS, >= 16.4
+                                 so the catalog-managed metadata tables are readable)
+    """
     if connector not in ("oracle", "teradata"):
         return None
     import rdbms_client
@@ -3860,9 +3885,13 @@ def _jdbc_cluster_for(connector: str):
         cfg = get_config() or {}
     except Exception:
         cfg = {}
+    existing = str(cfg.get("jdbc_existing_cluster_id", "") or "").strip()
+    if existing:
+        return {"existing_cluster_id": existing}
+    spark_version = str(cfg.get("jdbc_cluster_spark_version", "") or "").strip() or _workspace_lts_runtime(dbx)
     return rdbms_client.job_cluster_spec(host=cfg.get("databricks_host", "") or "",
                                          node_type=cfg.get("jdbc_cluster_node_type", "") or "",
-                                         spark_version=cfg.get("jdbc_cluster_spark_version", "") or "")
+                                         spark_version=spark_version)
 
 
 def _source_label(source_config: dict) -> str:
@@ -3971,7 +4000,7 @@ def _ensure_table_job(connector, group: dict, params: dict, ws: str) -> dict:
         meta_schema=params["schema"], landing_path=params["landing_path"], pipeline_id=pipeline_id,
         bronze_catalog=params.get("bronze_catalog", ""), silver_catalog=params.get("silver_catalog", ""),
         target_schema=params.get("target_schema") or params.get("schema", ""),
-        source_connector=_src_connector, jdbc_cluster=_jdbc_cluster_for(_src_connector))
+        source_connector=_src_connector, jdbc_cluster=_jdbc_cluster_for(_src_connector, connector))
     jr = ensure_table_job(connector, settings)
     if not jr.get("success"):
         return {"success": False, "error": f"Could not create the table's job: {jr.get('error')}"}

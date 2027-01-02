@@ -4186,6 +4186,8 @@ function _collectConfig(){
     })(),
     metadata_catalog: G('cfgMetaCatalog')?.value?.trim()||'',
     metadata_schema:  G('cfgMetaSchema')?.value?.trim()||'',
+    jdbc_existing_cluster_id:   G('cfgJdbcClusterId')?.value?.trim()||'',
+    jdbc_cluster_spark_version: G('cfgJdbcSparkVersion')?.value?.trim()||'',
     infra_mode:       G('cfgInfraMode')?.value||'existing',
     azure_tenant_id:  G('cfgTenantId')?.value?.trim()||'',
     azure_client_id:  G('cfgClientId')?.value?.trim()||'',
@@ -4301,6 +4303,8 @@ function _populateConfig(c){
   const metaSch=c.metadata_schema||'';
   if(G('cfgMetaCatalog')) G('cfgMetaCatalog').value=metaCat;
   if(G('cfgMetaSchema'))  G('cfgMetaSchema').value=metaSch;
+  if(G('cfgJdbcClusterId'))    G('cfgJdbcClusterId').value=c.jdbc_existing_cluster_id||'';
+  if(G('cfgJdbcSparkVersion')) G('cfgJdbcSparkVersion').value=c.jdbc_cluster_spark_version||'';
   if(G('wfDbrCatalog')&&metaCat) G('wfDbrCatalog').value=metaCat;
   if(G('wfDbrSchema')&&metaSch)  G('wfDbrSchema').value=metaSch;
   // MetadataFlow Databricks host/token fields (populated from Settings config)
