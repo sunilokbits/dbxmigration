@@ -262,6 +262,17 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(rc.jdbc_url("oracle", "db", "ORCL"), "jdbc:oracle:thin:@//db:1521/ORCL")
         self.assertEqual(rc.jdbc_url("oracle", "db:1600/SVC"), "jdbc:oracle:thin:@//db:1600/SVC")
         self.assertEqual(rc.jdbc_url("oracle", "(DESCRIPTION=(x))"), "jdbc:oracle:thin:@(DESCRIPTION=(x))")
+        # TLS listeners: explicit tcps:// prefix, or port 2484 by convention
+        self.assertEqual(rc.oracle_dsn("db.example.com:2484", "SVC"), "tcps://db.example.com:2484/SVC")
+        self.assertEqual(rc.oracle_dsn("tcps://db:1522", "SVC"), "tcps://db:1522/SVC")
+        self.assertEqual(rc.oracle_dsn("tcps://db:1522/PDB", ""), "tcps://db:1522/PDB")
+        self.assertEqual(rc.oracle_dsn("tcp://db:2484/PDB", ""), "db:2484/PDB")
+        self.assertEqual(rc.jdbc_url("oracle", "db:2484", "SVC"), "jdbc:oracle:thin:@tcps://db:2484/SVC")
+        self.assertEqual(rc.jdbc_url("oracle", "tcps://db/SVC"), "jdbc:oracle:thin:@tcps://db:1521/SVC")
+        self.assertFalse(rc.oracle_has_service("tcps://db:2484", ""))
+        self.assertTrue(rc.oracle_has_service("tcps://db:2484/SVC", ""))
+        self.assertIn("TCPS", rc._hint("oracle", "DPY-6005: ... DPY-4011: the database or network closed the "
+                                                 "connection [Errno 104] Connection reset by peer"))
         self.assertEqual(rc.jdbc_url("teradata", "td:1030", "SALES", logmech="LDAP"),
                          "jdbc:teradata://td/DBS_PORT=1030,CHARSET=UTF8,DATABASE=SALES,LOGMECH=LDAP")
         o = rc.jdbc_options("oracle", {"server": "db", "database": "ORCL", "username": "u"})
@@ -742,6 +753,12 @@ class TestExtractNotebooksAndJobs(unittest.TestCase):
             "oracle", {"server": "db:1522", "database": "PDB1", "username": "u"}, "secret")
         self.assertEqual(fmt, "jdbc")
         self.assertEqual(opts["url"], "jdbc:oracle:thin:@//db:1522/PDB1")
+        for srv, db, want in (("db.freesql.example:2484", "SVC", "jdbc:oracle:thin:@tcps://db.freesql.example:2484/SVC"),
+                              ("tcps://db:1522/PDB", "", "jdbc:oracle:thin:@tcps://db:1522/PDB"),
+                              ("db:1600/SVC", "", "jdbc:oracle:thin:@//db:1600/SVC")):
+            _, o, _, _ = ns["_jdbc_source_connection"]("oracle", {"server": srv, "database": db, "username": "u"}, "x")
+            self.assertEqual(o["url"], want)
+            self.assertEqual(o["url"], rc.jdbc_url("oracle", srv, db))
         self.assertEqual(opts["driver"], "oracle.jdbc.OracleDriver")
         self.assertEqual(opts["sessionInitStatement"],
                          "BEGIN EXECUTE IMMEDIATE 'ALTER SESSION SET NLS_DATE_FORMAT = ''YYYY-MM-DD HH24:MI:SS'' '; "
@@ -794,7 +811,7 @@ class TestExtractNotebooksAndJobs(unittest.TestCase):
 
     def test_medallion_landing_notebook(self):
         import medallion_notebooks as m
-        for st, marker in (("oracle", "jdbc:oracle:thin:@//"), ("teradata", "jdbc:teradata://")):
+        for st, marker in (("oracle", "jdbc:oracle:thin:@"), ("teradata", "jdbc:teradata://")):
             code = m.generate_landing_zone(st, "h", "DB", "u",
                                            [{"schema": "S", "table": "T", "incremental_col": "U", "partition_col": "ID"}],
                                            landing_path="/Volumes/c/s/landing")

@@ -423,11 +423,18 @@ def _jdbc_source_connection(src_type, source_config, password):
     if src_type == "oracle":
         if server.startswith("("):
             url = f"jdbc:oracle:thin:@{{server}}"
-        elif "/" in server:
-            url = f"jdbc:oracle:thin:@//{{server}}"
         else:
-            host, _, port = server.partition(":")
-            url = f"jdbc:oracle:thin:@//{{host}}:{{port or '1521'}}/{{database}}"
+            # host[:port][/service], optional tcp:// or tcps:// prefix; port 2484 = TLS (TCPS)
+            s, proto = server, ""
+            for p in ("tcps://", "tcp://"):
+                if s.lower().startswith(p):
+                    proto, s = p[:-3], s[len(p):]
+            hostport, _, svc = s.partition("/")
+            host, _, port = hostport.partition(":")
+            port = port or "1521"
+            proto = proto or ("tcps" if port == "2484" else "tcp")
+            pfx = "tcps://" if proto == "tcps" else "//"
+            url = f"jdbc:oracle:thin:@{{pfx}}{{host}}:{{port}}/{{svc or database}}"
         options = {{"url": url, "driver": "oracle.jdbc.OracleDriver", "user": user, "password": password,
                    "fetchsize": "10000",
                    # an Oracle DATE carries a time of day: read it as a timestamp

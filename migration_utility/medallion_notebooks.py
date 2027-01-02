@@ -30,11 +30,18 @@ def _rdbms_jdbc_block(source_type: str) -> str:
         url = (
             'if SERVER.startswith("("):\n'
             '    jdbc_url = "jdbc:oracle:thin:@" + SERVER\n'
-            'elif "/" in SERVER:\n'
-            '    jdbc_url = "jdbc:oracle:thin:@//" + SERVER\n'
             'else:\n'
-            '    _host, _, _port = SERVER.partition(":")\n'
-            '    jdbc_url = f"jdbc:oracle:thin:@//{_host}:{_port or 1521}/{DATABASE}"\n'
+            '    # host[:port][/service], optional tcp:// or tcps:// prefix; port 2484 = TLS (TCPS)\n'
+            '    _s, _proto = SERVER, ""\n'
+            '    for _p in ("tcps://", "tcp://"):\n'
+            '        if _s.lower().startswith(_p):\n'
+            '            _proto, _s = _p[:-3], _s[len(_p):]\n'
+            '    _hp, _, _svc = _s.partition("/")\n'
+            '    _host, _, _port = _hp.partition(":")\n'
+            '    _port = _port or "1521"\n'
+            '    _proto = _proto or ("tcps" if _port == "2484" else "tcp")\n'
+            '    _pfx = "tcps://" if _proto == "tcps" else "//"\n'
+            '    jdbc_url = f"jdbc:oracle:thin:@{_pfx}{_host}:{_port}/{_svc or DATABASE}"\n'
         )
         props = ('    "driver":   "oracle.jdbc.OracleDriver",\n'
                  '    "oracle.jdbc.mapDateToTimestamp": "true",\n')

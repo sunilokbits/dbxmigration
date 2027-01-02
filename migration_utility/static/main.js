@@ -325,7 +325,7 @@ function pickSrcType(){}
    already carries the service (host:port/service or a TNS descriptor). */
 const _DB_OPTIONAL = (v, server) => {
   const u=(typeof srcUi==='function')?srcUi(v):v;
-  return u==='teradata' || (u==='oracle' && /\/|^\(/.test((server||'').trim()));
+  return u==='teradata' || (u==='oracle' && /\/|^\(/.test((server||'').trim().replace(/^tcps?:\/\//i,'')));
 };
 const _NON_SQL_SRC = v => {
   const u=(typeof srcUi==='function')?srcUi(v):v;
@@ -343,7 +343,7 @@ function _applySrcLabels(prefix, v){
   else if(v==='api'){ srv='API Base URL'; pass='Secret / Token'; }
   else if(v==='adls'){ srv='Landing Folder (abfss://… or /Volumes/…)'; }
   else if(v==='lakeflow'){ srv='Unity Catalog Connection'; }
-  else if(v==='oracle'){ srv='Host[:port] (or host:port/service)'; }
+  else if(v==='oracle'){ srv='Host[:port] (or host:port/service; tcps://host:2484 for TLS)'; }
   else if(v==='teradata'){ srv='Host[:port]'; }
   _setLbl(prefix+'ServerLabel', srv+' <span class="cfg-req">*</span>');
   _setLbl(prefix+'UserLabel', user);

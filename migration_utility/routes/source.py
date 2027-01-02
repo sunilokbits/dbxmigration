@@ -149,7 +149,7 @@ def source_test_connection():
             import rdbms_client
             if not server or not username:
                 return jsonify({"success": False, "error": f"server and username are required for {rdbms_client.LABEL[source_type]}"}), 400
-            if source_type == "oracle" and not database and "/" not in server and not server.startswith("("):
+            if source_type == "oracle" and not rdbms_client.oracle_has_service(server, database):
                 return jsonify({"success": False, "error": "Service name (Database field) is required for Oracle"}), 400
             return jsonify(rdbms_client.test_connection(source_type, server, username, password, database=database,
                                                         logmech=(data.get("logmech") or "").strip()))

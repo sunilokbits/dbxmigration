@@ -160,14 +160,43 @@ def split_host_port(server: str, source_type: str) -> tuple[str, int]:
     return s, DEFAULT_PORT[st]
 
 
-def oracle_dsn(server: str, database: str) -> str:
-    """EZConnect DSN host:port/service. A server that already is a DSN (has '/'
-    or is a TNS descriptor) is used as-is."""
+ORACLE_TCPS_PORT = 2484          # conventional Oracle TLS listener port (Autonomous DB, FreeSQL, ...)
+
+
+def oracle_address(server: str, database: str = "") -> tuple[str, str, int, str]:
+    """Parse an Oracle server field into (protocol, host, port, service).
+
+    Accepts host, host:port, host:port/service and an optional tcp:// or
+    tcps:// prefix. Without a prefix, port 2484 means TCPS (TLS) — a plain
+    TCP connect to a TLS listener is reset by the server (DPY-4011)."""
     s = (server or "").strip()
-    if "/" in s or s.startswith("("):
+    proto = ""
+    low = s.lower()
+    for p in ("tcps://", "tcp://"):
+        if low.startswith(p):
+            proto, s = p[:-3], s[len(p):]
+            break
+    hostport, _, service = s.partition("/")
+    host, port = split_host_port(hostport, ORACLE)
+    if not proto:
+        proto = "tcps" if port == ORACLE_TCPS_PORT else "tcp"
+    return proto, host, port, (service or database or "").strip()
+
+
+def oracle_has_service(server: str, database: str = "") -> bool:
+    s = (server or "").strip()
+    return s.startswith("(") or bool(oracle_address(s, database)[3])
+
+
+def oracle_dsn(server: str, database: str) -> str:
+    """EZConnect(-Plus) DSN: host:port/service, or tcps://host:port/service for
+    TLS listeners. A TNS descriptor '(DESCRIPTION=...)' is used as-is."""
+    s = (server or "").strip()
+    if s.startswith("("):
         return s
-    host, port = split_host_port(s, ORACLE)
-    return f"{host}:{port}/{(database or '').strip()}"
+    proto, host, port, service = oracle_address(s, database)
+    prefix = "tcps://" if proto == "tcps" else ""
+    return f"{prefix}{host}:{port}/{service}"
 
 
 def get_connection(source_type: str, server: str, username: str, password: str,
@@ -178,11 +207,13 @@ def get_connection(source_type: str, server: str, username: str, password: str,
     if not (server or "").strip():
         raise ValueError(f"Server / host is required for {LABEL[st]}.")
     if st == ORACLE:
-        if not (database or "").strip() and "/" not in server and not server.strip().startswith("("):
+        if not oracle_has_service(server, database):
             raise ValueError("Service name (Database field) is required for Oracle.")
         import oracledb                                   # thin mode: pure Python, no client libraries
         conn = oracledb.connect(user=username, password=password, dsn=oracle_dsn(server, database),
-                                tcp_connect_timeout=float(timeout))
+                                tcp_connect_timeout=float(timeout),
+                                # shared / cloud listeners (FreeSQL, ADB) reset some connects: retry
+                                retry_count=3, retry_delay=2)
         if query_timeout:
             try:
                 conn.call_timeout = int(query_timeout) * 1000   # milliseconds
@@ -223,6 +254,10 @@ def _hint(st: str, msg: str) -> str:
             return " — Username/password rejected by Oracle."
         if "ora-12514" in low or "dpy-6001" in low or "service" in low and "not" in low:
             return " — Service name not known to the listener. Check the Database (service name) field."
+        if "dpy-4011" in low or "connection reset" in low or "closed the connection" in low:
+            return (" — The listener closed the connection. If it is a TLS (TCPS) listener, use "
+                    "tcps://host:port (port 2484 is treated as TCPS automatically); also check "
+                    "firewall / allow-listing of this app's outbound IP.")
         if "dpy-6005" in low or "timed out" in low or "timeout" in low or "refused" in low:
             return " — Cannot reach the Oracle listener. Check host/port and firewall / allow-listing."
     else:
@@ -606,10 +641,10 @@ def jdbc_url(source_type: str, server: str, database: str = "", **extra) -> str:
         s = (server or "").strip()
         if s.startswith("("):
             return f"jdbc:oracle:thin:@{s}"
-        if "/" in s:
-            return f"jdbc:oracle:thin:@//{s}"
-        host, port = split_host_port(s, ORACLE)
-        return f"jdbc:oracle:thin:@//{host}:{port}/{(database or '').strip()}"
+        proto, host, port, service = oracle_address(s, database)
+        if proto == "tcps":
+            return f"jdbc:oracle:thin:@tcps://{host}:{port}/{service}"
+        return f"jdbc:oracle:thin:@//{host}:{port}/{service}"
     host, port = split_host_port(server, TERADATA)
     parts = [f"DBS_PORT={port}", "CHARSET=UTF8"]
     if (database or "").strip():
